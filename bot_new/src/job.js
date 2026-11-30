@@ -40,7 +40,7 @@ const {
   syncWebSocketSubscriptions, getPrices, updatePricesRest
 } = pp369;
 const { registerShadowTrade, updateShadowPrices, getShadowStats, getActiveShadowPositions, removeShadowPosition, removeShadowBySymbolDirection } = require('./services/shadowTracker');
-const { initH1RefCache, prePopulateLevelCache, checkMonthTransition } = require('./services/h1RefCache');
+const { initH1RefCache, prePopulateLevelCache, checkMonthTransition, isH1CandleClosed } = require('./services/h1RefCache');
 const { isLevelBounceCooldown } = require('./services/bounceCancel');
 const { isIpBanned } = require('./services/rateLimitGuard');
 const binanceTrader = require('./services/binanceTrader');
@@ -621,17 +621,78 @@ async function run369AlertScan() {
   _isAlertScanRunning = true;
   _scanWindowStats.pollCycles++;
   try {
-    const symbols = await getUniverseSymbols();
+    let symbols = await getUniverseSymbols();
     // 1. Cập nhật lại giá REST của toàn bộ coin để kiểm tra biến động (1 call nhẹ, weight=1) giống bot-h4
     if (typeof updatePricesRest === 'function' && !isIpBanned()) {
       try { await updatePricesRest(); } catch (_) {}
     }
 
     // Tự động kiểm tra chuyển giao mốc H1 đầu tháng khi sang tháng mới
+    let monthTransitionRes = null;
     if (typeof checkMonthTransition === 'function' && !isIpBanned()) {
       try {
-        await checkMonthTransition(symbols, getPrices());
-      } catch (_) {}
+        monthTransitionRes = await checkMonthTransition(symbols, getPrices());
+      } catch (e) {
+        log.warn(`[H1RefCache] Lỗi kiểm tra chuyển tháng: ${e.message}`);
+      }
+    }
+
+    // Khung 00:00:00–01:00:15 UTC (07:00:00–08:00:15 VN ngày mùng 1): nến H1 đầu tháng CHƯA ĐÓNG.
+    // Tạm dừng quét tín hiệu 369 mới (tránh lưới ảo), nhưng vẫn giữ WS BTC + active trades + shadow chạy bình thường!
+    if (monthTransitionRes?.waitingForH1Close || (typeof isH1CandleClosed === 'function' && !isH1CandleClosed())) {
+      const activeTradesNow = getActiveTrades();
+      const activeSymbols = activeTradesNow.map(t => t.symbol);
+      const activeShadows = typeof getActiveShadowPositions === 'function' ? getActiveShadowPositions() : {};
+      const shadowSyms = Object.values(activeShadows).map(p => p.symbol);
+      if (typeof syncWebSocketSubscriptions === 'function') {
+        syncWebSocketSubscriptions(Array.from(new Set([...activeSymbols, ...shadowSyms, 'BTC']))).catch(() => {});
+      }
+      if (typeof updateShadowPrices === 'function' && typeof getPrices === 'function') {
+        try { updateShadowPrices(getPrices()); } catch (_) {}
+      }
+      return;
+    }
+
+    // Nếu vừa hoàn tất chuyển giao sang tháng mới lúc 08:00:15 VN:
+    // Làm mới lại Dynamic Universe (bắt coin mới list / thay đổi bước lưới) + gửi Telegram xác nhận 1 lần
+    if (monthTransitionRes?.transitioned && monthTransitionRes?.isFullRollover) {
+      try {
+        const allFresh = await getAllActiveFuturesSymbols();
+        const validFresh = filterSymbolsByGrid(allFresh, getPrices());
+        if (validFresh.length > 0) {
+          setUniverseSymbols(validFresh);
+          symbols = validFresh;
+          await initH1RefCache(symbols, false);
+          prePopulateLevelCache(symbols, getPrices());
+          try {
+            const fs = require('fs');
+            const path = require('path');
+            const dataDir = path.join(__dirname, '..', 'data');
+            if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+            fs.writeFileSync(path.join(dataDir, 'pp369_symbols.json'), JSON.stringify({
+              symbols: validFresh,
+              fixed: FIXED_COINS,
+              updatedAt: new Date().toISOString(),
+              source: 'dynamic_universe_month_rollover',
+            }), 'utf8');
+          } catch (_) {}
+        }
+      } catch (uErr) {
+        log.warn(`[H1RefCache] Không làm mới được Dynamic Universe sau chuyển tháng: ${uErr.message}`);
+      }
+
+      const readyNow = Object.keys(getLevelCache() || {}).length;
+      const missingNote = monthTransitionRes.missingCount > 0
+        ? `\n• Còn thiếu: <b>${monthTransitionRes.missingCount}</b> coin (tự động nạp bù sau 2p)`
+        : '';
+      sendMessages([
+        `🗓️ <b>[bot-new] ĐÃ CẬP NHẬT MỐC OPEN/CLOSE H1 THÁNG ${monthTransitionRes.monthLabel}</b>\n` +
+        `━━━━━━━━━━━━━━━━\n` +
+        `• Universe hiện tại: <b>${symbols.length}</b> coin\n` +
+        `• Đã nạp Open/Close H1: <b>${monthTransitionRes.readyCount}/${monthTransitionRes.totalCount}</b> coin\n` +
+        `• Đã dựng lưới 369: <b>${readyNow}</b> coin${missingNote}\n` +
+        `<i>🤖 Hệ thống đã chuyển sang lưới tháng mới 100%, tiếp tục quét tín hiệu tự động.</i>`
+      ], 1500, NEWS_CHAT_ID).catch(() => {});
     }
 
     let levelCache = getLevelCache();
@@ -1022,6 +1083,7 @@ function initPriceTickListener() {
 
   pp369.onPriceUpdate((sym, price) => {
     if (isIpBanned() || _scanPaused) return;
+    if (typeof isH1CandleClosed === 'function' && !isH1CandleClosed()) return;
     if (!sym || !price || _processingSymbols.has(sym)) return;
 
     const now = Date.now();

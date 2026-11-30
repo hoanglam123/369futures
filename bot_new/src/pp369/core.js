@@ -161,35 +161,68 @@ async function fetchBinanceKlines(symbol, interval, startTimeMs, limit = 1500) {
   return [];
 }
 
-// Lấy nến H1 đầu tháng có cache — chỉ gọi API khi tháng mới hoặc chưa có cache
-async function fetchH1Cached(symbol) {
-  const startMs = monthStartMs();
-  const cached  = _h1Cache[symbol];
-  if (cached && cached.monthStart === startMs) return cached;
+// Lấy nến H1 đầu tháng có cache — chỉ gọi API khi tháng mới hoặc chưa có cache.
+// TUYỆT ĐỐI KHÔNG fetch hoặc khóa cứng nến H1 chưa đóng (khung 00:00:00–01:00:15 UTC / 07:00–08:00:15 VN ngày mùng 1).
+async function fetchH1Cached(symbol, opts = {}) {
+  const nowDate = opts.now instanceof Date ? opts.now : new Date();
+  const h1Ref = require('../services/h1RefCache');
+  const startMs = typeof h1Ref.monthStartMs === 'function' ? h1Ref.monthStartMs(nowDate) : monthStartMs();
+
+  if (typeof h1Ref.isH1CandleClosed === 'function' && !h1Ref.isH1CandleClosed(nowDate)) {
+    return null;
+  }
+
+  const cached = _h1Cache[symbol];
+  if (cached && cached.monthStart === startMs && cached.isClosed === true) return cached;
 
   try {
-    const { getH1RefCache } = require('../services/h1RefCache');
-    const diskCache = getH1RefCache();
-    if (diskCache && diskCache[symbol] && diskCache[symbol].monthStart === startMs) {
+    const diskCache = typeof h1Ref.getH1RefCache === 'function' ? h1Ref.getH1RefCache() : null;
+    if (diskCache && diskCache[symbol] && diskCache[symbol].monthStart === startMs && diskCache[symbol].isClosed === true) {
       _h1Cache[symbol] = diskCache[symbol];
       return _h1Cache[symbol];
     }
   } catch (_) {}
 
-  const candles = await fetchBinanceKlines(symbol, '1h', startMs, 2);
-  if (!candles.length) return null;
+  const fetchFn = typeof opts.fetchKlines === 'function' ? opts.fetchKlines : fetchBinanceKlines;
+  const candles = await fetchFn(symbol, '1h', startMs, 2);
+  if (!candles || !candles.length) return null;
 
   const first      = candles[0];
   const openPrice  = first.open;
   const closePrice = first.close;
+  if (!Number.isFinite(openPrice) || openPrice <= 0 || !Number.isFinite(closePrice) || closePrice <= 0) {
+    return null;
+  }
   const step       = getStep(openPrice);
   const decimals   = getDecimals(openPrice);
   const upperPrice = Math.max(openPrice, closePrice);
   const lowerPrice = Math.min(openPrice, closePrice);
 
-  const entry = { monthStart: startMs, openPrice, closePrice, step, decimals, upperPrice, lowerPrice };
+  const entry = {
+    monthStart: startMs,
+    openPrice,
+    closePrice,
+    highPrice: Number.isFinite(first.high) ? first.high : upperPrice,
+    lowPrice: Number.isFinite(first.low) ? first.low : lowerPrice,
+    step,
+    decimals,
+    upperPrice,
+    lowerPrice,
+    isClosed: true,
+  };
   _h1Cache[symbol] = entry;
   return entry;
+}
+
+/**
+ * Dọn sạch toàn bộ RAM cache phụ thuộc mốc tháng khi sang tháng mới (01/xx).
+ * Ngăn triệt để việc _h1Cache hoặc _levelCache giữ lại mốc tháng cũ hay nến chưa đóng.
+ */
+function clearMonthlyCaches() {
+  for (const k of Object.keys(_h1Cache)) delete _h1Cache[k];
+  for (const k of Object.keys(_h1MonthCache)) delete _h1MonthCache[k];
+  for (const k of Object.keys(_levelCache)) delete _levelCache[k];
+  _klinesCache.clear();
 }
 
 // Làm tròn timestamp xuống boundary H1 gần nhất
@@ -647,6 +680,6 @@ function mergeLevelCache(entries) {
 
 module.exports = {
   get369Signal, get369SignalsForCoins, score369Method, format369ForPrompt,
-  getLevelCache, setLevelCacheEntry, mergeLevelCache, PROXIMITY_PCT,
+  getLevelCache, setLevelCacheEntry, mergeLevelCache, clearMonthlyCaches, fetchH1Cached, PROXIMITY_PCT,
   buildLevelGrid, getStep, getDecimals, LEVELS_RANGE,
 };

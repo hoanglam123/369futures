@@ -901,6 +901,108 @@ async function run() {
     assert.strictEqual(rErr.action, 'retry_later');
     assert.strictEqual(trErr.status, 'active');
     assert.strictEqual(trErr.lastPendingReevalAt, now2h - 2 * 3_600_000 + 15 * 60_000);
+
+    // 11. Mô phỏng chuyển tháng 1/12/2026 cho bot-new (Open/Close H1 đầu tháng)
+    const h1Ref = require('../src/services/h1RefCache');
+    const core369 = require('../src/pp369/core');
+    const novStart = Date.UTC(2026, 10, 1, 0, 0, 0); // 2026-11-01 00:00 UTC
+    const decStart = Date.UTC(2026, 11, 1, 0, 0, 0); // 2026-12-01 00:00 UTC
+    const decClose = decStart + 3_600_000 - 1;       // 2026-12-01 00:59:59.999 UTC
+
+    const tNov30    = new Date(Date.UTC(2026, 10, 30, 23, 59, 30)); // 06:59:30 VN 1/12
+    const tDec0700  = new Date(Date.UTC(2026, 11, 1, 0, 0, 30));    // 07:00:30 VN 1/12 (H1 chưa đóng)
+    const tDec0715  = new Date(Date.UTC(2026, 11, 1, 0, 15, 0));    // 07:15:00 VN 1/12 (giả lập restart giữa giờ)
+    const tDec08005 = new Date(Date.UTC(2026, 11, 1, 1, 0, 5));     // 08:00:05 VN 1/12 (trong đệm 15s)
+    const tDec08002 = new Date(Date.UTC(2026, 11, 1, 1, 0, 20));    // 08:00:20 VN 1/12 (đã đóng + qua đệm 15s)
+    const tDec0801  = new Date(Date.UTC(2026, 11, 1, 1, 1, 0));     // 08:01:00 VN 1/12 (trong cooldown retry 2p)
+    const tDec08023 = new Date(Date.UTC(2026, 11, 1, 1, 2, 30));    // 08:02:30 VN 1/12 (hết cooldown retry 2p)
+
+    const testSyms = ['BTC', 'ETH', 'SOL'];
+    const livePricesDec = { BTC: 91200, ETH: 3250, SOL: 215 };
+
+    // Khởi tạo trạng thái cuối tháng 11 (đang dùng mốc tháng 11)
+    h1Ref._resetH1RefCacheForTest({
+      lastMonthProcessed: novStart,
+      items: {
+        BTC: { monthStart: novStart, monthLabel: '2026-11', openPrice: 77500, closePrice: 77600, upperPrice: 77600, lowerPrice: 77500, step: 3000, decimals: 2, isClosed: true },
+        ETH: { monthStart: novStart, monthLabel: '2026-11', openPrice: 2800,  closePrice: 2820,  upperPrice: 2820,  lowerPrice: 2800,  step: 300,  decimals: 2, isClosed: true },
+        SOL: { monthStart: novStart, monthLabel: '2026-11', openPrice: 170,   closePrice: 172,   upperPrice: 172,   lowerPrice: 170,   step: 30,   decimals: 2, isClosed: true },
+      },
+    });
+    h1Ref.prePopulateLevelCache(testSyms, { BTC: 80000, ETH: 3000, SOL: 180 }, { now: tNov30 });
+    assert.ok(core369.getLevelCache().BTC, 'Cuối tháng 11 phải có levelCache BTC');
+
+    // 11a. 06:59:30 VN 1/12 (vẫn là tháng 11 UTC) -> chưa chuyển tháng
+    const rNov = await h1Ref.checkMonthTransition(testSyms, livePricesDec, { now: tNov30, skipDisk: true, batchDelayMs: 0 });
+    assert.strictEqual(rNov.transitioned, false);
+    assert.strictEqual(h1Ref.getH1RefCache().BTC.openPrice, 77500);
+
+    // 11b. 07:00:30 VN 1/12 (đã sang 1/12 UTC nhưng nến H1 CHƯA đóng) -> xóa mốc cũ, chờ 08:00:15 VN, tuyệt đối KHÔNG khóa giá live!
+    assert.strictEqual(h1Ref.isH1CandleClosed(tDec0700), false);
+    const rWait = await h1Ref.checkMonthTransition(testSyms, livePricesDec, { now: tDec0700, skipDisk: true, batchDelayMs: 0 });
+    assert.strictEqual(rWait.transitioned, false);
+    assert.strictEqual(rWait.waitingForH1Close, true);
+    assert.strictEqual(Object.keys(h1Ref.getH1RefCache()).length, 0, 'Phải dọn sạch mốc tháng 11 khi bước sang 07:00 VN 1/12');
+    assert.strictEqual(Object.keys(core369.getLevelCache()).length, 0, 'Phải dọn sạch _levelCache tháng 11 khi bước sang 07:00 VN 1/12');
+    const prematureH1 = await core369.fetchH1Cached('BTC', { now: tDec0700, fetchKlines: async () => [{ openTime: decStart, open: 91000, high: 91500, low: 90800, close: 91111 }] });
+    assert.strictEqual(prematureH1, null, 'fetchH1Cached phải trả null trước 08:00:15 VN, không được khóa giá Close chưa đóng!');
+
+    // 11c. Giả lập restart bot lúc 07:15 VN 1/12 -> initH1RefCache KHÔNG fetch nến chưa đóng
+    let fetchCalledEarly = 0;
+    await h1Ref.initH1RefCache(testSyms, false, {
+      now: tDec0715, skipDisk: true, batchDelayMs: 0,
+      fetchCandle: async () => { fetchCalledEarly++; return { openTime: decStart, open: 91000, high: 91500, low: 90800, close: 91111, closeTime: decClose }; }
+    });
+    assert.strictEqual(fetchCalledEarly, 0, 'Restart lúc 07:15 VN không được gọi fetch/lưu nến H1 chưa đóng');
+
+    // 11d. 08:00:05 VN 1/12 (trong đệm 15s sau 01:00:00 UTC) -> vẫn chờ đủ 15s
+    assert.strictEqual(h1Ref.isH1CandleClosed(tDec08005), false, 'Phải đợi qua đệm 15 giây (08:00:15 VN) để Binance chốt hẳn nến H1');
+
+    // 11e. 08:00:20 VN 1/12 -> H1 đã đóng! Giả lập SOL tạm lỗi mạng lần 1, BTC & ETH thành công
+    assert.strictEqual(h1Ref.isH1CandleClosed(tDec08002), true);
+    let solAttempt = 0;
+    const mockDecFetch = async (sym, startMs) => {
+      assert.strictEqual(startMs, decStart, 'Phải truy vấn đúng startTime = 2026-12-01 00:00:00 UTC');
+      if (sym === 'BTC') return { openTime: decStart, open: 91000, high: 91800, low: 90500, close: 91500, closeTime: decClose };
+      if (sym === 'ETH') return { openTime: decStart, open: 3200,  high: 3300,  low: 3180,  close: 3280,  closeTime: decClose };
+      if (sym === 'SOL') {
+        solAttempt++;
+        if (solAttempt === 1) return null; // Giả lập timeout lần đầu lúc 08:00:20
+        return { openTime: decStart, open: 210, high: 220, low: 208, close: 218, closeTime: decClose };
+      }
+      return null;
+    };
+    const rRoll = await h1Ref.checkMonthTransition(testSyms, livePricesDec, { now: tDec08002, skipDisk: true, batchDelayMs: 0, fetchCandle: mockDecFetch });
+    assert.strictEqual(rRoll.transitioned, true);
+    assert.strictEqual(rRoll.isFullRollover, true);
+    assert.strictEqual(rRoll.monthLabel, '2026-12');
+    assert.strictEqual(rRoll.readyCount, 2);
+    assert.strictEqual(rRoll.missingCount, 1);
+    assert.strictEqual(h1Ref.getH1RefCache().BTC.openPrice, 91000);
+    assert.strictEqual(h1Ref.getH1RefCache().BTC.closePrice, 91500);
+    assert.strictEqual(h1Ref.getH1RefCache().SOL, undefined, 'SOL lỗi mạng tuyệt đối không được giữ lại mốc tháng 11!');
+
+    // Kiểm tra đồng bộ cặp mốc khi livePrice nằm GIỮA lowerPrice (91000) và upperPrice (91500)
+    const btcLvl = core369.getLevelCache().BTC;
+    assert.ok(btcLvl && btcLvl.longEntry < livePricesDec.BTC && btcLvl.shortEntry > livePricesDec.BTC,
+      `LevelCache BTC sau chuyển tháng phải kẹp đúng 2 phía của giá live ${livePricesDec.BTC}: ${JSON.stringify(btcLvl)}`);
+
+    // Kiểm tra fetchH1Cached sau 08:00:20 VN trả đúng Open/Close tháng 12
+    const decH1Btc = await core369.fetchH1Cached('BTC', { now: tDec08002 });
+    assert.strictEqual(decH1Btc.openPrice, 91000);
+    assert.strictEqual(decH1Btc.closePrice, 91500);
+    assert.strictEqual(decH1Btc.isClosed, true);
+
+    // 11f. 08:01:00 VN (chưa hết 2p cooldown) -> chưa retry SOL; 08:02:30 VN -> tự động nạp bù SOL thành công 3/3!
+    const rCd = await h1Ref.checkMonthTransition(testSyms, livePricesDec, { now: tDec0801, skipDisk: true, batchDelayMs: 0, fetchCandle: mockDecFetch });
+    assert.strictEqual(rCd.transitioned, false);
+    const rRetry = await h1Ref.checkMonthTransition(testSyms, livePricesDec, { now: tDec08023, skipDisk: true, batchDelayMs: 0, fetchCandle: mockDecFetch });
+    assert.strictEqual(rRetry.transitioned, true);
+    assert.strictEqual(rRetry.readyCount, 3);
+    assert.strictEqual(rRetry.missingCount, 0);
+    assert.strictEqual(h1Ref.getH1RefCache().SOL.openPrice, 210);
+    assert.strictEqual(h1Ref.getH1RefCache().SOL.closePrice, 218);
+    assert.ok(core369.getLevelCache().SOL && core369.getLevelCache().SOL.shortEntry > livePricesDec.SOL, 'SOL phải được dựng lưới tháng 12 sau khi nạp bù');
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);

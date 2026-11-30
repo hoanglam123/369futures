@@ -16,24 +16,21 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const { log } = require('./logger');
+const { isIpBanned } = require('./rateLimitGuard');
 
-// Thư mục lưu cache
-function resolveDataDir() {
-  const candidates = [
-    path.resolve(process.cwd(), 'data'),
-    path.resolve(__dirname, '../../../data'),
-    path.resolve(__dirname, '../../data')
-  ];
-  for (const dir of candidates) {
-    if (fs.existsSync(dir)) return dir;
-  }
-  return candidates[0];
-}
-
-const DATA_DIR = resolveDataDir();
+// Thư mục lưu cache chuẩn của bot-new (bot_new/data), có fallback đọc từ thư mục data dùng chung cũ nếu chưa có file
+const BOT_NEW_DATA_DIR = path.resolve(__dirname, '../../data');
+const LEGACY_SHARED_DATA_DIRS = [
+  path.resolve(process.cwd(), 'data'),
+  path.resolve(__dirname, '../../../data'),
+];
+const DATA_DIR = BOT_NEW_DATA_DIR;
 const H1_REF_CACHE_FILE = path.join(DATA_DIR, 'h1_ref_cache.json');
 
 const LEVELS_RANGE = 6;
+// Đệm an toàn 15 giây sau 01:00:00 UTC (08:00:15 VN) để chắc chắn Binance đã chốt xong nến H1 đầu tháng
+const H1_CLOSE_BUFFER_MS = 15_000;
+const RETRY_INCOMPLETE_COOLDOWN_MS = 2 * 60_000; // Nếu có coin lỗi mạng/429 lúc 08:00, tự động thử lại sau 2 phút
 
 function monthStartMs(date = new Date()) {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
@@ -47,8 +44,8 @@ function monthLabel(date = new Date()) {
 
 function isH1CandleClosed(date = new Date()) {
   const startMs = monthStartMs(date);
-  // Nến H1 đầu tháng đóng sau 1 giờ (3600000ms)
-  return (date.getTime() - startMs) >= 3600000;
+  // Nến H1 đầu tháng (00:00–01:00 UTC) đóng hẳn sau 1 giờ + đệm an toàn 15 giây (01:00:15 UTC = 08:00:15 VN)
+  return (date.getTime() - startMs) >= (3_600_000 + H1_CLOSE_BUFFER_MS);
 }
 
 function getBaseUnit(price) {
@@ -103,11 +100,24 @@ function buildLevelGrid(upperPrice, lowerPrice, step, decimals, levelsRange = LE
 // Bộ nhớ cache RAM
 let _h1RefCache = {};
 let _lastMonthProcessed = null;
+let _lastWaitingMonthLogged = null;
+let _lastIncompleteRetryAt = 0;
+let _isTransitionRunning = false;
+
+function _findReadableCacheFile() {
+  if (fs.existsSync(H1_REF_CACHE_FILE)) return H1_REF_CACHE_FILE;
+  for (const dir of LEGACY_SHARED_DATA_DIRS) {
+    const f = path.join(dir, 'h1_ref_cache.json');
+    if (fs.existsSync(f)) return f;
+  }
+  return null;
+}
 
 function loadH1RefCache() {
   try {
-    if (fs.existsSync(H1_REF_CACHE_FILE)) {
-      const raw = JSON.parse(fs.readFileSync(H1_REF_CACHE_FILE, 'utf8'));
+    const fileToRead = _findReadableCacheFile();
+    if (fileToRead) {
+      const raw = JSON.parse(fs.readFileSync(fileToRead, 'utf8'));
       if (raw && typeof raw === 'object') {
         _h1RefCache = raw.items || raw;
         _lastMonthProcessed = raw.monthStart || null;
@@ -121,15 +131,15 @@ function loadH1RefCache() {
   return _h1RefCache;
 }
 
-function saveH1RefCache(monthStart) {
+function saveH1RefCache(monthStart, nowDate = new Date()) {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
     const payload = {
-      monthStart: monthStart || monthStartMs(),
-      monthLabel: monthLabel(),
-      updatedAt: new Date().toISOString(),
+      monthStart: monthStart || monthStartMs(nowDate),
+      monthLabel: monthLabel(nowDate),
+      updatedAt: nowDate.toISOString(),
       count: Object.keys(_h1RefCache).length,
       items: _h1RefCache
     };
@@ -140,14 +150,16 @@ function saveH1RefCache(monthStart) {
 }
 
 /**
- * Fetch 1 nến H1 đầu tháng từ Binance Futures
+ * Fetch 1 nến H1 đầu tháng từ Binance Futures (có bảo vệ isIpBanned)
  */
 async function fetchBinanceH1Candle(symbol, startTimeMs) {
+  if (isIpBanned()) return null;
   const url = 'https://fapi.binance.com/fapi/v1/klines';
   const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
   const params = { symbol: `${cleanSym}USDT`, interval: '1h', startTime: startTimeMs, limit: 1 };
 
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (isIpBanned()) return null;
     try {
       const res = await axios.get(url, { params, timeout: 8000 });
       if (res.data && res.data.length > 0) {
@@ -163,45 +175,105 @@ async function fetchBinanceH1Candle(symbol, startTimeMs) {
       }
       return null;
     } catch (err) {
+      if (isIpBanned() || err?.response?.status === 418 || err?.response?.status === 429) {
+        return null;
+      }
       if (attempt === 2) return null;
-      await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
+      await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
     }
   }
   return null;
 }
 
 /**
- * Khởi tạo và nạp cache nến H1 đầu tháng cho toàn bộ danh sách symbols
+ * Xóa bỏ mọi entry thuộc tháng cũ khỏi RAM cache để tuyệt đối không dùng nhầm mốc tháng cũ
  */
-async function initH1RefCache(symbols = [], forceRefresh = false) {
-  loadH1RefCache();
-  const currentMonthStart = monthStartMs();
-  const isClosed = isH1CandleClosed();
+function pruneStaleMonthEntries(currentMonthStart) {
+  let pruned = 0;
+  for (const sym of Object.keys(_h1RefCache)) {
+    const item = _h1RefCache[sym];
+    if (!item || item.monthStart !== currentMonthStart || item.isClosed !== true) {
+      delete _h1RefCache[sym];
+      pruned++;
+    }
+  }
+  return pruned;
+}
+
+/**
+ * Khởi tạo và nạp cache nến H1 đầu tháng cho toàn bộ danh sách symbols.
+ * TUYỆT ĐỐI KHÔNG fetch hoặc khóa cứng nến H1 đang mở (trước 01:00:15 UTC / 08:00:15 VN ngày mùng 1).
+ */
+async function initH1RefCache(symbols = [], forceRefresh = false, opts = {}) {
+  const nowDate = opts.now instanceof Date ? opts.now : new Date();
+  const skipDisk = Boolean(opts.skipDisk);
+  const fetchFn = typeof opts.fetchCandle === 'function' ? opts.fetchCandle : fetchBinanceH1Candle;
+  const batchSize = Number(opts.batchSize) > 0 ? Number(opts.batchSize) : 10;
+  const batchDelayMs = typeof opts.batchDelayMs === 'number' ? opts.batchDelayMs : 120;
+
+  if (!skipDisk && !forceRefresh && Object.keys(_h1RefCache).length === 0) {
+    loadH1RefCache();
+  }
+
+  const currentMonthStart = monthStartMs(nowDate);
+  const currentMonthStr = monthLabel(nowDate);
+  const isClosed = isH1CandleClosed(nowDate);
+
+  // Chặn tuyệt đối khung 00:00:00–01:00:15 UTC (07:00:00–08:00:15 VN ngày mùng 1):
+  // Nến H1 đầu tháng CHƯA ĐÓNG -> không lưu giá close đang chạy vào cache!
+  if (!isClosed) {
+    const pruned = pruneStaleMonthEntries(currentMonthStart);
+    if (_lastWaitingMonthLogged !== currentMonthStart) {
+      _lastWaitingMonthLogged = currentMonthStart;
+      log.system(`[H1RefCache] ⏳ Tháng mới ${currentMonthStr} vừa mở — đang đợi nến H1 đầu tháng đóng hẳn lúc 01:00:15 UTC (08:00:15 VN) trước khi nạp Open/Close cho ${symbols.length} coin${pruned > 0 ? ` (đã dọn ${pruned} mốc tháng cũ)` : ''}.`);
+    }
+    return _h1RefCache;
+  }
+
+  // Nếu forceRefresh hoặc còn rác tháng cũ/nến chưa đóng -> dọn sạch trước khi nạp tháng mới
+  if (forceRefresh) {
+    _h1RefCache = {};
+  } else {
+    pruneStaleMonthEntries(currentMonthStart);
+  }
 
   const missing = [];
   for (const sym of symbols) {
     const cached = _h1RefCache[sym];
-    const isCurrent = cached && cached.monthStart === currentMonthStart;
-    if (forceRefresh || !cached || !isCurrent || (!cached.isClosed && isClosed)) {
+    const isValidCurrent = cached && cached.monthStart === currentMonthStart && cached.isClosed === true && cached.openPrice > 0 && cached.closePrice > 0;
+    if (forceRefresh || !isValidCurrent) {
       missing.push(sym);
     }
   }
 
   if (missing.length === 0) {
-    log.system(`[H1RefCache] ✓ Đã sẵn sàng mốc H1 đầu tháng cho ${symbols.length} coin (0 REST API calls).`);
+    _lastMonthProcessed = currentMonthStart;
+    log.system(`[H1RefCache] ✓ Đã sẵn sàng mốc H1 đầu tháng (${currentMonthStr}) cho ${symbols.length} coin (0 REST API calls).`);
     return _h1RefCache;
   }
 
-  log.system(`[H1RefCache] Đang cập nhật mốc H1 đầu tháng cho ${missing.length}/${symbols.length} coin...`);
+  log.system(`[H1RefCache] Đang cập nhật mốc Open/Close H1 tháng ${currentMonthStr} cho ${missing.length}/${symbols.length} coin...`);
 
-  // Xử lý song song theo batch 15 coin với delay nhỏ để giữ an toàn rate limit
-  const BATCH_SIZE = 15;
-  for (let i = 0; i < missing.length; i += BATCH_SIZE) {
-    const batch = missing.slice(i, i + BATCH_SIZE);
+  let updatedCount = 0;
+  const failedSymbols = [];
+
+  for (let i = 0; i < missing.length; i += batchSize) {
+    if (!opts.fetchCandle && isIpBanned()) {
+      failedSymbols.push(...missing.slice(i));
+      log.warn(`[H1RefCache] Tạm dừng nạp H1 do IP Ban Guard (${updatedCount}/${missing.length} xong, sẽ tự động nạp bù phần còn lại).`);
+      break;
+    }
+
+    const batch = missing.slice(i, i + batchSize);
     await Promise.all(batch.map(async sym => {
       try {
-        const candle = await fetchBinanceH1Candle(sym, currentMonthStart);
-        if (candle) {
+        const candle = await fetchFn(sym, currentMonthStart);
+        if (
+          candle &&
+          Number.isFinite(candle.open) && candle.open > 0 &&
+          Number.isFinite(candle.close) && candle.close > 0 &&
+          (!candle.closeTime || nowDate.getTime() >= candle.closeTime)
+        ) {
           const openPrice  = candle.open;
           const closePrice = candle.close;
           const step       = getStep(openPrice);
@@ -211,43 +283,70 @@ async function initH1RefCache(symbols = [], forceRefresh = false) {
 
           _h1RefCache[sym] = {
             monthStart: currentMonthStart,
-            monthLabel: monthLabel(),
+            monthLabel: currentMonthStr,
             openPrice,
             closePrice,
+            highPrice: Number.isFinite(candle.high) ? candle.high : upperPrice,
+            lowPrice: Number.isFinite(candle.low) ? candle.low : lowerPrice,
             step,
             decimals,
             upperPrice,
             lowerPrice,
-            candleOpenTime: candle.openTime,
-            isClosed: isClosed || (Date.now() >= candle.closeTime),
+            candleOpenTime: candle.openTime ?? currentMonthStart,
+            isClosed: true,
           };
+          updatedCount++;
+        } else {
+          failedSymbols.push(sym);
         }
       } catch (e) {
+        failedSymbols.push(sym);
         log.warn(`[H1RefCache] Lỗi nạp nến H1 cho ${sym}: ${e.message}`);
       }
     }));
 
-    if (i + BATCH_SIZE < missing.length) {
-      await new Promise(r => setTimeout(r, 40));
+    if (batchDelayMs > 0 && i + batchSize < missing.length) {
+      await new Promise(r => setTimeout(r, batchDelayMs));
     }
   }
 
-  saveH1RefCache(currentMonthStart);
-  _lastMonthProcessed = currentMonthStart;
-  log.system(`[H1RefCache] ✓ Hoàn tất nạp mốc H1 đầu tháng cho ${Object.keys(_h1RefCache).length} coin (đã lưu đĩa).`);
+  if (!skipDisk && Object.keys(_h1RefCache).length > 0) {
+    saveH1RefCache(currentMonthStart, nowDate);
+  }
+
+  if (failedSymbols.length === 0) {
+    _lastMonthProcessed = currentMonthStart;
+    _lastIncompleteRetryAt = 0;
+  } else {
+    // Còn coin thiếu/lỗi (VD: coin mới delist hoặc timeout mạng) -> ghi nhận thời điểm để tự thử lại phần thiếu sau 2 phút
+    _lastIncompleteRetryAt = nowDate.getTime();
+    if (updatedCount > 0) {
+      // Đã xóa tháng cũ & nạp được nhóm hợp lệ -> đánh dấu đã qua bước rollover đầu để lần sau chỉ nạp bù nhóm thiếu (không quét lại toàn bộ 450+ coin)
+      _lastMonthProcessed = currentMonthStart;
+    }
+  }
+
+  log.system(`[H1RefCache] ✓ Hoàn tất nạp mốc H1 tháng ${currentMonthStr}: ${Object.keys(_h1RefCache).length}/${symbols.length} coin hợp lệ${failedSymbols.length > 0 ? ` (còn thiếu ${failedSymbols.length} coin, sẽ tự thử lại sau 2p)` : ' (100%)'}.`);
   return _h1RefCache;
 }
 
 /**
- * Pre-populate các mốc 369 (longEntry, shortEntry, step) cho levelCache
+ * Pre-populate các mốc 369 (longEntry, shortEntry, step) cho levelCache.
+ * CHỈ nạp các coin có mốc H1 ĐÃ ĐÓNG của đúng tháng hiện tại (tránh dùng nhầm mốc tháng cũ).
  */
-function prePopulateLevelCache(symbols = [], priceMap = {}) {
+function prePopulateLevelCache(symbols = [], priceMap = {}, opts = {}) {
+  const nowDate = opts.now instanceof Date ? opts.now : new Date();
+  const currentMonthStart = monthStartMs(nowDate);
   const { setLevelCacheEntry } = require('../pp369/core');
   let populatedCount = 0;
 
+  if (!isH1CandleClosed(nowDate)) {
+    return 0;
+  }
+
   for (const sym of symbols) {
     const entry = _h1RefCache[sym];
-    if (!entry) continue;
+    if (!entry || entry.monthStart !== currentMonthStart || entry.isClosed !== true) continue;
 
     const livePrice = priceMap[sym]?.price || priceMap[sym] || entry.closePrice;
     if (!livePrice || isNaN(livePrice) || livePrice <= 0) continue;
@@ -262,15 +361,17 @@ function prePopulateLevelCache(symbols = [], priceMap = {}) {
     const levelsRange = Math.max(LEVELS_RANGE, distTicks + 5);
 
     const grid = buildLevelGrid(entry.upperPrice, entry.lowerPrice, effectiveStep, effectiveDecimals, levelsRange);
-    const longEntry = grid.filter(l => l.type === 'tren' && l.value <= livePrice).pop();
-    const shortEntry = grid.find(l => l.type === 'duoi' && l.value > (longEntry ? longEntry.value : livePrice));
+    // Đồng bộ chính xác với pp369/core.js: longEntry < livePrice (tren), shortEntry > livePrice (duoi)
+    const longEntry = grid.filter(l => l.type === 'tren' && l.value < livePrice).pop();
+    const shortEntry = grid.find(l => l.type === 'duoi' && l.value > livePrice);
 
     if (longEntry && shortEntry) {
       if (typeof setLevelCacheEntry === 'function') {
         setLevelCacheEntry(sym, {
           longEntry: longEntry.value,
           shortEntry: shortEntry.value,
-          step: effectiveStep
+          step: effectiveStep,
+          monthStart: currentMonthStart,
         });
       }
       populatedCount++;
@@ -281,27 +382,95 @@ function prePopulateLevelCache(symbols = [], priceMap = {}) {
 }
 
 /**
- * Kiểm tra xem có chuyển sang tháng mới chưa.
- * Nếu đã sang tháng mới VÀ nến H1 đầu tiên đã đóng:
- * Tự động kích hoạt làm mới toàn bộ mốc và levelCache.
+ * Kiểm tra xem có cần chuyển giao sang tháng mới (hoặc nạp bù coin còn thiếu sau khi nến H1 đóng) không.
+ * - Trước 01:00:15 UTC (08:00:15 VN ngày mùng 1): dọn sạch mốc tháng cũ trên RAM và chờ nến H1 đóng.
+ * - Sau 01:00:15 UTC: dọn sạch _h1Cache/_levelCache/_h1MonthCache trong core.js, nạp lại toàn bộ mốc H1 tháng mới và dựng lại lưới.
  */
-async function checkMonthTransition(symbols = [], priceMap = {}) {
-  const currentMonth = monthStartMs();
-  if (_lastMonthProcessed && _lastMonthProcessed !== currentMonth) {
-    if (isH1CandleClosed()) {
-      log.system(`[H1RefCache] 🗓️ Phát hiện sang tháng mới (${monthLabel()})! Đang cập nhật lại toàn bộ mốc H1...`);
-      await initH1RefCache(symbols, true);
-      prePopulateLevelCache(symbols, priceMap);
-      _lastMonthProcessed = currentMonth;
-      log.system(`[H1RefCache] ✓ Đã chuyển giao mốc tháng mới thành công.`);
-      return true;
+async function checkMonthTransition(symbols = [], priceMap = {}, opts = {}) {
+  if (_isTransitionRunning) return { transitioned: false, busy: true };
+  const nowDate = opts.now instanceof Date ? opts.now : new Date();
+  const currentMonth = monthStartMs(nowDate);
+  const currentMonthStr = monthLabel(nowDate);
+  const core = require('../pp369/core');
+
+  // 1. Đang ở khung 00:00:00–01:00:15 UTC (07:00:00–08:00:15 VN ngày mùng 1) -> chờ nến H1 đóng
+  if (!isH1CandleClosed(nowDate)) {
+    const hasStale = Object.values(_h1RefCache).some(e => e && e.monthStart !== currentMonth)
+      || (_lastMonthProcessed && _lastMonthProcessed !== currentMonth);
+    if (hasStale || _lastWaitingMonthLogged !== currentMonth) {
+      _h1RefCache = {};
+      if (typeof core.clearMonthlyCaches === 'function') {
+        core.clearMonthlyCaches();
+      }
+      _lastWaitingMonthLogged = currentMonth;
+      log.system(`[H1RefCache] 🗓️ Đã bước sang tháng mới ${currentMonthStr} — đã xóa mốc tháng cũ và chờ nến H1 đầu tháng đóng lúc 01:00:15 UTC (08:00:15 VN).`);
     }
+    return { transitioned: false, waitingForH1Close: true, monthLabel: currentMonthStr };
   }
-  return false;
+
+  // 2. Sau 01:00:15 UTC: kiểm tra thực tế trạng thái cache (kể cả khi bot vừa restart trong khung 07:00–08:00 VN!)
+  const isFirstRollover = _lastMonthProcessed !== currentMonth;
+  const missingCurrent = (symbols || []).filter(sym => {
+    const e = _h1RefCache[sym];
+    return !e || e.monthStart !== currentMonth || e.isClosed !== true;
+  });
+
+  if (!isFirstRollover && missingCurrent.length === 0) {
+    return { transitioned: false, monthLabel: currentMonthStr };
+  }
+
+  // Nếu vừa thử gần đây và bị thiếu/lỗi mạng -> tôn trọng cooldown 2 phút trước khi thử lại (tránh spam Binance mỗi 30s)
+  if (_lastIncompleteRetryAt > 0 && (nowDate.getTime() - _lastIncompleteRetryAt) < RETRY_INCOMPLETE_COOLDOWN_MS) {
+    return { transitioned: false, retryCooldown: true, missingCount: missingCurrent.length, monthLabel: currentMonthStr };
+  }
+
+  _isTransitionRunning = true;
+  try {
+    if (isFirstRollover) {
+      log.system(`[H1RefCache] 🗓️ Phát hiện sang tháng mới (${currentMonthStr}) và nến H1 đầu tháng đã đóng! Đang làm mới toàn bộ mốc Open/Close cho ${symbols.length} coin...`);
+      if (typeof core.clearMonthlyCaches === 'function') {
+        core.clearMonthlyCaches();
+      }
+    } else {
+      log.system(`[H1RefCache] ♻️ Đang nạp bù mốc H1 tháng ${currentMonthStr} cho ${missingCurrent.length} coin còn thiếu...`);
+    }
+
+    await initH1RefCache(symbols, isFirstRollover, opts);
+    const populatedCount = prePopulateLevelCache(symbols, priceMap, opts);
+
+    const readyCount = (symbols || []).filter(sym => {
+      const e = _h1RefCache[sym];
+      return e && e.monthStart === currentMonth && e.isClosed === true;
+    }).length;
+    const stillMissing = Math.max(0, (symbols || []).length - readyCount);
+
+    if (isFirstRollover) {
+      log.system(`[H1RefCache] ✓ Chuyển giao tháng mới ${currentMonthStr} hoàn tất: ${readyCount}/${symbols.length} coin đã cập nhật Open/Close mới (đã dựng lưới ${populatedCount} coin).`);
+    }
+    return {
+      transitioned: true,
+      isFullRollover: isFirstRollover,
+      monthLabel: currentMonthStr,
+      readyCount,
+      populatedCount,
+      missingCount: stillMissing,
+      totalCount: symbols.length,
+    };
+  } finally {
+    _isTransitionRunning = false;
+  }
 }
 
 function getH1RefCache() {
   return _h1RefCache;
+}
+
+function _resetH1RefCacheForTest(state = {}) {
+  _h1RefCache = state.items ? { ...state.items } : {};
+  _lastMonthProcessed = state.lastMonthProcessed ?? null;
+  _lastWaitingMonthLogged = state.lastWaitingMonthLogged ?? null;
+  _lastIncompleteRetryAt = state.lastIncompleteRetryAt ?? 0;
+  _isTransitionRunning = false;
 }
 
 module.exports = {
@@ -310,11 +479,14 @@ module.exports = {
   saveH1RefCache,
   prePopulateLevelCache,
   checkMonthTransition,
+  pruneStaleMonthEntries,
   getH1RefCache,
   monthStartMs,
   monthLabel,
   isH1CandleClosed,
+  H1_CLOSE_BUFFER_MS,
   getStep,
   getDecimals,
-  buildLevelGrid
+  buildLevelGrid,
+  _resetH1RefCacheForTest
 };
