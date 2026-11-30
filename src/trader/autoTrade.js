@@ -2100,8 +2100,10 @@ async function startAutoTrade(coins) {
   // ── Khởi động vòng lặp Tự học Tự động (Autonomous Retraining Loop) ──
   startPeriodicRetrain({ checkIntervalMs: 60 * 60 * 1000, minNewSamples: 20 });
 
-  // ── Khởi động Báo Cáo Tổng Kết Giao Dịch 24H qua Telegram (07:00 UTC+7 mỗi ngày) ──
-  startDailyReportScheduler();
+  // ── Báo Cáo Tổng Kết Giao Dịch 24H qua Telegram (07:00 UTC+7) — Tắt mặc định theo yêu cầu (chỉ bật nếu ENABLE_DAILY_REPORT=true) ──
+  if (process.env.ENABLE_DAILY_REPORT === 'true') {
+    startDailyReportScheduler();
+  }
 
   // ── Đăng ký bộ xử lý nút "⚡ Đẩy Limit" từ Shadow Dashboard lên Binance thật (Bot tiếp quản 100% TP/SL + BE/Fractal) ──
   setPromoteShadowHandler(async (shadowId) => {
@@ -2805,24 +2807,25 @@ async function startAutoTrade(coins) {
         scanWindowStats.ordersDispatched = 0;
 
         const missingNote = missingLvlCount > 0 ? ` (chưa có mốc: ${missingLvlCount})` : '';
-        log.system(
-          `[AutoTrade] 🟢 Nhịp tim 15p | Theo dõi: ${activeCoinList.length} coin | Sát mốc (<=0.5%): ${scanNearby.length} coin${missingNote} | ` +
-          `Quét: ${st.pollCycles} poll + ${st.wsTicks} WS (${st.coinsChecked} lượt coin) | 369: ${st.signals369} | ` +
-          `Lọc: Hard/Grid=${st.rejectHardFilter}, Điểm=${st.rejectScore}, R:R=${st.rejectMath}, AI/Gate=${st.rejectGatekeeper} | Vào lệnh: ${st.ordersDispatched}`
-        );
-
-        // Báo cáo Shadow PnL định kỳ
+        // Đã tắt bắn log/message "NHỊP TIM QUÉT 15 PHÚT" mặc định (chỉ bật khi chủ động đặt ENABLE_HEARTBEAT_LOG=true / ENABLE_HEARTBEAT_TELEGRAM=true)
         let shadowLine = '';
-        try {
-          const shadowStats = getShadowStats();
-          if (shadowStats.totalResolved > 0 || shadowStats.activePositionsCount > 0) {
-            const beStr = shadowStats.totalSavedBE > 0 ? ` | Thoát BE: ${shadowStats.totalSavedBE} lệnh` : '';
-            log.system(`[Shadow PnL] 📊 Thống kê AI Veto: Đang theo dõi: ${shadowStats.activePositionsCount} lệnh | Đã cứu SL: ${shadowStats.totalSavedSL} lệnh (+$${shadowStats.totalSavedUSD})${beStr} | Bỏ lỡ TP: ${shadowStats.totalMissedTP} lệnh (-$${shadowStats.totalMissedUSD}) | Giá trị AI ròng: +$${shadowStats.netValueUSD} USD (Độ chính xác Veto: ${shadowStats.aiVetoAccuracyPct}%)`);
-            shadowLine = `\n👁️ Shadow Veto: <b>${shadowStats.activePositionsCount}</b> đang theo dõi · Cứu SL <b>${shadowStats.totalSavedSL}</b> / Bỏ lỡ TP <b>${shadowStats.totalMissedTP}</b> (${shadowStats.aiVetoAccuracyPct}%)`;
-          }
-        } catch (_) { }
+        if (process.env.ENABLE_HEARTBEAT_LOG === 'true' || process.env.ENABLE_HEARTBEAT_TELEGRAM === 'true') {
+          log.system(
+            `[AutoTrade] 🟢 Nhịp tim 15p | Theo dõi: ${activeCoinList.length} coin | Sát mốc (<=0.5%): ${scanNearby.length} coin${missingNote} | ` +
+            `Quét: ${st.pollCycles} poll + ${st.wsTicks} WS (${st.coinsChecked} lượt coin) | 369: ${st.signals369} | ` +
+            `Lọc: Hard/Grid=${st.rejectHardFilter}, Điểm=${st.rejectScore}, R:R=${st.rejectMath}, AI/Gate=${st.rejectGatekeeper} | Vào lệnh: ${st.ordersDispatched}`
+          );
+          try {
+            const shadowStats = getShadowStats();
+            if (shadowStats.totalResolved > 0 || shadowStats.activePositionsCount > 0) {
+              const beStr = shadowStats.totalSavedBE > 0 ? ` | Thoát BE: ${shadowStats.totalSavedBE} lệnh` : '';
+              log.system(`[Shadow PnL] 📊 Thống kê AI Veto: Đang theo dõi: ${shadowStats.activePositionsCount} lệnh | Đã cứu SL: ${shadowStats.totalSavedSL} lệnh (+$${shadowStats.totalSavedUSD})${beStr} | Bỏ lỡ TP: ${shadowStats.totalMissedTP} lệnh (-$${shadowStats.totalMissedUSD}) | Giá trị AI ròng: +$${shadowStats.netValueUSD} USD (Độ chính xác Veto: ${shadowStats.aiVetoAccuracyPct}%)`);
+              shadowLine = `\n👁️ Shadow Veto: <b>${shadowStats.activePositionsCount}</b> đang theo dõi · Cứu SL <b>${shadowStats.totalSavedSL}</b> / Bỏ lỡ TP <b>${shadowStats.totalMissedTP}</b> (${shadowStats.aiVetoAccuracyPct}%)`;
+            }
+          } catch (_) { }
+        }
 
-        if (process.env.ENABLE_HEARTBEAT_TELEGRAM !== 'false') {
+        if (process.env.ENABLE_HEARTBEAT_TELEGRAM === 'true') {
           const openPosCount = activePositionsMap.size;
           const pendingOrdCount = activeOrdersMap.size;
           const hbMsg =

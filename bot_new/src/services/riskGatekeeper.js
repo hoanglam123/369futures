@@ -606,7 +606,9 @@ function evaluateSignal(sig, marketContext = null) {
   const learnedMinEv = typeof optimalTh.minExpectedEvRoi === 'number' ? optimalTh.minExpectedEvRoi : 0.5;
   const minNetEvRoi = (envMinEv !== undefined && envMinEv !== '') ? parseFloat(envMinEv) : learnedMinEv;
 
-  const isWinProbOk = winProbability >= approvalThreshold;
+  // Làm tròn 1 chữ số thập phân trước khi so ngưỡng (đồng bộ bot-h4 — tránh lỗi ranh giới 46.97% hiển thị "47.0% < 47.0%")
+  const winProbPct = parseFloat((winProbability * 100).toFixed(1));
+  const isWinProbOk = winProbPct >= approvalThresholdPct;
   const isEvOk = netEvRoi >= minNetEvRoi;
   const isStandardApproved = isWinProbOk && isEvOk;
 
@@ -614,7 +616,6 @@ function evaluateSignal(sig, marketContext = null) {
   // Đồng bộ 100% bot-h4: chỉ mở khi kèo sạch mọi bão nến/đâm thủng/spread/tường L2/BTC Flash SEVERE,
   // R:R gốc >= 1.80, NetEV >= minNetEvRoi, Confluence mạnh, và WinProb trong [max(40%, threshold - 7%), threshold).
   const enableBorderline = process.env.ENABLE_BORDERLINE_LANE !== 'false';
-  const winProbPct = winProbability * 100;
   const borderlineMinProbPct = Math.max(
     parseFloat(process.env.BORDERLINE_MIN_WINPROB || '40.0'),
     approvalThresholdPct - parseFloat(process.env.BORDERLINE_MAX_GAP_PCT || '7.0')

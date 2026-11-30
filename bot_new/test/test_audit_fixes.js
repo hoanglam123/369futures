@@ -599,11 +599,12 @@ async function run() {
   });
 
   await test('Bỏ cộng tay +1%/+2% threshold, VOL_DRY trung tính 1.00 & nhận diện S/R 4H mới (BNB/ZETA)', async () => {
+    const learnedTh = aiReviewerH4.getAIModelConfig()?.optimalThresholds?.uniform ?? 48;
     const bnbRes = aiReviewerH4.evaluateSignalWithAI(
       { symbol: 'BNB', signal: 'LONG', targetLevel: 539.67, score: 7, marketCapRank: 4, gridWidthPct: 4.0, actualSlPct: 3.24, actualTpPct: 5.36, leverage: 5, scoreReasons: ['Tại S/R 4H (0.1%, 1x test) (+2)', 'EMA 1H thuận LONG (+1)'] },
       { btcWave: 'BTC_COUNTER', trend: 'TREND_CONFLICT', marketMetrics: { m15RangePct: 0.5, m15VolRatio: 0.35, h1RangePct: 1.8, h1VolRatio: 0.9 } }
     );
-    assert.strictEqual(bnbRes.threshold, 50, `Threshold phải giữ nguyên mốc AI tự học (50%), không cộng tay lên 51%: ${bnbRes.threshold}`);
+    assert.strictEqual(bnbRes.threshold, learnedTh, `Threshold phải giữ nguyên mốc AI tự học (${learnedTh}%), không cộng tay: ${bnbRes.threshold}`);
     assert.ok(!bnbRes.keyFactors.some(f => f.includes('VOL_DRY')), `VOL_DRY phải trung tính 1.00, không phạt -8%: ${JSON.stringify(bnbRes.keyFactors)}`);
     assert.ok(!bnbRes.reason.includes('thiếu cản'), `BNB có 'Tại S/R 4H' tuyệt đối không được báo thiếu cản: ${bnbRes.reason}`);
 
@@ -611,7 +612,7 @@ async function run() {
       { symbol: 'ZETA', signal: 'LONG', targetLevel: 0.02526, score: 8, marketCapRank: 336, gridWidthPct: 4.0, actualSlPct: 3.24, actualTpPct: 5.36, leverage: 3, scoreReasons: ['Gần S/R 4H (0.2%, 2x test) (+1)', '[Độ nảy M1] Giá chớm nảy (0.8% < 1.5%)'] },
       { btcWave: 'BTC_COUNTER', trend: 'TREND_CONFLICT', marketMetrics: { m15RangePct: 0.5, m15VolRatio: 0.35, h1RangePct: 1.8, h1VolRatio: 0.9 } }
     );
-    assert.strictEqual(zetaRes.threshold, 50, `ZETA không được bị cộng tay +2% lên 52%: ${zetaRes.threshold}`);
+    assert.strictEqual(zetaRes.threshold, learnedTh, `ZETA không được bị cộng tay +2% lên ${learnedTh + 2}%: ${zetaRes.threshold}`);
     assert.ok(!zetaRes.reason.includes('thiếu cản'), `ZETA có 'Gần S/R 4H' không được báo thiếu cản: ${zetaRes.reason}`);
 
     // bot-new VOL_DRY cũng phải trung tính 1.00
@@ -763,6 +764,19 @@ async function run() {
     assert.strictEqual(eligRes.eligible, true, `RR_BLOCKED_BY_MAJOR_SR phải đủ điều kiện cho Shadow Re-Eval xét lại: ${JSON.stringify(eligRes)}`);
     const trainPySrc = fs.readFileSync(path.join(__dirname, '..', '..', 'scripts', 'train_ai_model.py'), 'utf8');
     assert.ok(trainPySrc.includes('RR_BLOCKED_BY_MAJOR_SR') && trainPySrc.includes('excludeFromRetrain'), 'train_ai_model.py phải loại trừ RR_BLOCKED_BY_MAJOR_SR khỏi mẫu train');
+
+    // 9. Tắt mặc định Heartbeat 15p (cả 2 bot), tắt DailyReporter 07:00 mặc định, sửa làm tròn WinProb bot-new & trung tính CVD_DIVERGENCE_OPPOSING bot-h4
+    assert.ok(atSrc.includes("process.env.ENABLE_HEARTBEAT_TELEGRAM === 'true'"), 'bot-h4 phải tắt mặc định Telegram NHỊP TIM QUÉT 15 PHÚT');
+    assert.ok(atSrc.includes("process.env.ENABLE_DAILY_REPORT === 'true'"), 'bot-h4 phải tắt mặc định DailyReporter 07:00');
+    const jobSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'job.js'), 'utf8');
+    assert.ok(jobSrc.includes("process.env.ENABLE_HEARTBEAT_TELEGRAM === 'true'"), 'bot-new phải tắt mặc định Telegram NHỊP TIM QUÉT 15 PHÚT');
+    const gkSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'riskGatekeeper.js'), 'utf8');
+    assert.ok(gkSrc.includes('const winProbPct = parseFloat((winProbability * 100).toFixed(1));') && gkSrc.includes('const isWinProbOk = winProbPct >= approvalThresholdPct;'), 'bot-new phải so ngưỡng theo winProbPct làm tròn 1 chữ số thập phân');
+    const cvdOppH4 = aiReviewerH4.evaluateSignalWithAI(
+      { symbol: 'AERO', signal: 'LONG', targetLevel: 1.0, score: 8.5, marketCapRank: 93, gridWidthPct: 4.0, actualSlPct: 4.5, actualTpPct: 9.0, leverage: 3, scoreReasons: [] },
+      { microstructure: { cvd: 'CVD_DIVERGENCE_OPPOSING', spread: 'SPREAD_TIGHT_SAFE', wall: 'WALL_CLEAR_PATH' } }
+    );
+    assert.ok(!cvdOppH4.keyFactors.some(f => f.includes('CVD_DIVERGENCE_OPPOSING')), `bot-h4 CVD_DIVERGENCE_OPPOSING phải trung tính 1.00: ${JSON.stringify(cvdOppH4.keyFactors)}`);
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);

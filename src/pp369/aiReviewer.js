@@ -1280,7 +1280,10 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
       }
     }
 
-    // Nhóm 1 (Sub-5m Microstructure): CVD 5p giảm thưởng ảo; BTC Flash 3p & Tường L2 tức thời giảm phạt cho lệnh giữ nhiều giờ
+    // Nhóm 1 (Sub-5m Microstructure): CVD 5p trung tính hóa phân kỳ ngược (không để trọng số cũ x0.80 phạt oan) & giảm thưởng ảo; BTC Flash 3p & Tường L2 tức thời giảm phạt cho lệnh giữ nhiều giờ
+    if (cat === 'cvd_momentum' && val === 'CVD_DIVERGENCE_OPPOSING') {
+      mult = 1.00;
+    }
     if (cat === 'cvd_momentum' && val === 'CVD_SURGE_ALIGNED' && isWideSlOrLowLev) {
       mult = Math.min(mult, 1.05);
     }

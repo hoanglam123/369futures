@@ -56,43 +56,67 @@ function saveRetrainState(state) {
 }
 
 /**
+ * Đếm số dòng thỏa điều kiện bằng bộ đệm 64KB (tránh fs.readFileSync 50MB gây OOM trên VPS RAM thấp)
+ */
+function countMatchingLinesChunked(filePath, matcher) {
+  if (!fs.existsSync(filePath)) return 0;
+  let count = 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const CHUNK_SIZE = 64 * 1024;
+    const buf = Buffer.alloc(CHUNK_SIZE);
+    let leftover = '';
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, CHUNK_SIZE, null)) > 0) {
+      const chunkStr = leftover + buf.toString('utf8', 0, bytesRead);
+      const parts = chunkStr.split('\n');
+      leftover = parts.pop() || '';
+      for (let i = 0; i < parts.length; i++) {
+        const line = parts[i];
+        if (line && matcher(line)) count++;
+      }
+    }
+    if (leftover && matcher(leftover)) count++;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch (_) {}
+    }
+  }
+  return count;
+}
+
+/**
  * Get detailed sample breakdown from real trades and shadow trades
  */
 function getDatasetBreakdown() {
   let realCount = 0;
   let shadowCount = 0;
 
-  // 1. Đếm lệnh thật đã EXIT
+  // 1. Đếm lệnh thật đã EXIT (đọc chunked 64KB chống OOM)
   try {
-    if (fs.existsSync(DATASET_FILE)) {
-      const lines = fs.readFileSync(DATASET_FILE, 'utf8').trim().split('\n');
-      for (const l of lines) {
-        if (!l) continue;
-        if (l.includes('"type":"EXIT"') && !l.includes('"isShadow":true')) {
-          realCount++;
-        }
-      }
-    }
+    realCount = countMatchingLinesChunked(
+      DATASET_FILE,
+      (l) => l.includes('"type":"EXIT"') && !l.includes('"isShadow":true')
+    );
   } catch (e) {
     _logger.warn(`Lỗi đếm dataset real samples: ${e.message}`);
   }
 
-  // 2. Đếm lệnh Shadow đã kết thúc rõ ràng (đã chạm TP, SL hoặc BE)
+  // 2. Đếm lệnh Shadow đã kết thúc rõ ràng (đọc chunked 64KB chống OOM, bỏ qua mẫu excludeFromRetrain / RR_BLOCKED)
   try {
-    if (fs.existsSync(SHADOW_HISTORY_FILE)) {
-      const lines = fs.readFileSync(SHADOW_HISTORY_FILE, 'utf8').trim().split('\n');
-      for (const l of lines) {
-        if (!l) continue;
-        if (l.includes('"outcome":"MISSED_TP"') ||
-            l.includes('"outcome":"SAVED_SL"') ||
-            l.includes('"outcome":"SAVED_BE"') ||
-            l.includes('"outcome":"TP"') ||
-            l.includes('"outcome":"SL"') ||
-            l.includes('"outcome":"BE"')) {
-          shadowCount++;
-        }
-      }
-    }
+    shadowCount = countMatchingLinesChunked(
+      SHADOW_HISTORY_FILE,
+      (l) =>
+        !l.includes('"excludeFromRetrain":true') &&
+        !l.includes('RR_BLOCKED_BY_MAJOR_SR') &&
+        (l.includes('"outcome":"MISSED_TP"') ||
+          l.includes('"outcome":"SAVED_SL"') ||
+          l.includes('"outcome":"SAVED_BE"') ||
+          l.includes('"outcome":"TP"') ||
+          l.includes('"outcome":"SL"') ||
+          l.includes('"outcome":"BE"'))
+    );
   } catch (e) {
     _logger.warn(`Lỗi đếm dataset shadow samples: ${e.message}`);
   }

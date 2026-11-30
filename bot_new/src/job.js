@@ -685,22 +685,24 @@ async function run369AlertScan() {
       _scanWindowStats.rejectScore = 0;
 
       const missingNote = missingLvlCount > 0 ? ` (chưa có mốc: ${missingLvlCount})` : '';
-      log.system(
-        `[AutoTrade] 🟢 Nhịp tim 15p | Theo dõi: ${symbols.length} coin | Sát mốc (<=0.5%): ${scanNearby.length} coin${missingNote} | ` +
-        `Quét: ${st.pollCycles} poll + ${st.wsTicks} WS (${st.coinsChecked} lượt coin) | 369: ${st.signals369} | ` +
-        `Lọc: Hard=${st.rejectHardFilter}, Điểm=${st.rejectScore}, R:R=${st.rejectMath}, Gate=${st.rejectGatekeeper} | Vào lệnh: ${st.ordersDispatched}`
-      );
-
+      // Đã tắt bắn log/message "NHỊP TIM QUÉT 15 PHÚT" mặc định (chỉ bật khi chủ động đặt ENABLE_HEARTBEAT_LOG=true / ENABLE_HEARTBEAT_TELEGRAM=true)
       let shadowLine = '';
-      try {
-        const shadowStats = getShadowStats();
-        if (shadowStats && (shadowStats.activeCount > 0 || shadowStats.totalSavedSl > 0 || shadowStats.totalMissedTp > 0)) {
-          log.system(`[Shadow PnL] 📊 Thống kê AI Veto: Đang theo dõi: ${shadowStats.activeCount} lệnh | Đã cứu SL: ${shadowStats.totalSavedSl} lệnh (+$${shadowStats.savedUsd}) | Bỏ lỡ TP: ${shadowStats.totalMissedTp} lệnh (-$${shadowStats.missedUsd}) | Giá trị AI ròng: +$${shadowStats.netSavedUsd} USD (Độ chính xác Veto: ${shadowStats.vetoAccuracyPct}%)`);
-          shadowLine = `\n👁️ Shadow Veto: <b>${shadowStats.activeCount}</b> đang theo dõi · Cứu SL <b>${shadowStats.totalSavedSl}</b> / Bỏ lỡ TP <b>${shadowStats.totalMissedTp}</b> (${shadowStats.vetoAccuracyPct}%)`;
-        }
-      } catch (_) {}
+      if (process.env.ENABLE_HEARTBEAT_LOG === 'true' || process.env.ENABLE_HEARTBEAT_TELEGRAM === 'true') {
+        log.system(
+          `[AutoTrade] 🟢 Nhịp tim 15p | Theo dõi: ${symbols.length} coin | Sát mốc (<=0.5%): ${scanNearby.length} coin${missingNote} | ` +
+          `Quét: ${st.pollCycles} poll + ${st.wsTicks} WS (${st.coinsChecked} lượt coin) | 369: ${st.signals369} | ` +
+          `Lọc: Hard=${st.rejectHardFilter}, Điểm=${st.rejectScore}, R:R=${st.rejectMath}, Gate=${st.rejectGatekeeper} | Vào lệnh: ${st.ordersDispatched}`
+        );
+        try {
+          const shadowStats = getShadowStats();
+          if (shadowStats && (shadowStats.activeCount > 0 || shadowStats.totalSavedSl > 0 || shadowStats.totalMissedTp > 0)) {
+            log.system(`[Shadow PnL] 📊 Thống kê AI Veto: Đang theo dõi: ${shadowStats.activeCount} lệnh | Đã cứu SL: ${shadowStats.totalSavedSl} lệnh (+$${shadowStats.savedUsd}) | Bỏ lỡ TP: ${shadowStats.totalMissedTp} lệnh (-$${shadowStats.missedUsd}) | Giá trị AI ròng: +$${shadowStats.netSavedUsd} USD (Độ chính xác Veto: ${shadowStats.vetoAccuracyPct}%)`);
+            shadowLine = `\n👁️ Shadow Veto: <b>${shadowStats.activeCount}</b> đang theo dõi · Cứu SL <b>${shadowStats.totalSavedSl}</b> / Bỏ lỡ TP <b>${shadowStats.totalMissedTp}</b> (${shadowStats.vetoAccuracyPct}%)`;
+          }
+        } catch (_) {}
+      }
 
-      if (process.env.ENABLE_HEARTBEAT_TELEGRAM !== 'false') {
+      if (process.env.ENABLE_HEARTBEAT_TELEGRAM === 'true') {
         const hbMsg =
           `💓 <b>NHỊP TIM QUÉT 15 PHÚT — BOT-NEW</b>\n` +
           `━━━━━━━━━━━━━━━━\n` +
