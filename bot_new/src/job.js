@@ -20,8 +20,8 @@ const { getFundingRates } = require('./collectors/fundingRates');
 const { analyzeMarket } = require('./services/aiAnalysis');
 const { sendMessages, sendErrorAlert } = require('./services/telegram');
 const { buildMarketMessage, buildAnalysisMessage } = require('./formatters/message');
-const { parseTrades, addTrades, registerPromotedTrade, getActiveTrades } = require('./services/tradeMonitor');
-const { generateQuantitativeTrade, processCandidateSetups, consumeEngineScanStats, MIN_SCORE_TIER1, MIN_SCORE_TIER2 } = require('./services/signalEngine');
+const { parseTrades, addTrades, registerPromotedTrade, getActiveTrades, setPendingLimitReevalHandler } = require('./services/tradeMonitor');
+const { generateQuantitativeTrade, evaluatePendingLimitGatekeeper, processCandidateSetups, consumeEngineScanStats, MIN_SCORE_TIER1, MIN_SCORE_TIER2 } = require('./services/signalEngine');
 const { getAllActiveFuturesSymbols, filterSymbolsByGrid } = require('./services/dynamicUniverse');
 const { parseFundingTrades, addFundingTrades } = require('./services/fundingTracker');
 const { getTAReport, getFullTA, STABLECOINS } = require('./collectors/technicalAnalysis');
@@ -1516,12 +1516,128 @@ async function runShadowReevaluation() {
   }
 }
 
+/**
+ * Tái chấm điểm Confluence (gồm Hard Filters) + AI Risk Gatekeeper mỗi 2H cho lệnh LIMIT đang chờ khớp.
+ * Thay thế hoàn toàn cơ chế hủy cứng sau 15 phút (LIMIT_TIMEOUT) / 1.5h (ENTRY_EXPIRY).
+ * Trả về:
+ *   - { keep: true, score, winProbability, reason } → Đạt chuẩn, giữ tiếp lệnh LIMIT
+ *   - { keep: false, score, winProbability, reason } → Không còn đạt chuẩn, hủy LIMIT
+ *   - { keep: true, error } → Lỗi mạng/API tạm thời (fail-open, thử lại sau 15p)
+ */
+async function reevaluatePendingLimitTrade(trade, currentPrice) {
+  if (!trade || !trade.symbol) return { keep: true, error: 'INVALID_TRADE' };
+  const sym = String(trade.symbol).toUpperCase().replace(/USDT$/i, '');
+  const direction = String(trade.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+  const entryPrice = Number(trade.entryPrice || 0);
+
+  if (isIpBanned()) {
+    return { keep: true, error: 'IP_BANNED' };
+  }
+
+  try {
+    if (!_lastMarketData) _lastMarketData = {};
+    if (!_lastMarketData.ta) _lastMarketData.ta = {};
+
+    // 1. Nạp TA tươi mới cho coin và BTC
+    const [taFresh, btcFresh] = await Promise.all([
+      getFullTA(sym).catch(() => null),
+      (!_lastMarketData.ta['BTC'] || !_lastMarketData.ta['BTC']._fetchedAt || (Date.now() - _lastMarketData.ta['BTC']._fetchedAt > 15 * 60_000))
+        ? getFullTA('BTC').catch(() => null)
+        : Promise.resolve(_lastMarketData.ta['BTC']),
+    ]);
+
+    if (taFresh) {
+      taFresh._fetchedAt = Date.now();
+      _lastMarketData.ta[sym] = taFresh;
+    }
+    if (btcFresh && btcFresh !== _lastMarketData.ta['BTC']) {
+      btcFresh._fetchedAt = Date.now();
+      _lastMarketData.ta['BTC'] = btcFresh;
+    }
+
+    const ta = taFresh || _lastMarketData.ta[sym];
+    const btcTA = btcFresh || _lastMarketData.ta['BTC'] || null;
+    if (!ta) {
+      return { keep: true, error: 'TA_FETCH_FAILED' };
+    }
+
+    // 2. Nạp On-Demand Whale + Derivatives nếu chưa có cache tươi
+    await ensureSymbolOnDemandMacro(sym);
+
+    const levelCache = getLevelCache() || {};
+    const cachedLvl = levelCache[sym] || null;
+    const sig369Stub = {
+      symbol: sym,
+      signal: direction,
+      targetLevel: entryPrice,
+      currentPrice: currentPrice || ta.price || entryPrice,
+      step: cachedLvl?.step || null,
+      decimals: cachedLvl?.decimals || null,
+    };
+
+    // 3. Chấm lại Confluence Score (gồm toàn bộ Hard Filters bên trong scoreSetup)
+    const score = scoreSetup(
+      sym,
+      direction,
+      ta,
+      _lastMarketData.whale ?? {},
+      _lastMarketData.derivatives ?? {},
+      _lastMarketData.funding ?? null,
+      _lastMarketData.fearGreed ?? { value: 50 },
+      _lastMarketData.social ?? {},
+      btcTA,
+      sig369Stub
+    );
+
+    const isTier1 = FIXED_COINS.includes(sym);
+    const minRequired = isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2;
+    const totalScore = typeof score?.total === 'number' ? score.total : 0;
+
+    if (!score || score.disqualified || typeof score.total !== 'number' || score.total < minRequired) {
+      const reason = score?.disqualified
+        ? `Hard Filter / Confluence loại: ${score.disqualifyReason || 'DISQUALIFIED'}`
+        : `Confluence ${totalScore.toFixed(1)}đ < ${minRequired}đ`;
+      return { keep: false, score: totalScore, reason };
+    }
+
+    // 4. Thẩm định lại qua AI Risk Gatekeeper (vi cấu trúc nến H1/M15 + L2 Orderbook + BTC Flash)
+    const marketCtx = {
+      ..._lastMarketData,
+      signals369: { ...(_lastMarketData.signals369 || {}), [sym]: sig369Stub },
+    };
+    const aiRes = await evaluatePendingLimitGatekeeper(trade, score, marketCtx);
+    if (!aiRes || !aiRes.approved) {
+      return {
+        keep: false,
+        score: totalScore,
+        winProbability: aiRes?.winProbability,
+        reason: `AI VETO: ${aiRes?.reason || 'LOW_PROB'}`
+      };
+    }
+
+    const winPct = typeof aiRes.winProbability === 'number' ? (aiRes.winProbability * 100).toFixed(1) : '?';
+    const thPct = typeof aiRes.approvalThresholdPct === 'number' ? aiRes.approvalThresholdPct.toFixed(1) : '50.0';
+    return {
+      keep: true,
+      score: totalScore,
+      winProbability: aiRes.winProbability,
+      reason: `Score ${totalScore.toFixed(1)}đ >= ${minRequired}đ | AI ${winPct}% [ngưỡng ${thPct}%]`
+    };
+  } catch (err) {
+    return { keep: true, error: err.message };
+  }
+}
+
+// Tự động đăng ký handler Chấm lại 2H cho lệnh LIMIT đang chờ khớp vào TradeMonitor
+setPendingLimitReevalHandler(reevaluatePendingLimitTrade);
+
 module.exports = {
   runJob,
   isJobRunning,
   run369AlertScan,
   runMacroRefresh,
   runShadowReevaluation,
+  reevaluatePendingLimitTrade,
   isShadowEligibleForReeval,
   initPriceTickListener,
   setScanPaused,

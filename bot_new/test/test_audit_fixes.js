@@ -777,6 +777,130 @@ async function run() {
       { microstructure: { cvd: 'CVD_DIVERGENCE_OPPOSING', spread: 'SPREAD_TIGHT_SAFE', wall: 'WALL_CLEAR_PATH' } }
     );
     assert.ok(!cvdOppH4.keyFactors.some(f => f.includes('CVD_DIVERGENCE_OPPOSING')), `bot-h4 CVD_DIVERGENCE_OPPOSING phải trung tính 1.00: ${JSON.stringify(cvdOppH4.keyFactors)}`);
+
+    // 10. Bỏ hủy LIMIT sau 15 phút (và 1.5h ENTRY_EXPIRY cũ) trên cả 2 bot, thay bằng chấm lại Confluence + AI Reviewer mỗi 2H
+    assert.ok(atSrc.includes("process.env.ENABLE_LEGACY_LIMIT_TIMEOUT === 'true'"), 'bot-h4 phải tắt mặc định LIMIT_TIMEOUT 15 phút cũ');
+    assert.ok(atSrc.includes("PENDING_LIMIT_REEVAL_HOURS || '2'") && atSrc.includes('LIMIT_REEVAL_2H_CANCEL'), 'bot-h4 phải có cơ chế chấm lại Confluence + AI Reviewer mỗi 2H');
+    assert.ok(tmSrc.includes("process.env.ENABLE_LEGACY_LIMIT_TIMEOUT === 'true'"), 'bot-new phải tắt mặc định LIMIT_TIMEOUT 15 phút cũ');
+    assert.ok(tmSrc.includes("process.env.ENABLE_LEGACY_ENTRY_EXPIRY === 'true'"), 'bot-new phải tắt mặc định ENTRY_EXPIRY 1.5h cũ');
+    assert.ok(jobSrc.includes('setPendingLimitReevalHandler(reevaluatePendingLimitTrade)'), 'bot-new job.js phải tự động đăng ký handler chấm lại LIMIT 2H');
+
+    const { getPendingLimitReevalMs, runPendingLimitReevalIfDue } = require('../src/services/tradeMonitor');
+    const { evaluatePendingLimitGatekeeper } = require('../src/services/signalEngine');
+    const { reevaluatePendingLimitTrade } = require('../src/job');
+    const { isLevelBounceCooldown } = require('../src/services/bounceCancel');
+    assert.strictEqual(typeof evaluatePendingLimitGatekeeper, 'function', 'signalEngine phải export evaluatePendingLimitGatekeeper');
+    assert.strictEqual(typeof reevaluatePendingLimitTrade, 'function', 'job.js phải export reevaluatePendingLimitTrade');
+    assert.strictEqual(getPendingLimitReevalMs(), 2 * 3_600_000, 'Chu kỳ chấm lại LIMIT mặc định phải là 2 giờ');
+
+    const now2h = Date.now();
+    // 10a. Chưa tới 2H (1h50p) → không chấm lại, giữ nguyên lệnh
+    let calledNotDue = false;
+    const trNotDue = {
+      id: 'TEST_NOT_DUE', symbol: 'TESTA', direction: 'LONG', entryPrice: 1.0, slPrice: 0.95, targetPrice: 1.08,
+      entryFilled: false, status: 'active', binanceEntryOrderId: '1001',
+      recommendedAt: new Date(now2h - 110 * 60_000),
+    };
+    const rNotDue = await runPendingLimitReevalIfDue(trNotDue, 1.01, now2h, 110 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => { calledNotDue = true; return { keep: false, reason: 'SHOULD_NOT_RUN' }; },
+      client: { isEnabled: () => false },
+    });
+    assert.strictEqual(rNotDue.action, 'not_due');
+    assert.strictEqual(calledNotDue, false);
+    assert.strictEqual(trNotDue.status, 'active');
+
+    // 10b. Đủ 2H + PASS Confluence & AI → Giữ tiếp LIMIT, cập nhật lastPendingReevalAt & pendingReevalCount, lần check ngay sau chưa đủ 2H mới
+    let cancelCallsPass = 0;
+    const trPass = {
+      id: 'TEST_PASS_2H', symbol: 'TESTB', direction: 'LONG', entryPrice: 2.0, slPrice: 1.9, targetPrice: 2.15,
+      entryFilled: false, status: 'active', binanceEntryOrderId: '1002',
+      recommendedAt: new Date(now2h - 125 * 60_000),
+    };
+    const rPass = await runPendingLimitReevalIfDue(trPass, 2.02, now2h, 125 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => ({ keep: true, score: 8.5, winProbability: 0.562, reason: 'Score 8.5đ >= 8đ | AI 56.2%' }),
+      client: {
+        isEnabled: () => true,
+        getPositionAmt: async () => 0,
+        cancelEntryOrder: async () => { cancelCallsPass++; },
+      },
+    });
+    assert.strictEqual(rPass.action, 'kept');
+    assert.strictEqual(cancelCallsPass, 0);
+    assert.strictEqual(trPass.status, 'active');
+    assert.strictEqual(trPass.lastPendingReevalAt, now2h);
+    assert.strictEqual(trPass.pendingReevalCount, 1);
+    assert.strictEqual(trPass.confluenceScore, 8.5);
+    assert.strictEqual(trPass.winProbability, 56.2);
+    // 5 phút sau lần pass không được chấm lại sớm
+    const rWaitNext = await runPendingLimitReevalIfDue(trPass, 2.02, now2h + 5 * 60_000, 130 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => ({ keep: false, reason: 'SHOULD_WAIT_2H' }),
+      client: { isEnabled: () => false },
+    });
+    assert.strictEqual(rWaitNext.action, 'not_due');
+
+    // 10c. Đủ 2H + FAIL (Score giảm / AI VETO) → Hủy LIMIT trên sàn, gắn cancelReason & khóa mốc 30p
+    let cancelCallsFail = 0;
+    const trFail = {
+      id: 'TEST_FAIL_2H', symbol: 'TESTC', direction: 'SHORT', entryPrice: 3.1234, targetLevel: 3.1234, slPrice: 3.25, targetPrice: 2.9,
+      entryFilled: false, status: 'active', binanceEntryOrderId: '1003',
+      recommendedAt: new Date(now2h - 130 * 60_000),
+    };
+    const rFail = await runPendingLimitReevalIfDue(trFail, 3.05, now2h, 130 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => ({ keep: false, score: 6.0, reason: 'Confluence 6.0đ < 8đ' }),
+      client: {
+        isEnabled: () => true,
+        getPositionAmt: async () => 0,
+        cancelEntryOrder: async () => { cancelCallsFail++; },
+      },
+    });
+    assert.strictEqual(rFail.action, 'canceled');
+    assert.strictEqual(cancelCallsFail, 1);
+    assert.strictEqual(trFail.status, 'canceled');
+    assert.strictEqual(trFail.cancelReason, 'limit_reeval_2h_cancel');
+    assert.strictEqual(isLevelBounceCooldown('TESTC', 3.1234), true, 'Hủy LIMIT sau chấm lại 2H phải khóa mốc 30p tránh đặt lại ngay');
+
+    // 10d. Đủ 2H nhưng lệnh thực tế đã khớp trên Binance (WS fill bị miss) → Recover TP/SL, KHÔNG hủy
+    let tpPlacedRec = 0, slPlacedRec = 0, cancelCallsRec = 0;
+    const trRec = {
+      id: 'TEST_REC_2H', symbol: 'TESTD', direction: 'LONG', entryPrice: 4.0, slPrice: 3.8, targetPrice: 4.3,
+      entryFilled: false, status: 'active', binanceEntryOrderId: '1004',
+      recommendedAt: new Date(now2h - 125 * 60_000),
+    };
+    const rRec = await runPendingLimitReevalIfDue(trRec, 4.01, now2h, 125 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => ({ keep: false, reason: 'WOULD_CANCEL_IF_UNFILLED' }),
+      client: {
+        isEnabled: () => true,
+        getPositionAmt: async () => 10,
+        placeTPAfterEntry: async () => { tpPlacedRec++; return 'TP99'; },
+        placeSLAfterFill: async () => { slPlacedRec++; return 'SL99'; },
+        cancelEntryOrder: async () => { cancelCallsRec++; },
+      },
+    });
+    assert.strictEqual(rRec.action, 'recovered');
+    assert.strictEqual(trRec.entryFilled, true);
+    assert.strictEqual(tpPlacedRec, 1);
+    assert.strictEqual(slPlacedRec, 1);
+    assert.strictEqual(cancelCallsRec, 0);
+
+    // 10e. Lỗi API/TA tạm thời → Fail-open giữ lệnh và hẹn thử lại sau 15 phút
+    const trErr = {
+      id: 'TEST_ERR_2H', symbol: 'TESTE', direction: 'LONG', entryPrice: 5.0, slPrice: 4.8, targetPrice: 5.3,
+      entryFilled: false, status: 'active', binanceEntryOrderId: '1005',
+      recommendedAt: new Date(now2h - 125 * 60_000),
+    };
+    const rErr = await runPendingLimitReevalIfDue(trErr, 5.05, now2h, 125 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => ({ keep: true, error: 'TA_FETCH_FAILED' }),
+      client: { isEnabled: () => false },
+    });
+    assert.strictEqual(rErr.action, 'retry_later');
+    assert.strictEqual(trErr.status, 'active');
+    assert.strictEqual(trErr.lastPendingReevalAt, now2h - 2 * 3_600_000 + 15 * 60_000);
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);

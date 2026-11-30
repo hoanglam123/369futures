@@ -143,7 +143,7 @@ function recordShadowTradeOutcome({ symbol, signal, outcome, pnlUsd = 0, roi = 0
   if (!_state.isStandDown) return;
 
   // Bỏ qua các lệnh hủy chờ Limit do Bounce Cancel hoặc Timeout
-  if (outcome === 'BOUNCE_CANCEL' || outcome === 'LIMIT_TIMEOUT') return;
+  if (outcome === 'BOUNCE_CANCEL' || outcome === 'LIMIT_TIMEOUT' || outcome === 'LIMIT_REEVAL_2H_CANCEL') return;
 
   const now = Date.now();
   const isWinOrBE = outcome === 'MISSED_TP' || outcome === 'SAVED_BE' || roi >= 0 || pnlUsd >= 0;

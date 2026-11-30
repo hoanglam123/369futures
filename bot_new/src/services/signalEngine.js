@@ -603,8 +603,119 @@ async function processCandidateSetups(allScores, marketData = null, topCap = MAX
   return generatedTrades;
 }
 
+/**
+ * Thẩm định lại qua AI Risk Gatekeeper (0 Token) cho lệnh LIMIT đang chờ khớp (chu kỳ 2H).
+ * Dùng nến H1/M15 tươi mới, L2 Orderbook Microstructure, BTC Flash và SL/TP/Leverage của chính lệnh đang treo.
+ */
+async function evaluatePendingLimitGatekeeper(trade, scoreObj, marketData = null) {
+  const symbol = String(trade.symbol || '').toUpperCase().replace(/USDT$/, '');
+  const direction = String(trade.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+  const entryPrice = Number(trade.entryPrice || 0);
+  const isTier1 = FIXED_COINS.includes(symbol);
+  const ta = marketData?.ta?.[symbol] || null;
+  const realRank = trade.marketCapRank
+    || marketData?.topCoins?.find(c => c.symbol === symbol)?.rank
+    || (isTier1 ? 20 : 180);
+
+  const symInfo = await getSymbolInfo(symbol).catch(() => null);
+  const symTickSize = symInfo?.tickSize || null;
+  const btcFlash = checkBtcFlashStatus();
+
+  let lastH1 = ta?.candleH1 || null;
+  let h1VolRatio = null;
+  try {
+    const h1Candles = await fetchH1Historical(symbol);
+    if (Array.isArray(h1Candles) && h1Candles.length > 0) {
+      lastH1 = h1Candles[h1Candles.length - 1];
+      if (h1Candles.length >= 21) {
+        const past20 = h1Candles.slice(-21, -1);
+        const avgH1Vol = past20.reduce((s, c) => s + (c.volume || 0), 0) / past20.length;
+        const currH1Vol = lastH1.volume || 0;
+        if (avgH1Vol > 0 && currH1Vol > 0) h1VolRatio = parseFloat((currH1Vol / avgH1Vol).toFixed(2));
+      }
+    }
+  } catch (_) {}
+
+  let lastM15 = ta?.candleM15 || null;
+  let m15VolRatio = null;
+  if (!isIpBanned()) {
+    try {
+      const m15Candles = await fetchM15Recent(symbol, 25);
+      if (Array.isArray(m15Candles) && m15Candles.length > 0) {
+        lastM15 = m15Candles[m15Candles.length - 1];
+        if (m15Candles.length >= 10) {
+          const past = m15Candles.slice(-Math.min(21, m15Candles.length), -1);
+          const avgM15Vol = past.reduce((s, c) => s + (c.volume || 0), 0) / past.length;
+          const currM15Vol = lastM15.volume || 0;
+          if (avgM15Vol > 0 && currM15Vol > 0) m15VolRatio = parseFloat((currM15Vol / avgM15Vol).toFixed(2));
+        }
+      }
+    } catch (_) {}
+  }
+
+  let preEntryBouncePct = 0;
+  if (lastM15 && entryPrice > 0) {
+    const isLongDir = direction === 'LONG';
+    const hasTouchedLevel = isLongDir
+      ? (typeof lastM15.low === 'number' && lastM15.low > 0 && lastM15.low <= entryPrice * 1.002)
+      : (typeof lastM15.high === 'number' && lastM15.high > 0 && lastM15.high >= entryPrice * 0.998);
+    if (hasTouchedLevel) {
+      const extreme = isLongDir ? (lastM15.high || entryPrice) : (lastM15.low || entryPrice);
+      const rawBounce = isLongDir
+        ? ((extreme - entryPrice) / entryPrice) * 100
+        : ((entryPrice - extreme) / entryPrice) * 100;
+      if (rawBounce > 0 && isFinite(rawBounce)) preEntryBouncePct = parseFloat(rawBounce.toFixed(2));
+    }
+  }
+
+  const micro = await fetchOrderbookMicrostructure(symbol, direction === 'LONG');
+  const slPct = Number(trade.slPct) || (entryPrice > 0 && trade.slPrice ? parseFloat(((Math.abs(entryPrice - trade.slPrice) / entryPrice) * 100).toFixed(2)) : 3.0);
+  const tpPct = Number(trade.targetPct) || (entryPrice > 0 && trade.targetPrice ? parseFloat(((Math.abs(trade.targetPrice - entryPrice) / entryPrice) * 100).toFixed(2)) : 4.5);
+  const leverage = Number(trade.leverage) || 5;
+
+  const marketContext = {
+    candleH1: lastH1,
+    candleM15: lastM15,
+    isLiveCandle: true,
+    m15VolRatio,
+    h1VolRatio,
+    preEntryBouncePct,
+    btcFlash: btcFlash.activeFlash || 'NORMAL',
+    btcFlashSeverity: btcFlash.severity || 'NORMAL',
+    spreadPct: micro.spreadPct,
+    tickSize: symTickSize,
+    orderbookWall: micro.orderbookWall,
+    slPct,
+    tpPct,
+    leverage,
+    rank: realRank
+  };
+
+  const gateResult = evaluateSignal({
+    symbol,
+    signal: direction,
+    targetLevel: entryPrice,
+    score: scoreObj?.total ?? 0,
+    slPct,
+    tpPct,
+    leverage,
+    preEntryBouncePct,
+    marketCapRank: realRank,
+    scoreReasons: scoreObj?.reasons || []
+  }, marketContext);
+
+  return {
+    approved: Boolean(gateResult?.isApproved),
+    gateResult,
+    reason: gateResult?.reason || 'LOW_PROB',
+    winProbability: gateResult?.winProbability,
+    approvalThresholdPct: gateResult?.approvalThresholdPct,
+  };
+}
+
 module.exports = {
   generateQuantitativeTrade,
+  evaluatePendingLimitGatekeeper,
   processCandidateSetups,
   consumeEngineScanStats,
   _clearVetoCooldownForTest,

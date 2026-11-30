@@ -35,8 +35,20 @@ const MAINTENANCE_MARGIN = 0.005;   // ~0.5% dùng để tính giá thanh lý g�
 const MIN_HOLD_BEFORE_REVERSAL_MS  = parseInt(process.env.MIN_HOLD_HOURS_REVERSAL || '8', 10) * 3_600_000;
 // MIN_TP_SL_UPDATE_PCT: % thay đổi tối thiểu để chấp nhận cập nhật TP/SL từ AI (tránh update vụn vặt)
 const MIN_PRICE_CHANGE_TO_UPDATE   = parseFloat(process.env.MIN_TP_SL_UPDATE_PCT || '1.5');
-// ENTRY_EXPIRY_HOURS: hủy lệnh pending nếu không fill sau 90 phút (1.5h) chuẩn theo bot-h4
+// Bỏ cơ chế hủy LIMIT theo thời gian cứng (15p LIMIT_TIMEOUT / 1.5h ENTRY_EXPIRY) mặc định.
+// Chỉ bật lại nếu chủ động đặt ENABLE_LEGACY_ENTRY_EXPIRY=true / ENABLE_LEGACY_LIMIT_TIMEOUT=true.
+// Thay thế bằng tái chấm điểm Confluence + AI Reviewer mỗi 2H (PENDING_LIMIT_REEVAL_HOURS=2).
 const ENTRY_EXPIRY_MS              = parseFloat(process.env.ENTRY_EXPIRY_HOURS || '1.5') * 3_600_000;
+function getPendingLimitReevalMs() {
+  const h = parseFloat(process.env.PENDING_LIMIT_REEVAL_HOURS || '2');
+  const safeH = (Number.isFinite(h) && h > 0) ? h : 2;
+  return Math.max(0.25, safeH) * 3_600_000;
+}
+let _pendingLimitReevalHandler = null;
+const _pendingReevalInFlight = new Set();
+function setPendingLimitReevalHandler(fn) {
+  _pendingLimitReevalHandler = typeof fn === 'function' ? fn : null;
+}
 // WS_FILL_FALLBACK_MINUTES: khoảng cách giữa các lần poll REST để phát hiện WS fill event bị miss (mặc định 5 phút để tiết kiệm API weight)
 const WS_FILL_FALLBACK_MS          = parseInt(process.env.WS_FILL_FALLBACK_MINUTES || '5', 10) * 60_000;
 // TRADE_COOLDOWN_HOURS: không vào lại cùng coin trong X giờ sau khi đóng lệnh (TP/SL/reversed)
@@ -1806,9 +1818,10 @@ async function checkActiveTrades() {
     // Kiểm tra entry có được fill chưa (giá phải chạm vùng entry ±0.3%)
     const isLong = trade.direction === 'LONG';
     if (!trade.entryFilled) {
-      // Entry expiry: hủy lệnh pending nếu quá lâu không fill (market đã thay đổi)
+      // Entry expiry cũ (1.5h): đã tắt mặc định để nhường cho cơ chế Chấm lại Confluence + AI Reviewer mỗi 2H.
+      // Chỉ chạy nếu người dùng chủ động đặt ENABLE_LEGACY_ENTRY_EXPIRY=true trong .env.
       const pendingMs = Date.now() - new Date(trade.recommendedAt).getTime();
-      if (pendingMs > ENTRY_EXPIRY_MS) {
+      if (process.env.ENABLE_LEGACY_ENTRY_EXPIRY === 'true' && pendingMs > ENTRY_EXPIRY_MS) {
         // Trước khi expire: kiểm tra xem position có thực tế trên Binance không.
         // WS fill event có thể bị miss khi kết nối tạm ngắt → entryFilled=false dù lệnh đã fill.
         if (binanceTrader.isEnabled() && trade.binanceEntryOrderId) {
@@ -1919,14 +1932,15 @@ async function checkActiveTrades() {
           }
         } catch (_) {}
 
-        // 3. Dual Timeout chuẩn bot-h4:
+        // 3. Timeout chạm Entry (10p) + Legacy Timeout (tắt mặc định, thay bằng chấm lại mỗi 2H):
         // - LIMIT_TOUCHED_TIMEOUT: Đã chạm Entry mà quá 10 phút không khớp -> Hủy
-        // - LIMIT_TIMEOUT: Quá 15 phút mà giá không về đón Entry -> Hủy
+        // - LIMIT_TIMEOUT (15p): Tắt mặc định (chỉ bật nếu ENABLE_LEGACY_LIMIT_TIMEOUT=true)
         const now = Date.now();
         const limitTouchedTimeoutMs = parseInt(process.env.LIMIT_TOUCHED_TIMEOUT_MINUTES || '10', 10) * 60_000;
+        const enableLegacyLimitTimeout = process.env.ENABLE_LEGACY_LIMIT_TIMEOUT === 'true';
         const limitTimeoutMs = parseInt(process.env.LIMIT_TIMEOUT_MINUTES || '15', 10) * 60_000;
         const isTouchedTimeout = trade.hasTouchedEntry === true && (now - trade.touchedTime > limitTouchedTimeoutMs);
-        const isNormalTimeout  = !trade.hasTouchedEntry && (now - new Date(trade.recommendedAt).getTime() > limitTimeoutMs);
+        const isNormalTimeout  = enableLegacyLimitTimeout && !trade.hasTouchedEntry && limitTimeoutMs > 0 && (now - new Date(trade.recommendedAt).getTime() > limitTimeoutMs);
 
         if (isTouchedTimeout || isNormalTimeout) {
           const typeLabel = isTouchedTimeout
@@ -1949,6 +1963,12 @@ async function checkActiveTrades() {
             `• Lý do: <b>${typeLabel}</b>\n` +
             `<i>🤖 Tự động hủy lệnh để giải phóng vốn và loại bỏ rủi ro khớp muộn.</i>`
           ], 1500, NEWS_CHAT_ID).catch(() => {});
+          continue;
+        }
+
+        // 4. Tái chấm điểm Confluence + AI Reviewer định kỳ mỗi 2H cho lệnh LIMIT đang chờ khớp
+        const reevalRes = await runPendingLimitReevalIfDue(trade, price, now, pendingMs);
+        if (reevalRes.action === 'recovered' || reevalRes.action === 'canceled') {
           continue;
         }
 
@@ -3436,4 +3456,149 @@ try {
   });
 } catch (_) {}
 
-module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash };
+/**
+ * Thực thi chu kỳ tái chấm điểm Confluence + AI Reviewer mỗi 2H cho lệnh LIMIT đang chờ khớp.
+ * - Chưa đủ 2H từ lần chấm gần nhất → trả về { action: 'not_due' }.
+ * - Nếu phát hiện position thực tế đã khớp trên Binance (miss WS event) → recover TP/SL & trả về { action: 'recovered' }.
+ * - Nếu handler báo đạt chuẩn ({ keep: true }) → gia hạn lastPendingReevalAt, giữ nguyên LIMIT & trả về { action: 'kept' }.
+ * - Nếu handler báo không đạt ({ keep: false }) → kiểm tra lại position lần cuối, hủy LIMIT trên sàn, khóa mốc 30p & trả về { action: 'canceled' }.
+ * - Nếu lỗi mạng/API ({ error } hoặc throw) → fail-open giữ lệnh và hẹn thử lại sau 15 phút ({ action: 'retry_later' }).
+ */
+async function runPendingLimitReevalIfDue(trade, price, now = Date.now(), pendingMs = null, opts = {}) {
+  const handler = typeof opts.handler === 'function' ? opts.handler : _pendingLimitReevalHandler;
+  const reevalIntervalMs = Number(opts.intervalMs) > 0 ? Number(opts.intervalMs) : getPendingLimitReevalMs();
+  const lastCheckMs = Number(trade?.lastPendingReevalAt || new Date(trade?.recommendedAt).getTime() || 0);
+  if (
+    !trade ||
+    trade.entryFilled ||
+    typeof handler !== 'function' ||
+    lastCheckMs <= 0 ||
+    (now - lastCheckMs) < reevalIntervalMs ||
+    _pendingReevalInFlight.has(trade.id)
+  ) {
+    return { action: 'not_due' };
+  }
+
+  const isLong = trade.direction === 'LONG';
+  const effPendingMs = typeof pendingMs === 'number' ? pendingMs : Math.max(0, now - new Date(trade.recommendedAt).getTime());
+  const client = opts.client || binanceTrader;
+  const clientEnabled = typeof client?.isEnabled === 'function' ? client.isEnabled() : Boolean(opts.client);
+
+  _pendingReevalInFlight.add(trade.id);
+  try {
+    // Bước 0: Kiểm tra trước xem vị thế đã thực tế mở trên Binance chưa (phòng WS fill event bị miss)
+    if (clientEnabled && typeof client.getPositionAmt === 'function') {
+      const posAmt = await client.getPositionAmt(trade.symbol).catch(() => null);
+      const expectedSign = isLong ? 1 : -1;
+      if (posAmt !== null && Math.sign(posAmt) === expectedSign && Math.abs(posAmt) > 0) {
+        const pendingH = (effPendingMs / 3_600_000).toFixed(1);
+        log.warn(`REEVAL RECOVERY: ${trade.symbol} ${trade.direction} — position tồn tại trên Binance sau ${pendingH}h, WS fill event bị miss → recover`);
+        trade.entryFilled = true;
+        if (!opts.skipSave) saveTrades();
+        if (!opts.skipWs) ensureMarkPriceWS(trade.symbol);
+        _fillCheckMs.delete(trade.id);
+        const erTpOrderId = typeof client.placeTPAfterEntry === 'function'
+          ? await client.placeTPAfterEntry(trade).catch(e => {
+            log.warn(`REEVAL RECOVERY: đặt TP thất bại ${trade.symbol}`, { error: e.message });
+            return null;
+          })
+          : null;
+        if (!trade.binanceSlOrderId && trade.slPrice && typeof client.placeSLAfterFill === 'function') {
+          await client.placeSLAfterFill(trade).catch(e => {
+            log.warn(`REEVAL RECOVERY: đặt Hard STOP_MARKET SL thất bại ${trade.symbol}`, { error: e.message });
+            return null;
+          });
+        }
+        if (!opts.skipSave) saveTrades();
+        if (!opts.silent) {
+          const slLine = trade.binanceSlOrderId
+            ? `🛑 SL sàn đã đặt:  <code>#${trade.binanceSlOrderId}</code>  tại  <code>${fmtPrice(trade.slPrice)}</code>\n`
+            : `🛡️ Bot tiếp tục theo dõi TP/SL\n`;
+          sendMessages([
+            `⚠️ <b>PHỤC HỒI LỆNH — ${trade.symbol} ${isLong ? '🟢 LONG' : '🔴 SHORT'}${trade.leverage ? ` ⚡x${trade.leverage}` : ''}</b>\n` +
+            `━━━━━━━━━━━━━━━━\n` +
+            `Bot phát hiện lệnh đã fill trên Binance nhưng WS event bị mất (${pendingH}h)\n` +
+            `💰 Entry:  <code>${fmtPrice(trade.entryPrice)}</code>\n` +
+            (erTpOrderId ? `🎯 TP đã đặt:  <code>#${erTpOrderId}</code>  tại  <code>${fmtPrice(trade.targetPrice)}</code>\n` : `⚠️ TP đặt thất bại — kiểm tra ngay!\n`) +
+            slLine,
+          ], 1500, NEWS_CHAT_ID).catch(() => {});
+        }
+        return { action: 'recovered' };
+      }
+    }
+
+    const res = await handler(trade, price);
+    if (!res || res.error) {
+      trade.lastPendingReevalAt = now - reevalIntervalMs + 15 * 60_000;
+      if (!opts.skipSave) saveTrades();
+      log.warn(`[PendingLimit Re-Eval 2H] ${trade.symbol} ${trade.direction}: Lỗi dữ liệu (${res?.error || 'no_result'}) — giữ nguyên LIMIT, thử lại sau 15p`);
+      return { action: 'retry_later', error: res?.error || 'no_result' };
+    }
+
+    if (res.keep) {
+      trade.lastPendingReevalAt = now;
+      trade.pendingReevalCount = (trade.pendingReevalCount || 0) + 1;
+      if (typeof res.score === 'number') trade.confluenceScore = res.score;
+      if (typeof res.winProbability === 'number') trade.winProbability = +(res.winProbability * 100).toFixed(1);
+      if (!opts.skipSave) saveTrades();
+      const waitH = (effPendingMs / 3_600_000).toFixed(1);
+      log.system(`[PendingLimit Re-Eval 2H] ♻️✓ ${trade.symbol} ${trade.direction} ĐẠT CHUẨN (${res.reason || 'PASS'}) → Giữ tiếp LIMIT @ ${fmtPrice(trade.entryPrice)} (lần ${trade.pendingReevalCount}, chờ ${waitH}h)`);
+      return { action: 'kept', result: res };
+    }
+
+    // Không còn đạt chuẩn -> kiểm tra lại position lần cuối rồi hủy LIMIT
+    if (clientEnabled) {
+      if (typeof client.getPositionAmt === 'function') {
+        const posAmt2 = await client.getPositionAmt(trade.symbol).catch(() => null);
+        const expectedSign = isLong ? 1 : -1;
+        if (posAmt2 !== null && Math.sign(posAmt2) === expectedSign && Math.abs(posAmt2) > 0) {
+          log.warn(`[PendingLimit Re-Eval 2H] ${trade.symbol} ${trade.direction}: Đã kịp khớp vị thế trong lúc chấm lại → Recover thay vì hủy!`);
+          trade.entryFilled = true;
+          if (!opts.skipSave) saveTrades();
+          if (!opts.skipWs) ensureMarkPriceWS(trade.symbol);
+          if (typeof client.placeTPAfterEntry === 'function') await client.placeTPAfterEntry(trade).catch(() => {});
+          if (!trade.binanceSlOrderId && trade.slPrice && typeof client.placeSLAfterFill === 'function') {
+            await client.placeSLAfterFill(trade).catch(() => {});
+          }
+          if (!opts.skipSave) saveTrades();
+          return { action: 'recovered' };
+        }
+      }
+      if (typeof client.cancelEntryOrder === 'function') await client.cancelEntryOrder(trade).catch(() => {});
+      if (trade.binanceSlOrderId && typeof client.cancelAlgoOrderById === 'function') client.cancelAlgoOrderById(trade.symbol, trade.binanceSlOrderId).catch(() => {});
+      if (trade.binanceTpOrderId && typeof client.cancelOrderById === 'function') client.cancelOrderById(trade.symbol, trade.binanceTpOrderId).catch(() => {});
+    }
+
+    try { require('./bounceCancel').addLevelCooldown(trade.symbol, trade.targetLevel || trade.entryPrice, 30 * 60 * 1000); } catch {}
+    const waitH = (effPendingMs / 3_600_000).toFixed(1);
+    const reevalHoursLabel = (reevalIntervalMs / 3_600_000).toFixed(0);
+    trade.status = 'canceled';
+    trade.closedAt = new Date();
+    trade.cancelReason = 'limit_reeval_2h_cancel';
+    trade.canceledReason = res.reason || 'FAILED_2H_REEVAL';
+    if (!opts.skipSave) saveTrades();
+    if (!opts.skipWs) _wsBroadcast('trades', activeTrades.filter(t => t.status === 'active'));
+    log.system(`[PendingLimit Re-Eval 2H] ♻️🛑 HỦY LIMIT ${trade.symbol} ${trade.direction} @ ${fmtPrice(trade.entryPrice)} sau ${waitH}h chờ — Lý do: ${res.reason}`);
+    if (!opts.silent) {
+      sendMessages([
+        `♻️🛑 <b>HỦY LỆNH LIMIT (CHẤM LẠI ${reevalHoursLabel}H KHÔNG ĐẠT)</b>\n` +
+        `━━━━━━━━━━━━━━━━\n` +
+        `• Coin: <b>${trade.symbol} ${isLong ? '🟢 LONG' : '🔴 SHORT'}${trade.leverage ? ` ⚡x${trade.leverage}` : ''}</b>\n` +
+        `• Entry: <code>${fmtPrice(trade.entryPrice)}</code> | Giá HT: <code>${fmtPrice(price)}</code>\n` +
+        `• Đã chờ: <b>${waitH}h</b>\n` +
+        `• Lý do: <b>${res.reason}</b>\n` +
+        `<i>🤖 Chấm lại Confluence + AI Reviewer không còn đạt chuẩn → Hủy lệnh bảo vệ vốn (khóa mốc 30p).</i>`
+      ], 1500, NEWS_CHAT_ID).catch(() => {});
+    }
+    return { action: 'canceled', reason: res.reason };
+  } catch (err) {
+    trade.lastPendingReevalAt = now - reevalIntervalMs + 15 * 60_000;
+    if (!opts.skipSave) saveTrades();
+    log.warn(`[PendingLimit Re-Eval 2H] Lỗi chấm lại ${trade.symbol} ${trade.direction}: ${err.message} — thử lại sau 15p`);
+    return { action: 'retry_later', error: err.message };
+  } finally {
+    _pendingReevalInFlight.delete(trade.id);
+  }
+}
+
+module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue };

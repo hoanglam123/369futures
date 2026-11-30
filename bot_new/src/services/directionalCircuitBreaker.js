@@ -79,7 +79,7 @@ function recordDirectionalShadowOutcome({ symbol, signal, outcome, pnlUsd = 0, r
 
   if (!dirData || !dirData.lockedUntil || now >= dirData.lockedUntil) return false;
 
-  if (outcome === 'BOUNCE_CANCEL' || outcome === 'LIMIT_TIMEOUT') return false;
+  if (outcome === 'BOUNCE_CANCEL' || outcome === 'LIMIT_TIMEOUT' || outcome === 'LIMIT_REEVAL_2H_CANCEL') return false;
 
   if (!Array.isArray(dirData.shadowTrades)) {
     dirData.shadowTrades = [];

@@ -271,7 +271,7 @@ if (process.argv.includes('--run-now')) {
   createDashboard();
   onWsPush(broadcastWs);
   log.system('[PP369] [AutoTrade] ✓ Khởi động hệ thống giao dịch tự động định lượng 369 Futures');
-  log.system(`[PP369] [AutoTrade] Chu kỳ quét định lượng: ${SIGNAL_SCAN_CRON} | Auto-sync vị thế: ${syncCron || 'tắt'} | Shadow Re-Eval: ${activeShadowReevalCron || 'tắt'}`);
+  log.system(`[PP369] [AutoTrade] Chu kỳ quét định lượng: ${SIGNAL_SCAN_CRON} | Auto-sync vị thế: ${syncCron || 'tắt'} | Shadow Re-Eval: ${activeShadowReevalCron || 'tắt'} | Pending LIMIT Re-Eval: mỗi ${parseFloat(process.env.PENDING_LIMIT_REEVAL_HOURS || '2')}H (đã tắt hủy cứng 15p)`);
   if (activeShadowReevalCron) {
     const minAgeMin = Math.round(parseInt(process.env.SHADOW_REEVAL_MIN_AGE_MS || String(15 * 60_000), 10) / 60_000);
     const maxAgeMs = parseInt(process.env.SHADOW_REEVAL_MAX_AGE_MS || '0', 10);

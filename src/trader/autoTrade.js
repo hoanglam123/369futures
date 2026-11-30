@@ -1818,12 +1818,19 @@ async function startAutoTrade(coins) {
   const leverage = parseInt(process.env.LEVERAGE || '10', 10);
   const orderType = (process.env.ORDER_TYPE || 'LIMIT').toUpperCase();
   const notional = amount * leverage;
-  const limitTimeoutMinutes = parseInt(process.env.LIMIT_TIMEOUT_MINUTES || '15', 10);
+  // Bỏ cơ chế hủy LIMIT sau 15 phút (chỉ bật lại nếu chủ động đặt ENABLE_LEGACY_LIMIT_TIMEOUT=true).
+  // Thay thế bằng tái chấm điểm Confluence + AI Reviewer mỗi 2H (PENDING_LIMIT_REEVAL_HOURS=2).
+  const enableLegacyLimitTimeout = process.env.ENABLE_LEGACY_LIMIT_TIMEOUT === 'true';
+  const limitTimeoutMinutes = enableLegacyLimitTimeout ? parseInt(process.env.LIMIT_TIMEOUT_MINUTES || '15', 10) : 0;
   const limitTimeoutMs = limitTimeoutMinutes * 60_000;
-  const h1RetestLimitTimeoutMinutes = parseInt(process.env.H1_RETEST_LIMIT_TIMEOUT_MINUTES || '60', 10);
+  const h1RetestLimitTimeoutMinutes = enableLegacyLimitTimeout ? parseInt(process.env.H1_RETEST_LIMIT_TIMEOUT_MINUTES || '60', 10) : 0;
   const h1RetestLimitTimeoutMs = h1RetestLimitTimeoutMinutes * 60_000;
   const limitTouchedTimeoutMinutes = parseInt(process.env.LIMIT_TOUCHED_TIMEOUT_MINUTES || '10', 10);
   const limitTouchedTimeoutMs = limitTouchedTimeoutMinutes * 60_000;
+  const parsedReevalHours = parseFloat(process.env.PENDING_LIMIT_REEVAL_HOURS || '2');
+  const pendingLimitReevalHours = (Number.isFinite(parsedReevalHours) && parsedReevalHours > 0) ? parsedReevalHours : 2;
+  const pendingLimitReevalMs = Math.max(0.25, pendingLimitReevalHours) * 3_600_000;
+  const pendingLimitReevalInFlight = new Set();
 
   const activeSymbols = new Set();
   // Guard chống duplicate: ghi nhận symbol đang được xử lý NGAY LẬP TỨC
@@ -2545,7 +2552,7 @@ async function startAutoTrade(coins) {
           }
 
           const isTouchedTimeout = meta?.hasTouchedEntry === true && (now - (meta.touchedTime || order.time)) > limitTouchedTimeoutMs;
-          const isNormalTimeout = curTimeoutMinutes > 0 && (now - order.time) > curTimeoutMs;
+          const isNormalTimeout = enableLegacyLimitTimeout && curTimeoutMinutes > 0 && (now - order.time) > curTimeoutMs;
 
           if (order.type === 'LIMIT' && (isNormalTimeout || isTouchedTimeout)) {
             const exitType = isTouchedTimeout ? 'LIMIT_TOUCHED_TIMEOUT' : 'LIMIT_TIMEOUT';
@@ -2737,6 +2744,267 @@ async function startAutoTrade(coins) {
                   }
                   continue; // order đã xử lý, không push vào remainingOrders
                 }
+              }
+            }
+
+            // ── Tái chấm điểm Confluence + AI Reviewer mỗi 2H cho lệnh LIMIT đang chờ khớp ───
+            const lastReevalTs = Number(meta?.lastPendingReevalAt || meta?.time || order.time || 0);
+            const isDueFor2hReeval = order.type === 'LIMIT'
+              && lastReevalTs > 0
+              && (now - lastReevalTs) >= pendingLimitReevalMs
+              && !pendingLimitReevalInFlight.has(sym);
+
+            if (isDueFor2hReeval) {
+              pendingLimitReevalInFlight.add(sym);
+              let cancelledBy2hReeval = false;
+              try {
+                const direction = order.side === 'SELL' ? 'SHORT' : 'LONG';
+                const reevalEntry = parseFloat(order.price);
+                const isTier1 = isTop50Symbol(sym);
+                const rank = meta?.marketCapRank || (typeof getMarketCapRank === 'function' ? getMarketCapRank(sym) : 999);
+                const minRequiredScore = isTier1
+                  ? parseFloat(process.env.MIN_CONFLUENCE_SCORE_TIER1 || process.env.MIN_CONFLUENCE_SCORE || '7.0')
+                  : parseFloat(process.env.MIN_CONFLUENCE_SCORE_TIER2 || '8.0');
+                const waitHoursStr = ((now - (meta?.time || order.time || now)) / 3_600_000).toFixed(1);
+
+                const [taSymbol, btcTA, fundingMap, onDemand, h4Ref, klinesM15, klinesH1] = await Promise.all([
+                  getSymbolTA(sym).catch(() => null),
+                  getBtcTA().catch(() => null),
+                  getBinanceFundingRates().catch(() => ({})),
+                  getOnDemandMarketData(sym).catch(() => ({ whaleData: null, derivatives: null, fearGreed: null })),
+                  fetchH4Reference(sym).catch(() => null),
+                  fetchBinanceKlines(sym, '15m', null, 21).catch(() => []),
+                  fetchBinanceKlines(sym, '1h', null, 25).catch(() => []),
+                ]);
+
+                if (!taSymbol) {
+                  // Fail-open khi API lỗi: giữ nguyên lệnh và thử lại sau 15 phút
+                  const targetMeta = activeTradesMetadata[sym] || { orderId: order.orderId, time: order.time || now };
+                  targetMeta.lastPendingReevalAt = now - pendingLimitReevalMs + 15 * 60_000;
+                  activeTradesMetadata[sym] = targetMeta;
+                  saveActiveTradesMetadata();
+                  log.warn(`[PendingLimit Re-Eval 2H] ${sym} (${direction}): Không lấy được TA — giữ nguyên LIMIT, thử lại sau 15p`);
+                } else {
+                  const fundingRate = fundingMap ? fundingMap[sym] : null;
+                  const whaleData = onDemand?.whaleData || null;
+                  const derivatives = onDemand?.derivatives || null;
+                  const fearGreed = onDemand?.fearGreed || null;
+
+                  let keepOrder = true;
+                  let failReason = '';
+                  let reevalScore = null;
+                  let aiEval = null;
+
+                  // Bước 1: Hard Filters
+                  const hardFilterReason = checkHardFilters(sym, direction, taSymbol, fundingRate, whaleData, btcTA);
+                  if (hardFilterReason) {
+                    keepOrder = false;
+                    failReason = `Hard Filter: ${hardFilterReason}`;
+                  }
+
+                  // Bước 2: Chấm lại Confluence Score (0-10đ)
+                  const step = meta?.step || h4Ref?.step || getStep(reevalEntry);
+                  const gridStepPct = (meta?.gridWidthPct && meta.gridWidthPct > 0)
+                    ? meta.gridWidthPct
+                    : ((step && reevalEntry > 0) ? (step / reevalEntry) * 100 : 3.5);
+                  let scoreRes = null;
+                  if (keepOrder) {
+                    const freshSigObj = {
+                      symbol: sym,
+                      signal: direction,
+                      targetLevel: reevalEntry,
+                      step,
+                      gridWidthPct: gridStepPct,
+                      marketCapRank: rank,
+                    };
+                    scoreRes = scoreSetup(sym, direction, taSymbol, whaleData, derivatives, fundingRate, fearGreed, null, btcTA, freshSigObj);
+                    reevalScore = typeof scoreRes?.total === 'number' ? scoreRes.total : 0;
+                    if (!scoreRes || scoreRes.disqualified || typeof scoreRes.total !== 'number' || scoreRes.total < minRequiredScore) {
+                      keepOrder = false;
+                      failReason = scoreRes?.disqualified
+                        ? `Confluence loại: ${scoreRes.disqualifyReason || 'DISQUALIFIED'}`
+                        : `Confluence ${reevalScore.toFixed(1)}đ < ${minRequiredScore}đ`;
+                    }
+                  }
+
+                  // Bước 3: Thẩm định lại qua AI Reviewer (dùng nến M15/H1 & L2 orderbook tươi mới)
+                  if (keepOrder) {
+                    const currM15 = klinesM15.length > 0 ? klinesM15[klinesM15.length - 1] : null;
+                    const lastClosedM15 = klinesM15.length > 1 ? klinesM15[klinesM15.length - 2] : null;
+                    const currH1 = klinesH1.length > 0 ? klinesH1[klinesH1.length - 1] : null;
+                    const lastClosedH1 = klinesH1.length > 1 ? klinesH1[klinesH1.length - 2] : null;
+
+                    let m15VolRatio = 1.0;
+                    let m15RangePct = 0.0;
+                    if (klinesM15.length >= 20 && currM15) {
+                      const past20 = klinesM15.slice(0, klinesM15.length - 1);
+                      const avgVol20 = past20.reduce((s, c) => s + c.volume, 0) / past20.length;
+                      m15VolRatio = avgVol20 > 0 ? (currM15.volume / avgVol20) : 1.0;
+                      m15RangePct = ((currM15.high - currM15.low) / (currM15.low || 1)) * 100;
+                    }
+                    let h1VolRatio = 1.0;
+                    if (klinesH1.length >= 24 && currH1) {
+                      const past24 = klinesH1.slice(0, klinesH1.length - 1);
+                      const avgVol24 = past24.reduce((s, c) => s + c.volume, 0) / past24.length;
+                      h1VolRatio = avgVol24 > 0 ? (currH1.volume / avgVol24) : 1.0;
+                    }
+
+                    const effLev = Number(meta?.leverage) || leverage;
+                    const actualSlPct = (meta?.slPrice && reevalEntry > 0)
+                      ? Number(((Math.abs(reevalEntry - meta.slPrice) / reevalEntry) * 100).toFixed(2))
+                      : (Number(meta?.slPct) || 3.0);
+                    const actualTpPct = (meta?.tpPrice && reevalEntry > 0)
+                      ? Number(((Math.abs(meta.tpPrice - reevalEntry) / reevalEntry) * 100).toFixed(2))
+                      : (Number(meta?.tpPct) || 4.5);
+
+                    const turnoverCheck = checkTurnoverGuard(sym);
+                    const nowEval = Date.now();
+                    const btcFlashPump = btcFlashState.isShortLocked && nowEval < btcFlashState.lockedUntil;
+                    const btcFlashDump = btcFlashState.isLongLocked && nowEval < btcFlashState.lockedUntil;
+
+                    const marketMetrics = {
+                      m15RangePct: Number(m15RangePct.toFixed(2)),
+                      m15VolRatio: Number(m15VolRatio.toFixed(2)),
+                      h1RangePct: currH1 ? Number((((currH1.high - currH1.low) / (currH1.low || 1)) * 100).toFixed(2)) : null,
+                      h1VolRatio: Number(h1VolRatio.toFixed(2)),
+                      lastClosedM15RangePct: lastClosedM15 ? Number((((lastClosedM15.high - lastClosedM15.low) / (lastClosedM15.low || 1)) * 100).toFixed(2)) : null,
+                      lastClosedH1RangePct: lastClosedH1 ? Number((((lastClosedH1.high - lastClosedH1.low) / (lastClosedH1.low || 1)) * 100).toFixed(2)) : null,
+                      max3H1RangePct: klinesH1.length > 0
+                        ? Number(Math.max(...klinesH1.slice(-3).map(k => (((k.high ?? k[2]) - (k.low ?? k[3])) / ((k.low ?? k[3]) || 1)) * 100)).toFixed(2))
+                        : null,
+                      m15IsGreen: currM15 ? currM15.close >= currM15.open : null,
+                      m15BodyPct: currM15 ? Number(((Math.abs(currM15.close - currM15.open) / (currM15.low || 1)) * 100).toFixed(2)) : null,
+                    };
+
+                    const microstructure = await scanMicrostructure(sym, reevalEntry, meta?.tpPrice || 0, direction, rank, {
+                      slPct: actualSlPct,
+                      leverage: effLev
+                    }).catch(() => null);
+
+                    const rawMarketData = {
+                      lastM15: currM15,
+                      currM15,
+                      lastClosedM15,
+                      currH1,
+                      lastClosedH1,
+                      h1Klines: klinesH1,
+                      targetLevel: reevalEntry,
+                      step,
+                      m15VolRatio,
+                      m15RangePct,
+                      h1VolRatio,
+                      touchCount: meta?.hasTouchedEntry ? 2 : 1,
+                      btcFlashPump,
+                      btcFlashDump,
+                      btcFlashSeverity: nowEval < btcFlashState.lockedUntil ? (btcFlashState.severity || 'MODERATE') : 'NORMAL',
+                      turnoverBlocked: turnoverCheck.isBlocked,
+                      marketMetrics,
+                      microstructure,
+                      symbol: sym,
+                    };
+
+                    const sigForAI = {
+                      symbol: sym,
+                      signal: direction,
+                      targetLevel: reevalEntry,
+                      score: scoreRes.total,
+                      scoreReasons: scoreRes.reasons || [],
+                      marketCapRank: rank,
+                      gridWidthPct: gridStepPct,
+                      margin: meta?.margin || amount,
+                      actualSlPct,
+                      actualTpPct,
+                      leverage: effLev,
+                      marketMetrics,
+                      signalMetrics: meta?.signalMetrics || null,
+                    };
+
+                    aiEval = evaluateSignalWithAI(sigForAI, rawMarketData);
+                    if (!aiEval || !aiEval.isApproved) {
+                      keepOrder = false;
+                      failReason = `AI VETO: ${aiEval?.reason || 'LOW_PROB'}`;
+                    }
+                  }
+
+                  if (keepOrder) {
+                    const targetMeta = activeTradesMetadata[sym] || { orderId: order.orderId, time: order.time || now };
+                    targetMeta.lastPendingReevalAt = now;
+                    targetMeta.pendingReevalCount = (targetMeta.pendingReevalCount || 0) + 1;
+                    targetMeta.score = reevalScore;
+                    if (aiEval && typeof aiEval.winProbability === 'number') {
+                      targetMeta.lastReevalWinProb = aiEval.winProbability;
+                    }
+                    activeTradesMetadata[sym] = targetMeta;
+                    saveActiveTradesMetadata();
+                    const winPct = aiEval && typeof aiEval.winProbability === 'number' ? (aiEval.winProbability * 100).toFixed(1) : '?';
+                    const thPct = aiEval && typeof aiEval.approvalThreshold === 'number' ? (aiEval.approvalThreshold * 100).toFixed(1) : '50.0';
+                    log.system(`[AutoTrade] ♻️ [PendingLimit Re-Eval 2H] ${sym} (${direction}) ĐẠT CHUẨN (Score ${reevalScore.toFixed(1)}đ >= ${minRequiredScore}đ | AI ${winPct}% [ngưỡng ${thPct}%]) → Giữ tiếp LIMIT @ $${reevalEntry} (lần ${targetMeta.pendingReevalCount}, chờ ${waitHoursStr}h)`);
+                  } else {
+                    // Kiểm tra lần cuối xem vị thế đã kịp khớp trong lúc fetch dữ liệu không
+                    const latestPos = await client.getOpenPositions().catch(() => []);
+                    const filledDuringEval = Array.isArray(latestPos) && latestPos.some(p => p.symbol === `${sym}USDT` && parseFloat(p.positionAmt) !== 0);
+                    if (filledDuringEval) {
+                      log.system(`[AutoTrade] ♻️ [PendingLimit Re-Eval 2H] ${sym} (${direction}) đã kịp khớp vị thế trong lúc chấm lại → Giữ nguyên vị thế, không hủy.`);
+                    } else {
+                      log.system(`[AutoTrade] ♻️🛑 [PendingLimit Re-Eval 2H] ${sym} (${direction}) KHÔNG CÒN ĐẠT CHUẨN sau ${waitHoursStr}h (${failReason}) → Hủy LIMIT @ $${reevalEntry}...`);
+                      try {
+                        await client.cancelOrder(sym, order.orderId);
+                        cancelledBy2hReeval = true;
+                        bounceCancelledLevels.set(`${sym}_${reevalEntry}`, Date.now() + 30 * 60_000);
+                        if (meta) {
+                          const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
+                          recordTradeExit({
+                            tradeId: `${sym}-${meta.orderId || 'reeval2h'}`,
+                            orderId: String(meta.orderId || ''),
+                            symbol: sym,
+                            exitPrice: markPrice || reevalEntry,
+                            exitTimestamp: Date.now(),
+                            exitType: 'LIMIT_REEVAL_2H_CANCEL',
+                            pnlPercent: 0,
+                            pnlUsd: 0,
+                            holdingDurationMinutes,
+                            isWin: false,
+                          });
+                          if (!lastActivePositions.has(sym)) {
+                            delete activeTradesMetadata[sym];
+                            saveActiveTradesMetadata();
+                          } else {
+                            meta.orderId = null;
+                            saveActiveTradesMetadata();
+                          }
+                        }
+                        sendTelegram(
+                          `♻️🛑 <b>[AutoTrade] Hủy LIMIT sau Chấm lại ${pendingLimitReevalHours}H</b>\n` +
+                          `• Coin: <b>${sym} (${direction})</b>\n` +
+                          `• Giá đặt: <b>$${order.price}</b>` +
+                          (markPrice ? ` | Giá HT: <b>$${markPrice}</b>` : '') + `\n` +
+                          `• Đã chờ: <b>${waitHoursStr}h</b>\n` +
+                          `• Lý do: <b>${failReason}</b>\n` +
+                          `<i>🤖 Chấm lại Confluence + AI Reviewer không còn đạt chuẩn → Hủy lệnh bảo vệ vốn (khóa mốc 30p).</i>`
+                        ).catch(() => { });
+                      } catch (cancelErr) {
+                        const errStr = _binanceErr(cancelErr);
+                        if (errStr.includes('-2011') || errStr.includes('Unknown order')) {
+                          cancelledBy2hReeval = true;
+                          log.system(`[AutoTrade] [PendingLimit Re-Eval 2H] Lệnh LIMIT ${sym} đã khớp vị thế hoặc đã hủy trước đó trên sàn (-2011).`);
+                        } else {
+                          log.warn(`[AutoTrade] [PendingLimit Re-Eval 2H] Không hủy được LIMIT ${sym}: ${errStr}`);
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch (reevalErr) {
+                log.warn(`[PendingLimit Re-Eval 2H] Lỗi chấm lại ${sym}: ${reevalErr.message}`);
+                const targetMeta = activeTradesMetadata[sym] || { orderId: order.orderId, time: order.time || now };
+                targetMeta.lastPendingReevalAt = now - pendingLimitReevalMs + 15 * 60_000;
+                activeTradesMetadata[sym] = targetMeta;
+                saveActiveTradesMetadata();
+              } finally {
+                pendingLimitReevalInFlight.delete(sym);
+              }
+              if (cancelledBy2hReeval) {
+                continue;
               }
             }
 
