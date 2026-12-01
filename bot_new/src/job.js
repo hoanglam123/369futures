@@ -1656,10 +1656,17 @@ async function reevaluatePendingLimitTrade(trade, currentPrice) {
     const totalScore = typeof score?.total === 'number' ? score.total : 0;
 
     if (!score || score.disqualified || typeof score.total !== 'number' || score.total < minRequired) {
+      const failCategory = score?.disqualified ? 'HARD_FILTER' : 'CONFLUENCE_LOW';
       const reason = score?.disqualified
         ? `Hard Filter / Confluence loại: ${score.disqualifyReason || 'DISQUALIFIED'}`
         : `Confluence ${totalScore.toFixed(1)}đ < ${minRequired}đ`;
-      return { keep: false, score: totalScore, reason };
+      return {
+        keep: false,
+        failCategory,
+        score: totalScore,
+        scoreReasons: score?.reasons || [],
+        reason
+      };
     }
 
     // 4. Thẩm định lại qua AI Risk Gatekeeper (vi cấu trúc nến H1/M15 + L2 Orderbook + BTC Flash)
@@ -1671,8 +1678,11 @@ async function reevaluatePendingLimitTrade(trade, currentPrice) {
     if (!aiRes || !aiRes.approved) {
       return {
         keep: false,
+        failCategory: 'AI_VETO',
         score: totalScore,
+        scoreReasons: score?.reasons || [],
         winProbability: aiRes?.winProbability,
+        keyFactors: aiRes?.keyFactors || [],
         reason: `AI VETO: ${aiRes?.reason || 'LOW_PROB'}`
       };
     }

@@ -3578,8 +3578,64 @@ async function runPendingLimitReevalIfDue(trade, price, now = Date.now(), pendin
     trade.canceledReason = res.reason || 'FAILED_2H_REEVAL';
     if (!opts.skipSave) saveTrades();
     if (!opts.skipWs) _wsBroadcast('trades', activeTrades.filter(t => t.status === 'active'));
-    log.system(`[PendingLimit Re-Eval 2H] ♻️🛑 HỦY LIMIT ${trade.symbol} ${trade.direction} @ ${fmtPrice(trade.entryPrice)} sau ${waitH}h chờ — Lý do: ${res.reason}`);
+
+    // Chuyển kèo xuống Shadow (PENDING_LIMIT) nếu không phải Hard Filter và giá chưa chạy quá 30% TP
+    let demotedShadow = null;
+    let shadowSkipNote = '';
+    const failCategory = res.failCategory || (
+      /^AI VETO/i.test(String(res.reason || '')) ? 'AI_VETO'
+      : (/^Hard Filter|DISQUALIFIED/i.test(String(res.reason || '')) ? 'HARD_FILTER' : 'CONFLUENCE_LOW')
+    );
+    const entryNum = Number(trade.entryPrice || 0);
+    const slNum = Number(trade.slPrice || 0);
+    const tpNum = Number(trade.targetPrice || 0);
+    const canDemoteCategory = failCategory === 'CONFLUENCE_LOW' || failCategory === 'AI_VETO';
+    if (!opts.skipShadow && canDemoteCategory && entryNum > 0 && slNum > 0 && tpNum > 0) {
+      const maxTpProg = parseFloat(process.env.SHADOW_REEVAL_MAX_TP_PROGRESS || '0.30');
+      const tpSpan = Math.abs(tpNum - entryNum);
+      const tpProgress = (Number(price) > 0 && tpSpan > 0)
+        ? (isLong ? (Number(price) - entryNum) / tpSpan : (entryNum - Number(price)) / tpSpan)
+        : 0;
+      if (tpProgress > maxTpProg) {
+        shadowSkipNote = `bỏ qua Shadow (giá đã chạy ${(tpProgress * 100).toFixed(0)}% TP > ${(maxTpProg * 100).toFixed(0)}%)`;
+      } else {
+        try {
+          const { registerShadowTrade } = require('./shadowTracker');
+          const vetoCategory = failCategory === 'AI_VETO'
+            ? 'PENDING_LIMIT_REEVAL_2H_AI_VETO'
+            : 'PENDING_LIMIT_REEVAL_2H_CONFLUENCE';
+          const excludeFromRetrain = failCategory !== 'AI_VETO';
+          demotedShadow = registerShadowTrade({
+            symbol: trade.symbol,
+            direction: trade.direction,
+            signal: trade.direction,
+            entryPrice: entryNum,
+            targetLevel: trade.targetLevel || entryNum,
+            slPrice: slNum,
+            tpPrice: tpNum,
+            beTriggerPrice: trade.beTriggerPrice,
+            leverage: trade.leverage,
+            margin: trade.margin || trade.tradeAmount || 5,
+            markPrice: Number(price) > 0 ? Number(price) : entryNum,
+            score: typeof res.score === 'number' ? res.score : (trade.confluenceScore || 0),
+            scoreReasons: Array.isArray(res.scoreReasons) ? res.scoreReasons : [],
+            winProbability: typeof res.winProbability === 'number' ? res.winProbability : null,
+            keyFactors: Array.isArray(res.keyFactors) ? res.keyFactors : [],
+            excludeFromRetrain,
+          }, `${vetoCategory}: ${res.reason || 'FAILED_2H_REEVAL'}`);
+        } catch (shErr) {
+          log.warn(`[PendingLimit Re-Eval 2H] Lỗi đẩy ${trade.symbol} xuống Shadow: ${shErr.message}`);
+        }
+      }
+    } else if (failCategory === 'HARD_FILTER') {
+      shadowSkipNote = 'bỏ qua Shadow (Hard Filter)';
+    }
+
+    log.system(`[PendingLimit Re-Eval 2H] ♻️🛑 HỦY LIMIT ${trade.symbol} ${trade.direction} @ ${fmtPrice(trade.entryPrice)} sau ${waitH}h chờ — Lý do: ${res.reason}${demotedShadow ? ` → 👁️ Chuyển xuống Shadow (${demotedShadow.status}${demotedShadow.excludeFromRetrain ? ', excludeFromRetrain' : ''})` : (shadowSkipNote ? ` (${shadowSkipNote})` : '')}`);
     if (!opts.silent) {
+      const footerNote = demotedShadow
+        ? `<i>👁️ Đã hủy LIMIT thật để bảo vệ vốn & chuyển xuống <b>Shadow (${demotedShadow.status})</b> — ShadowReEval 30p sẽ tự đẩy lại nếu đạt chuẩn.</i>`
+        : `<i>🤖 Chấm lại Confluence + AI Reviewer không còn đạt chuẩn → Hủy lệnh bảo vệ vốn${shadowSkipNote ? ` (${shadowSkipNote})` : ' (khóa mốc 30p)'}.</i>`;
       sendMessages([
         `♻️🛑 <b>HỦY LỆNH LIMIT (CHẤM LẠI ${reevalHoursLabel}H KHÔNG ĐẠT)</b>\n` +
         `━━━━━━━━━━━━━━━━\n` +
@@ -3587,10 +3643,16 @@ async function runPendingLimitReevalIfDue(trade, price, now = Date.now(), pendin
         `• Entry: <code>${fmtPrice(trade.entryPrice)}</code> | Giá HT: <code>${fmtPrice(price)}</code>\n` +
         `• Đã chờ: <b>${waitH}h</b>\n` +
         `• Lý do: <b>${res.reason}</b>\n` +
-        `<i>🤖 Chấm lại Confluence + AI Reviewer không còn đạt chuẩn → Hủy lệnh bảo vệ vốn (khóa mốc 30p).</i>`
+        footerNote
       ], 1500, NEWS_CHAT_ID).catch(() => {});
     }
-    return { action: 'canceled', reason: res.reason };
+    return {
+      action: 'canceled',
+      reason: res.reason,
+      shadowDemoted: Boolean(demotedShadow),
+      shadowId: demotedShadow?.id || null,
+      excludeFromRetrain: demotedShadow ? Boolean(demotedShadow.excludeFromRetrain) : null
+    };
   } catch (err) {
     trade.lastPendingReevalAt = now - reevalIntervalMs + 15 * 60_000;
     if (!opts.skipSave) saveTrades();

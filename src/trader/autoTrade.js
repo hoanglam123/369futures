@@ -2792,13 +2792,17 @@ async function startAutoTrade(coins) {
 
                   let keepOrder = true;
                   let failReason = '';
+                  let failCategory = null;
                   let reevalScore = null;
                   let aiEval = null;
+                  let reevalMarketMetrics = null;
+                  let reevalMicrostructure = null;
 
                   // Bước 1: Hard Filters
                   const hardFilterReason = checkHardFilters(sym, direction, taSymbol, fundingRate, whaleData, btcTA);
                   if (hardFilterReason) {
                     keepOrder = false;
+                    failCategory = 'HARD_FILTER';
                     failReason = `Hard Filter: ${hardFilterReason}`;
                   }
 
@@ -2821,6 +2825,7 @@ async function startAutoTrade(coins) {
                     reevalScore = typeof scoreRes?.total === 'number' ? scoreRes.total : 0;
                     if (!scoreRes || scoreRes.disqualified || typeof scoreRes.total !== 'number' || scoreRes.total < minRequiredScore) {
                       keepOrder = false;
+                      failCategory = scoreRes?.disqualified ? 'HARD_FILTER' : 'CONFLUENCE_LOW';
                       failReason = scoreRes?.disqualified
                         ? `Confluence loại: ${scoreRes.disqualifyReason || 'DISQUALIFIED'}`
                         : `Confluence ${reevalScore.toFixed(1)}đ < ${minRequiredScore}đ`;
@@ -2919,9 +2924,12 @@ async function startAutoTrade(coins) {
                       signalMetrics: meta?.signalMetrics || null,
                     };
 
+                    reevalMarketMetrics = marketMetrics;
+                    reevalMicrostructure = microstructure;
                     aiEval = evaluateSignalWithAI(sigForAI, rawMarketData);
                     if (!aiEval || !aiEval.isApproved) {
                       keepOrder = false;
+                      failCategory = 'AI_VETO';
                       failReason = `AI VETO: ${aiEval?.reason || 'LOW_PROB'}`;
                     }
                   }
@@ -2951,6 +2959,62 @@ async function startAutoTrade(coins) {
                         await client.cancelOrder(sym, order.orderId);
                         cancelledBy2hReeval = true;
                         bounceCancelledLevels.set(`${sym}_${reevalEntry}`, Date.now() + 30 * 60_000);
+
+                        // Chuyển kèo xuống Shadow (PENDING_LIMIT) nếu không phải Hard Filter và giá chưa chạy quá 30% TP
+                        let demotedShadow = null;
+                        let shadowSkipNote = '';
+                        const canDemoteCategory = failCategory === 'CONFLUENCE_LOW' || failCategory === 'AI_VETO';
+                        const hasValidLevels = reevalEntry > 0 && Number(meta?.slPrice) > 0 && Number(meta?.tpPrice) > 0;
+                        if (canDemoteCategory && hasValidLevels) {
+                          const tpSpan = Math.abs(Number(meta.tpPrice) - reevalEntry);
+                          const tpProgress = (markPrice > 0 && tpSpan > 0)
+                            ? (direction === 'LONG'
+                              ? (markPrice - reevalEntry) / tpSpan
+                              : (reevalEntry - markPrice) / tpSpan)
+                            : 0;
+                          if (tpProgress > SHADOW_REEVAL_MAX_TP_PROGRESS) {
+                            shadowSkipNote = `bỏ qua Shadow (giá đã chạy ${(tpProgress * 100).toFixed(0)}% TP > ${(SHADOW_REEVAL_MAX_TP_PROGRESS * 100).toFixed(0)}%)`;
+                          } else {
+                            const vetoCategory = failCategory === 'AI_VETO'
+                              ? 'PENDING_LIMIT_REEVAL_2H_AI_VETO'
+                              : 'PENDING_LIMIT_REEVAL_2H_CONFLUENCE';
+                            const excludeFromRetrain = failCategory !== 'AI_VETO';
+                            demotedShadow = registerShadowTrade(
+                              {
+                                symbol: sym,
+                                signal: direction,
+                                targetLevel: reevalEntry,
+                                score: reevalScore,
+                                scoreReasons: scoreRes?.reasons || [],
+                                marketCapRank: rank,
+                                gridWidthPct: gridStepPct,
+                                leverage: Number(meta?.leverage) || leverage,
+                                margin: Number(meta?.margin) || amount,
+                              },
+                              {
+                                winProbability: aiEval ? aiEval.winProbability : null,
+                                vetoCategory,
+                                reason: `${vetoCategory}: ${failReason}`,
+                                keyFactors: aiEval?.keyFactors || [],
+                              },
+                              {
+                                markPrice: markPrice || reevalEntry,
+                                tierSlPrice: Number(meta.slPrice),
+                                tierTpPrice: Number(meta.tpPrice),
+                                leverage: Number(meta?.leverage) || leverage,
+                                margin: Number(meta?.margin) || amount,
+                                gridWidthPct: gridStepPct,
+                                excludeFromRetrain,
+                                marketMetrics: reevalMarketMetrics || meta?.marketMetrics || null,
+                                signalMetrics: meta?.signalMetrics || null,
+                                microstructure: reevalMicrostructure || null,
+                              }
+                            );
+                          }
+                        } else if (failCategory === 'HARD_FILTER') {
+                          shadowSkipNote = 'bỏ qua Shadow (Hard Filter)';
+                        }
+
                         if (meta) {
                           const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
                           recordTradeExit({
@@ -2973,6 +3037,12 @@ async function startAutoTrade(coins) {
                             saveActiveTradesMetadata();
                           }
                         }
+                        if (demotedShadow) {
+                          log.system(`[AutoTrade] 👁️ [PendingLimit Re-Eval 2H → Shadow] ${sym} (${direction}) đã chuyển xuống Shadow (${demotedShadow.status || 'PENDING_LIMIT'}) @ $${reevalEntry}${failCategory !== 'AI_VETO' ? ' [excludeFromRetrain]' : ''} — ShadowReEval 30p sẽ theo dõi & đẩy lại nếu đạt chuẩn.`);
+                        }
+                        const footerNote = demotedShadow
+                          ? `<i>👁️ Đã hủy LIMIT thật để bảo vệ vốn & chuyển xuống <b>Shadow (${demotedShadow.status || 'PENDING_LIMIT'})</b> — ShadowReEval 30p sẽ tự đẩy lại nếu đạt chuẩn.</i>`
+                          : `<i>🤖 Chấm lại Confluence + AI Reviewer không còn đạt chuẩn → Hủy lệnh bảo vệ vốn${shadowSkipNote ? ` (${shadowSkipNote})` : ' (khóa mốc 30p)'}.</i>`;
                         sendTelegram(
                           `♻️🛑 <b>[AutoTrade] Hủy LIMIT sau Chấm lại ${pendingLimitReevalHours}H</b>\n` +
                           `• Coin: <b>${sym} (${direction})</b>\n` +
@@ -2980,7 +3050,7 @@ async function startAutoTrade(coins) {
                           (markPrice ? ` | Giá HT: <b>$${markPrice}</b>` : '') + `\n` +
                           `• Đã chờ: <b>${waitHoursStr}h</b>\n` +
                           `• Lý do: <b>${failReason}</b>\n` +
-                          `<i>🤖 Chấm lại Confluence + AI Reviewer không còn đạt chuẩn → Hủy lệnh bảo vệ vốn (khóa mốc 30p).</i>`
+                          footerNote
                         ).catch(() => { });
                       } catch (cancelErr) {
                         const errStr = _binanceErr(cancelErr);

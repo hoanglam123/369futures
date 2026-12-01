@@ -858,10 +858,67 @@ async function run() {
       },
     });
     assert.strictEqual(rFail.action, 'canceled');
+    assert.strictEqual(rFail.shadowDemoted, false, 'Giá đã chạy >30% TP (32.9%) → hủy hẳn, không đẩy Shadow thừa');
     assert.strictEqual(cancelCallsFail, 1);
     assert.strictEqual(trFail.status, 'canceled');
     assert.strictEqual(trFail.cancelReason, 'limit_reeval_2h_cancel');
     assert.strictEqual(isLevelBounceCooldown('TESTC', 3.1234), true, 'Hủy LIMIT sau chấm lại 2H phải khóa mốc 30p tránh đặt lại ngay');
+
+    // 10c-2. Hủy 2H do Confluence thấp khi giá còn sát Entry (<30% TP) → Đẩy xuống Shadow (PENDING_LIMIT, excludeFromRetrain=true)
+    const { getActiveShadowPositions: getSh2h, removeShadowBySymbolDirection: rmSh2h } = require('../src/services/shadowTracker');
+    rmSh2h('TESTF', 'LONG');
+    const trFailConf = {
+      id: 'TEST_FAIL_CONF_2H', symbol: 'TESTF', direction: 'LONG', entryPrice: 10.0, targetLevel: 10.0, slPrice: 9.5, targetPrice: 11.0,
+      leverage: 3, margin: 5, entryFilled: false, status: 'active', binanceEntryOrderId: '1006',
+      recommendedAt: new Date(now2h - 130 * 60_000),
+    };
+    const rFailConf = await runPendingLimitReevalIfDue(trFailConf, 10.1, now2h, 130 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => ({ keep: false, failCategory: 'CONFLUENCE_LOW', score: 6.0, reason: 'Confluence 6.0đ < 7đ' }),
+      client: { isEnabled: () => false },
+    });
+    assert.strictEqual(rFailConf.action, 'canceled');
+    assert.strictEqual(rFailConf.shadowDemoted, true, 'Confluence thấp khi giá chưa chạy >30% TP phải đẩy xuống Shadow');
+    assert.strictEqual(rFailConf.excludeFromRetrain, true, 'Shadow từ Confluence thấp phải gắn excludeFromRetrain=true');
+    const shConf = Object.values(getSh2h()).find(s => s.symbol === 'TESTF' && s.direction === 'LONG');
+    assert.ok(shConf, 'Phải tìm thấy vị thế Shadow TESTF LONG');
+    assert.strictEqual(shConf.status, 'PENDING_LIMIT', 'Giá 10.1 > entry 10.0 → Shadow phải ở trạng thái PENDING_LIMIT');
+    assert.strictEqual(shConf.excludeFromRetrain, true);
+    assert.ok(shConf.vetoReason.startsWith('PENDING_LIMIT_REEVAL_2H_CONFLUENCE:'));
+    rmSh2h('TESTF', 'LONG');
+
+    // 10c-3. Hủy 2H do AI VETO khi giá còn sát Entry → Đẩy xuống Shadow (excludeFromRetrain=false để AI học)
+    rmSh2h('TESTG', 'SHORT');
+    const trFailAi = {
+      id: 'TEST_FAIL_AI_2H', symbol: 'TESTG', direction: 'SHORT', entryPrice: 20.0, targetLevel: 20.0, slPrice: 21.0, targetPrice: 18.0,
+      leverage: 2, margin: 5, entryFilled: false, status: 'active', binanceEntryOrderId: '1007',
+      recommendedAt: new Date(now2h - 130 * 60_000),
+    };
+    const rFailAi = await runPendingLimitReevalIfDue(trFailAi, 19.8, now2h, 130 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => ({ keep: false, failCategory: 'AI_VETO', score: 8.0, winProbability: 0.31, reason: 'AI VETO: WinProb 31.0% < 40.0%' }),
+      client: { isEnabled: () => false },
+    });
+    assert.strictEqual(rFailAi.action, 'canceled');
+    assert.strictEqual(rFailAi.shadowDemoted, true);
+    assert.strictEqual(rFailAi.excludeFromRetrain, false, 'Shadow từ AI VETO 2H phải cho phép AI học (excludeFromRetrain=false)');
+    const shAi = Object.values(getSh2h()).find(s => s.symbol === 'TESTG' && s.direction === 'SHORT');
+    assert.ok(shAi && shAi.status === 'PENDING_LIMIT' && shAi.excludeFromRetrain === false);
+    rmSh2h('TESTG', 'SHORT');
+
+    // 10c-4. Hủy 2H do Hard Filter → Hủy hẳn, KHÔNG đẩy xuống Shadow
+    const trFailHard = {
+      id: 'TEST_FAIL_HARD_2H', symbol: 'TESTH', direction: 'SHORT', entryPrice: 30.0, targetLevel: 30.0, slPrice: 31.5, targetPrice: 27.0,
+      leverage: 2, margin: 5, entryFilled: false, status: 'active', binanceEntryOrderId: '1008',
+      recommendedAt: new Date(now2h - 130 * 60_000),
+    };
+    const rFailHard = await runPendingLimitReevalIfDue(trFailHard, 29.9, now2h, 130 * 60_000, {
+      skipSave: true, skipWs: true, silent: true,
+      handler: async () => ({ keep: false, failCategory: 'HARD_FILTER', score: 0, reason: 'Hard Filter / Confluence loại: FUNDING_CROWDED' }),
+      client: { isEnabled: () => false },
+    });
+    assert.strictEqual(rFailHard.action, 'canceled');
+    assert.strictEqual(rFailHard.shadowDemoted, false, 'Hard Filter phải hủy hẳn, không đẩy xuống Shadow');
 
     // 10d. Đủ 2H nhưng lệnh thực tế đã khớp trên Binance (WS fill bị miss) → Recover TP/SL, KHÔNG hủy
     let tpPlacedRec = 0, slPlacedRec = 0, cancelCallsRec = 0;
