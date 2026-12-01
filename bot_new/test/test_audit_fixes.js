@@ -1003,6 +1003,21 @@ async function run() {
     assert.strictEqual(h1Ref.getH1RefCache().SOL.openPrice, 210);
     assert.strictEqual(h1Ref.getH1RefCache().SOL.closePrice, 218);
     assert.ok(core369.getLevelCache().SOL && core369.getLevelCache().SOL.shortEntry > livePricesDec.SOL, 'SOL phải được dựng lưới tháng 12 sau khi nạp bù');
+
+    // 12. Hồi quy lỗi bot-h4 shadowTracker.js: registerShadowTrade dùng đúng evalResult (không văng ReferenceError: aiEval is not defined)
+    const h4ShadowSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'pp369', 'shadowTracker.js'), 'utf8');
+    assert.ok(!/\baiEval\b/.test(h4ShadowSrc), 'src/pp369/shadowTracker.js tuyệt đối không được tham chiếu biến chưa khai báo aiEval');
+    assert.ok(h4ShadowSrc.includes("evalResult?.vetoCategory === 'RR_BLOCKED_BY_MAJOR_SR'"), 'src/pp369/shadowTracker.js phải dùng evalResult?.vetoCategory');
+    const h4ShadowMod = require('../../src/pp369/shadowTracker');
+    const regTest = h4ShadowMod.registerShadowTrade(
+      { symbol: 'UNITTESTH4', signal: 'LONG', targetLevel: 1.0, score: 8.5, gridWidthPct: 4.0 },
+      { isApproved: false, winProbability: 0.28, vetoCategory: 'AI_VETO', reason: 'TEST_NO_REF_ERR', features: {} },
+      { markPrice: 1.01, leverage: 3, margin: 10, tierSlPrice: 0.96, tierTpPrice: 1.08, slPct: 4.0 }
+    );
+    assert.ok(regTest && regTest.shadowId, 'bot-h4 registerShadowTrade phải đăng ký Shadow thành công mà không văng lỗi');
+    if (typeof h4ShadowMod.removeShadowPosition === 'function') {
+      h4ShadowMod.removeShadowPosition(regTest.shadowId);
+    }
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);

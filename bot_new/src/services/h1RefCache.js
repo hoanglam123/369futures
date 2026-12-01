@@ -395,15 +395,17 @@ async function checkMonthTransition(symbols = [], priceMap = {}, opts = {}) {
 
   // 1. Đang ở khung 00:00:00–01:00:15 UTC (07:00:00–08:00:15 VN ngày mùng 1) -> chờ nến H1 đóng
   if (!isH1CandleClosed(nowDate)) {
-    const hasStale = Object.values(_h1RefCache).some(e => e && e.monthStart !== currentMonth)
-      || (_lastMonthProcessed && _lastMonthProcessed !== currentMonth);
-    if (hasStale || _lastWaitingMonthLogged !== currentMonth) {
+    const hasStaleItems = Object.values(_h1RefCache).some(e => e && e.monthStart !== currentMonth);
+    const shouldLogWait = _lastWaitingMonthLogged !== currentMonth;
+    if (hasStaleItems || shouldLogWait) {
       _h1RefCache = {};
       if (typeof core.clearMonthlyCaches === 'function') {
         core.clearMonthlyCaches();
       }
-      _lastWaitingMonthLogged = currentMonth;
-      log.system(`[H1RefCache] 🗓️ Đã bước sang tháng mới ${currentMonthStr} — đã xóa mốc tháng cũ và chờ nến H1 đầu tháng đóng lúc 01:00:15 UTC (08:00:15 VN).`);
+      if (shouldLogWait) {
+        _lastWaitingMonthLogged = currentMonth;
+        log.system(`[H1RefCache] 🗓️ Đã bước sang tháng mới ${currentMonthStr} — đã xóa mốc tháng cũ và chờ nến H1 đầu tháng đóng lúc 01:00:15 UTC (08:00:15 VN).`);
+      }
     }
     return { transitioned: false, waitingForH1Close: true, monthLabel: currentMonthStr };
   }
