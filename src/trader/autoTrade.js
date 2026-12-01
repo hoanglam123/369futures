@@ -113,6 +113,19 @@ const SHADOW_REEVAL_HARD_VETO_RE = /GRID_|SL_TOO_WIDE|HARD_FILTER|DIRECTIONAL_CB
 const MIN_CONFLUENCE_SCORE = parseFloat(process.env.MIN_CONFLUENCE_SCORE || '5.0'); // Ngưỡng Confluence Score tối thiểu (mặc định 5.0đ)
 let isShadowMode = process.env.SHADOW_MODE === 'true' || !process.env.BINANCE_API_KEY || !(process.env.BINANCE_SECRET || process.env.BINANCE_API_SECRET);
 
+// Thống kê cửa sổ quét 15p — đặt ở module scope để cả startAutoTrade, processH1RetestWatchlist & reevaluateShadowPositions đều truy cập an toàn
+const scanWindowStats = {
+  pollCycles: 0,
+  wsTicks: 0,
+  coinsChecked: 0,
+  signals369: 0,
+  rejectHardFilter: 0,
+  rejectScore: 0,
+  rejectMath: 0,
+  rejectGatekeeper: 0,
+  ordersDispatched: 0,
+};
+
 function isShadowPositionActive(sym) {
   if (!isShadowMode || !sym) return false;
   const activeShadows = typeof getActiveShadowPositions === 'function' ? getActiveShadowPositions() : {};
@@ -2470,17 +2483,15 @@ async function startAutoTrade(coins) {
   log.system('[AutoTrade] Bắt đầu scan...');
 
   let lastHeartbeatTime = Date.now();
-  const scanWindowStats = {
-    pollCycles: 0,
-    wsTicks: 0,
-    coinsChecked: 0,
-    signals369: 0,
-    rejectHardFilter: 0,
-    rejectScore: 0,
-    rejectMath: 0,
-    rejectGatekeeper: 0,
-    ordersDispatched: 0,
-  };
+  scanWindowStats.pollCycles = 0;
+  scanWindowStats.wsTicks = 0;
+  scanWindowStats.coinsChecked = 0;
+  scanWindowStats.signals369 = 0;
+  scanWindowStats.rejectHardFilter = 0;
+  scanWindowStats.rejectScore = 0;
+  scanWindowStats.rejectMath = 0;
+  scanWindowStats.rejectGatekeeper = 0;
+  scanWindowStats.ordersDispatched = 0;
   let isScanning = false;
 
   async function scan() {
