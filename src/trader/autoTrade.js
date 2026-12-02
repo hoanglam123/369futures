@@ -7361,7 +7361,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
               ).catch(() => { });
             } catch (e) {
               const errStr = _binanceErr(e);
-              if (errStr.includes('-4509')) {
+              if (errStr.includes('-4509') || /GTE can only be used with open positions|ReduceOnly Order is rejected|-2022/i.test(errStr)) {
                 log.system(`[AutoTrade] Vị thế ${sym} đã đóng trên sàn trong khi dịch SL.`);
               } else if (errStr.includes('-2021') || /immediately trigger/i.test(errStr)) {
                 log.warn(`[AutoTrade] SL mới ${sym} @ $${targetSlStr} bị -2021 (giá đã xuyên mốc) -> Đóng MARKET bảo vệ ngay lập tức!`);

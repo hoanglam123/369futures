@@ -21,7 +21,8 @@ const binanceTrader = require('./binanceTrader');
 
 const MIN_RR_RATIO = 1.48; // Chuẩn R:R tối thiểu 1.5 (cho phép sai số làm tròn 0.02)
 
-const NON_RETRYABLE_ERR_RE = /would immediately trigger|ReduceOnly Order is rejected|insufficient|Invalid|precision|margin|min notional|UNKNOWN_ORDER|Order does not exist/i;
+const POSITION_CLOSED_ERR_RE = /-4509|GTE can only be used with open positions|ReduceOnly Order is rejected|-2022/i;
+const NON_RETRYABLE_ERR_RE = /would immediately trigger|ReduceOnly Order is rejected|-2022|-4509|GTE can only be used with open positions|insufficient|Invalid|precision|margin|min notional|UNKNOWN_ORDER|Order does not exist/i;
 
 /**
  * Exponential Backoff Retry cho các lệnh bảo vệ vị thế trên sàn (1s -> 2s).
@@ -212,8 +213,12 @@ async function ratchetBreakeven({ client = binanceTrader, sym, meta, beSlPrice, 
 
     return { success: true, newSlOrderId: newSlId, beSlPrice };
   } catch (err) {
-    log.error(`[BracketManager] ❌ Dời SL Breakeven ${sym} thất bại: ${err.message}`);
     meta.binanceSlOrderId = null;
+    if (POSITION_CLOSED_ERR_RE.test(err?.message || '')) {
+      log.trade(`[BracketManager] ℹ️ Bỏ qua Breakeven SL ${sym}: vị thế đã đóng trên sàn (${err.message})`);
+      return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: err.message };
+    }
+    log.error(`[BracketManager] ❌ Dời SL Breakeven ${sym} thất bại: ${err.message}`);
     // Khôi phục lại SL cũ để vị thế KHÔNG BAO GIỜ bị trần trên sàn
     if (prevSl && prevSl !== beSlPrice) {
       try {
@@ -225,6 +230,10 @@ async function ratchetBreakeven({ client = binanceTrader, sym, meta, beSlPrice, 
         if (rId) meta.binanceSlOrderId = String(rId);
         log.warn(`[BracketManager] ♻️ Đã khôi phục SL cũ cho ${sym} @ $${prevSl}`);
       } catch (reErr) {
+        if (POSITION_CLOSED_ERR_RE.test(reErr?.message || '')) {
+          log.trade(`[BracketManager] ℹ️ Bỏ qua khôi phục SL ${sym}: vị thế đã đóng trên sàn (${reErr.message})`);
+          return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: reErr.message };
+        }
         log.error(`[BracketManager] ❌ Khôi phục SL cũ ${sym} cũng thất bại: ${reErr.message}`);
       }
     }
@@ -287,8 +296,12 @@ async function ratchetTrailingFractal({ client = binanceTrader, sym, meta, newTr
 
     return { success: true, newSlOrderId: newSlId, newSlPrice: newTrailingSlPrice };
   } catch (err) {
-    log.error(`[BracketManager] ❌ Dời ${label} SL ${sym} thất bại: ${err.message}`);
     meta.binanceSlOrderId = null;
+    if (POSITION_CLOSED_ERR_RE.test(err?.message || '')) {
+      log.trade(`[BracketManager] ℹ️ Bỏ qua ${label} SL ${sym}: vị thế đã đóng trên sàn (${err.message})`);
+      return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: err.message };
+    }
+    log.error(`[BracketManager] ❌ Dời ${label} SL ${sym} thất bại: ${err.message}`);
     // Khôi phục lại SL cũ ngay lập tức để vị thế không bao giờ bị trống SL
     if (currentSl && currentSl !== newTrailingSlPrice) {
       try {
@@ -300,6 +313,10 @@ async function ratchetTrailingFractal({ client = binanceTrader, sym, meta, newTr
         if (rId) meta.binanceSlOrderId = String(rId);
         log.warn(`[BracketManager] ♻️ Đã khôi phục SL cũ cho ${sym} @ $${currentSl}`);
       } catch (reErr) {
+        if (POSITION_CLOSED_ERR_RE.test(reErr?.message || '')) {
+          log.trade(`[BracketManager] ℹ️ Bỏ qua khôi phục SL ${sym}: vị thế đã đóng trên sàn (${reErr.message})`);
+          return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: reErr.message };
+        }
         log.error(`[BracketManager] ❌ Khôi phục SL cũ ${sym} cũng thất bại: ${reErr.message}`);
       }
     }
@@ -335,8 +352,12 @@ async function replaceSLOrder({ client = binanceTrader, sym, meta, newSlPrice, c
     meta.currentSlPrice = newSlPrice;
     return { success: true, newSlOrderId: meta.binanceSlOrderId, newSlPrice };
   } catch (err) {
-    log.error(`[BracketManager] ❌ Thay SL ${sym} thất bại: ${err.message}`);
     meta.binanceSlOrderId = null;
+    if (POSITION_CLOSED_ERR_RE.test(err?.message || '')) {
+      log.trade(`[BracketManager] ℹ️ Bỏ qua thay SL ${sym}: vị thế đã đóng trên sàn (${err.message})`);
+      return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: err.message };
+    }
+    log.error(`[BracketManager] ❌ Thay SL ${sym} thất bại: ${err.message}`);
     if (prevSl && prevSl !== newSlPrice) {
       try {
         const restoreRes = await client.placeStopOrder(sym, oppositeSide, 'STOP_MARKET', prevSl);
@@ -344,6 +365,10 @@ async function replaceSLOrder({ client = binanceTrader, sym, meta, newSlPrice, c
         if (rId) meta.binanceSlOrderId = String(rId);
         log.warn(`[BracketManager] ♻️ Đã khôi phục SL cũ cho ${sym} @ $${prevSl}`);
       } catch (reErr) {
+        if (POSITION_CLOSED_ERR_RE.test(reErr?.message || '')) {
+          log.trade(`[BracketManager] ℹ️ Bỏ qua khôi phục SL ${sym}: vị thế đã đóng trên sàn (${reErr.message})`);
+          return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: reErr.message };
+        }
         log.error(`[BracketManager] ❌ Khôi phục SL cũ ${sym} cũng thất bại: ${reErr.message}`);
       }
     }

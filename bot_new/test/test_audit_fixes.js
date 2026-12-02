@@ -1263,6 +1263,118 @@ async function run() {
     assert.ok(Object.keys(ccMod._h1HistCache).length <= 120, `RAM nóng H1 không được nạp tràn quá 120 coin (thực tế: ${Object.keys(ccMod._h1HistCache).length})`);
   });
 
+  await test('bot-new & bot-h4: Không dời BE/Trailing SL khi đã chạm TP (>=100%) và dừng ngay (0 retry, 0 rollback) khi sàn báo -4509 TIF GTE position đã đóng', async () => {
+    const gteErrMsg = 'Binance API [POST /fapi/v1/algoOrder]: Time in Force (TIF) GTE can only be used with open positions. Please ensure that positions are available.';
+
+    // 1. checkAndApplyFractalTrailingSL: giá đã chạm/vượt TP (RARE LONG @ 0.01199 -> TP 0.01298, price = 0.01300)
+    let apiCallsOnTp = 0;
+    const tpClient = {
+      cancelAlgoOrder: async () => { apiCallsOnTp++; },
+      placeStopOrder: async () => { apiCallsOnTp++; return { algoId: 'should_not_be_called' }; },
+      getOpenAlgoOrders: async () => [],
+    };
+    const rareLong = {
+      id: 'rare_tp_1',
+      symbol: 'RARE',
+      direction: 'LONG',
+      status: 'active',
+      entryFilled: true,
+      entryPrice: 0.01199,
+      targetPrice: 0.01298,
+      slPrice: 0.01156,
+      leverage: 3,
+      binanceSlOrderId: '1000002847331738',
+    };
+    const resTpLong = await tradeMonitorNew.checkAndApplyFractalTrailingSL(rareLong, 0.01298, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: tpClient, h1Candles: [], retryDelayMs: 1,
+    });
+    assert.strictEqual(resTpLong.moved, false);
+    assert.strictEqual(resTpLong.reason, 'TP_ALREADY_REACHED');
+    assert.strictEqual(apiCallsOnTp, 0, 'Khi đã chạm TP tuyệt đối không được gọi cancel/place SL lên sàn');
+
+    const rareShort = {
+      id: 'rare_tp_2',
+      symbol: 'RARE',
+      direction: 'SHORT',
+      status: 'active',
+      entryFilled: true,
+      entryPrice: 1.0,
+      targetPrice: 0.9,
+      slPrice: 1.05,
+      leverage: 3,
+      binanceSlOrderId: 'sl_short_1',
+    };
+    const resTpShort = await tradeMonitorNew.checkAndApplyFractalTrailingSL(rareShort, 0.895, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: tpClient, h1Candles: [], retryDelayMs: 1,
+    });
+    assert.strictEqual(resTpShort.moved, false);
+    assert.strictEqual(resTpShort.reason, 'TP_ALREADY_REACHED');
+    assert.strictEqual(apiCallsOnTp, 0);
+
+    // 2. bot-new bracketManager: race condition vị thế đóng trên sàn trước khi dời SL -> 1 lần gọi duy nhất, 0 retry, 0 restore SL
+    let newPlaceCalls = 0;
+    const closedClientNew = {
+      cancelAlgoOrder: async () => {},
+      cancelOrderById: async () => {},
+      getOpenAlgoOrders: async () => [],
+      placeStopOrder: async () => {
+        newPlaceCalls++;
+        throw new Error(gteErrMsg);
+      },
+    };
+    const metaBeNew = { direction: 'LONG', slPrice: 0.01156, currentSlPrice: 0.01156, binanceSlOrderId: '1000002847331738' };
+    const rBeNew = await bracketNew.ratchetBreakeven({
+      client: closedClientNew, sym: 'RARE', meta: metaBeNew, beSlPrice: 0.012007, currentPrice: 0.0126, retryDelayMs: 1,
+    });
+    assert.strictEqual(rBeNew.success, false);
+    assert.strictEqual(rBeNew.positionClosed, true);
+    assert.strictEqual(rBeNew.reason, 'POSITION_CLOSED');
+    assert.strictEqual(newPlaceCalls, 1, `ratchetBreakeven phải dừng ngay sau 1 lần gọi (0 retry, 0 restore), thực tế=${newPlaceCalls}`);
+    assert.strictEqual(metaBeNew.binanceSlOrderId, null);
+
+    newPlaceCalls = 0;
+    const metaTrNew = { direction: 'LONG', slPrice: 0.01156, currentSlPrice: 0.01156, binanceSlOrderId: 'old_sl' };
+    const rTrNew = await bracketNew.ratchetTrailingFractal({
+      client: closedClientNew, sym: 'RARE', meta: metaTrNew, newTrailingSlPrice: 0.0121, label: 'Fractal H1', currentPrice: 0.0126, retryDelayMs: 1,
+    });
+    assert.strictEqual(rTrNew.positionClosed, true);
+    assert.strictEqual(newPlaceCalls, 1, `ratchetTrailingFractal phải dừng ngay sau 1 lần gọi, thực tế=${newPlaceCalls}`);
+
+    newPlaceCalls = 0;
+    const metaRepNew = { direction: 'LONG', slPrice: 0.01156, currentSlPrice: 0.01156, binanceSlOrderId: 'old_sl' };
+    const rRepNew = await bracketNew.replaceSLOrder({
+      client: closedClientNew, sym: 'RARE', meta: metaRepNew, newSlPrice: 0.0120, currentPrice: 0.0126, retryDelayMs: 1,
+    });
+    assert.strictEqual(rRepNew.positionClosed, true);
+    assert.strictEqual(newPlaceCalls, 1, `replaceSLOrder phải dừng ngay sau 1 lần gọi, thực tế=${newPlaceCalls}`);
+
+    // 3. bot-h4 bracketManager parity: không rollback khi vị thế đã đóng (-4509 / TIF GTE)
+    let h4PlaceCalls = 0;
+    const closedClientH4 = {
+      cancelAlgoOrder: async () => {},
+      cancelOrder: async () => {},
+      getOpenAlgoOrders: async () => [],
+      placeStopOrder: async () => {
+        h4PlaceCalls++;
+        throw new Error(gteErrMsg);
+      },
+    };
+    const metaH4 = { side: 'BUY', currentSlPrice: 0.01156, tierSlPrice: 0.01156, slOrderId: 'old_h4_sl' };
+    const rBeH4 = await bracketH4.ratchetBreakeven({
+      client: closedClientH4, sym: 'RARE', meta: metaH4, beSlPrice: 0.012007, currentPrice: 0.0126,
+    });
+    assert.strictEqual(rBeH4.positionClosed, true);
+    assert.strictEqual(h4PlaceCalls, 1, `bot-h4 ratchetBreakeven không được rollback khi vị thế đã đóng, thực tế=${h4PlaceCalls}`);
+    assert.strictEqual(metaH4.slOrderId, null);
+
+    h4PlaceCalls = 0;
+    const rTrH4 = await bracketH4.ratchetTrailingFractal({
+      client: closedClientH4, sym: 'RARE', meta: { side: 'BUY', currentSlPrice: 0.01156, tierSlPrice: 0.01156, slOrderId: 'old_h4_sl' }, newFractalSlPrice: 0.0121, currentPrice: 0.0126,
+    });
+    assert.strictEqual(rTrH4.positionClosed, true);
+    assert.strictEqual(h4PlaceCalls, 1, `bot-h4 ratchetTrailingFractal không được rollback khi vị thế đã đóng, thực tế=${h4PlaceCalls}`);
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

@@ -2326,13 +2326,7 @@ async function checkActiveTrades() {
       }
     }
 
-    // ── Cơ chế đồng bộ bot-h4: Risk-Free Breakeven @ 35% TP + Williams Fractal H1/M15 Trailing SL ──
-    // (Đã bỏ cơ chế TP1/TP2 cũ theo yêu cầu)
-    await checkAndApplyFractalTrailingSL(trade, price).catch(e =>
-      log.warn(`[FractalTrailing] Lỗi kiểm tra ${trade.symbol}: ${e.message}`)
-    );
-
-    // Guard: WS handler có thể đóng lệnh trong khi loop đang await → skip để tránh double-record
+    // Guard: WS handler có thể đóng lệnh trước đó → skip để tránh double-record
     if (trade.status !== 'active') continue;
 
     let hit = null;
@@ -2344,7 +2338,14 @@ async function checkActiveTrades() {
       else if (trade.slPrice != null && price >= trade.slPrice) hit = 'SL';
     }
 
-    if (!hit) continue;
+    if (!hit) {
+      // ── Cơ chế đồng bộ bot-h4: Risk-Free Breakeven @ 50% TP + Williams Fractal H1/M15 Trailing SL ──
+      // Chỉ chạy khi giá chưa chạm TP/SL để tránh gọi dời SL sau khi vị thế đã khớp TP trên sàn (-4509)
+      await checkAndApplyFractalTrailingSL(trade, price).catch(e =>
+        log.warn(`[FractalTrailing] Lỗi kiểm tra ${trade.symbol}: ${e.message}`)
+      );
+      continue;
+    }
 
     trade.status   = hit === 'TP' ? 'tp_hit' : 'sl_hit';
     trade.closedAt = new Date();
@@ -2746,9 +2747,11 @@ function _doRebuildCombinedMpWs() {
         }
       }
 
-      // ── Đồng bộ bot-h4: BE @ 35% TP + Williams Fractal H1/M15 Trailing SL (real-time, throttled 20s/symbol) ──
-      // (Đã bỏ TP1/TP2 cũ)
-      if (!trade._fractalUpdating) {
+      // ── Đồng bộ bot-h4: BE @ 50% TP + Williams Fractal H1/M15 Trailing SL (real-time, throttled 20s/symbol) ──
+      // Bỏ qua nếu giá đã chạm/vượt TP hoặc SL (vị thế đã/sắp đóng trên sàn, tránh lỗi -4509)
+      const tpHitWs = trade.targetPrice != null && (isLong ? markPrice >= trade.targetPrice : markPrice <= trade.targetPrice);
+      const slHit   = trade.slPrice != null && (isLong ? markPrice <= trade.slPrice : markPrice >= trade.slPrice);
+      if (!tpHitWs && !slHit && !trade._fractalUpdating) {
         trade._fractalUpdating = true;
         checkAndApplyFractalTrailingSL(trade, markPrice)
           .catch(e => log.warn(`[WS FractalTrailing] Lỗi ${symbol}: ${e.message}`))
@@ -2756,7 +2759,6 @@ function _doRebuildCombinedMpWs() {
       }
 
       // ── SL hit → đóng vị thế ─────────────────────────────────────────────
-      const slHit = isLong ? markPrice <= trade.slPrice : markPrice >= trade.slPrice;
       if (!slHit) continue;
 
       // Nếu đã có Hard STOP_MARKET SL trên sàn, chỉ bắn client-side MARKET close khi markPrice xuyên qua SL >= 0.25%
@@ -3232,6 +3234,11 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
 
   const currentGainDist = isLong ? (currentPrice - trade.entryPrice) : (trade.entryPrice - currentPrice);
   const progressPct = (currentGainDist / totalTpDist) * 100;
+
+  // Guard: Giá đã chạm/vượt 100% TP → KHÔNG gọi dời SL lên sàn nữa (LIMIT TP đã/sắp đóng vị thế, tránh lỗi -4509)
+  if (progressPct >= 100) {
+    return { moved: false, reason: 'TP_ALREADY_REACHED', progressPct };
+  }
 
   const beTriggerPct = Math.max(35, Math.min(85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50')));
   if (progressPct < beTriggerPct && !trade.fractalTrailingActive && !trade.slMovedToBreakeven) {

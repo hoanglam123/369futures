@@ -20,6 +20,7 @@ const { log } = require('../pp369/_logger');
 const { getSymbolTickSizeSync, getSymbolStepSizeSync } = require('./binance');
 
 const MIN_RR_RATIO = 1.48; // Chuẩn R:R tối thiểu 1.5 (cho phép sai số làm tròn 0.02)
+const POSITION_CLOSED_ERR_RE = /-4509|GTE can only be used with open positions|ReduceOnly Order is rejected|-2022/i;
 
 /**
  * Tính số chữ số thập phân từ tickSize hoặc giá
@@ -163,8 +164,12 @@ async function ratchetBreakeven({ client, sym, meta, beSlPrice, currentPrice = n
 
     return { success: true, newSlOrderId: newSlId, beSlPrice };
   } catch (err) {
-    log.error(`[BracketManager] ❌ Dời SL Breakeven ${sym} thất bại: ${err.message} — Rollback SL cũ @ $${prevSlPrice}`);
     meta.slOrderId = null;
+    if (POSITION_CLOSED_ERR_RE.test(err?.message || '')) {
+      log.system(`[BracketManager] ℹ️ Bỏ qua Breakeven SL ${sym}: vị thế đã đóng trên sàn (${err.message})`);
+      return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: err.message };
+    }
+    log.error(`[BracketManager] ❌ Dời SL Breakeven ${sym} thất bại: ${err.message} — Rollback SL cũ @ $${prevSlPrice}`);
     if (prevSlPrice && prevSlPrice !== beSlPrice) {
       try {
         const rbRes = await client.placeStopOrder(sym, oppositeSide, 'STOP_MARKET', prevSlPrice);
@@ -172,6 +177,10 @@ async function ratchetBreakeven({ client, sym, meta, beSlPrice, currentPrice = n
         if (rbId != null) meta.slOrderId = String(rbId);
         log.warn(`[BracketManager] 🔄 Đã khôi phục (rollback) Hard SL cũ ${sym} @ $${prevSlPrice} (id=${meta.slOrderId})`);
       } catch (rbErr) {
+        if (POSITION_CLOSED_ERR_RE.test(rbErr?.message || '')) {
+          log.system(`[BracketManager] ℹ️ Bỏ qua rollback SL ${sym}: vị thế đã đóng trên sàn (${rbErr.message})`);
+          return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: rbErr.message };
+        }
         log.error(`[BracketManager] 🚨 Rollback SL cũ ${sym} cũng thất bại: ${rbErr.message}`);
       }
     }
@@ -226,8 +235,12 @@ async function ratchetTrailingFractal({ client, sym, meta, newFractalSlPrice, ti
 
     return { success: true, newSlOrderId: newSlId, newSlPrice: newFractalSlPrice, timeframe };
   } catch (err) {
-    log.error(`[BracketManager] ❌ Dời SL Fractal ${sym} thất bại: ${err.message} — Rollback SL cũ @ $${currentSl}`);
     meta.slOrderId = null;
+    if (POSITION_CLOSED_ERR_RE.test(err?.message || '')) {
+      log.system(`[BracketManager] ℹ️ Bỏ qua Fractal SL ${sym}: vị thế đã đóng trên sàn (${err.message})`);
+      return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: err.message };
+    }
+    log.error(`[BracketManager] ❌ Dời SL Fractal ${sym} thất bại: ${err.message} — Rollback SL cũ @ $${currentSl}`);
     if (currentSl && currentSl !== newFractalSlPrice) {
       try {
         const rbRes = await client.placeStopOrder(sym, oppositeSide, 'STOP_MARKET', currentSl);
@@ -235,6 +248,10 @@ async function ratchetTrailingFractal({ client, sym, meta, newFractalSlPrice, ti
         if (rbId != null) meta.slOrderId = String(rbId);
         log.warn(`[BracketManager] 🔄 Đã khôi phục (rollback) Hard SL cũ ${sym} @ $${currentSl} (id=${meta.slOrderId})`);
       } catch (rbErr) {
+        if (POSITION_CLOSED_ERR_RE.test(rbErr?.message || '')) {
+          log.system(`[BracketManager] ℹ️ Bỏ qua rollback SL ${sym}: vị thế đã đóng trên sàn (${rbErr.message})`);
+          return { success: false, positionClosed: true, reason: 'POSITION_CLOSED', error: rbErr.message };
+        }
         log.error(`[BracketManager] 🚨 Rollback SL cũ ${sym} cũng thất bại: ${rbErr.message}`);
       }
     }
