@@ -181,9 +181,13 @@ function extractGatekeeperFeatures(sig, marketContext = {}) {
     const lowerWick = Math.min(cM15.open, cM15.close) - cM15.low;
     const effVolRatio = m15VolRatio ?? 1.0;
 
-    if (!isLong && isGreen && (bodyPct >= 3.0 || rangePct >= 5.0 || (rangePct >= 3.5 && effVolRatio >= 3.0))) {
+    // Co giãn ngưỡng đầu xe lửa M15 theo SL (đồng bộ bot-h4, tránh phạt -70% oan trên SL rộng 2x-4x)
+    const trainBodyTh = Math.max(3.0, slPct > 0 ? slPct * 0.70 : 0);
+    const trainRangeTh = Math.max(5.0, slPct > 0 ? slPct * 1.15 : 0);
+    const trainVolRangeTh = Math.max(3.5, slPct > 0 ? slPct * 0.80 : 0);
+    if (!isLong && isGreen && (bodyPct >= trainBodyTh || rangePct >= trainRangeTh || (rangePct >= trainVolRangeTh && effVolRatio >= 3.0))) {
       features['candle_momentum'] = 'MOMENTUM_COUNTER_PUMP_TRAIN';
-    } else if (isLong && !isGreen && (bodyPct >= 3.0 || rangePct >= 5.0 || (rangePct >= 3.5 && effVolRatio >= 3.0))) {
+    } else if (isLong && !isGreen && (bodyPct >= trainBodyTh || rangePct >= trainRangeTh || (rangePct >= trainVolRangeTh && effVolRatio >= 3.0))) {
       features['candle_momentum'] = 'MOMENTUM_COUNTER_DUMP_TRAIN';
     } else {
       features['candle_momentum'] = 'MOMENTUM_NORMAL';
@@ -435,9 +439,11 @@ function evaluateSignal(sig, marketContext = null) {
     ? (features['candle_shape'] === 'CANDLE_MARUBOZU_DUMP')
     : (features['candle_shape'] === 'CANDLE_MARUBOZU_PUMP');
   const isM15PuncturedDeep = features['m15_candle_geometry'] === 'M15_PUNCTURED_DEEP';
-  const isM15Storm = features['m15_volatility'] === 'M15_VOLATILE_DANGER' || features['m15_volatility'] === 'M15_EXTREME_STORM';
+  const isM15ExtremeStorm = features['m15_volatility'] === 'M15_EXTREME_STORM';
+  const isM15Storm = features['m15_volatility'] === 'M15_VOLATILE_DANGER' || isM15ExtremeStorm;
   const isVolBurst = features['realtime_volume'] === 'VOL_BURST_DANGER';
-  const isActiveStormAttack = isRunaway || isM15PuncturedDeep || isM15Storm || isVolBurst;
+  // Chỉ coi là bão tấn công M15 khi là M15_EXTREME_STORM (đồng bộ bot-h4, tránh M15_VOLATILE_DANGER kéo sập domino)
+  const isActiveStormAttack = isRunaway || isM15PuncturedDeep || isM15ExtremeStorm || isVolBurst;
   const isVolDangerCritical = (features['h1_volatility'] === 'H1_VOLATILE_DANGER' && isActiveStormAttack) ||
     features['h1_volatility'] === 'H1_EXTREME_STORM_PUMP_DUMP';
   const hasCriticalRisk = isVolDangerCritical ||
@@ -510,6 +516,28 @@ function evaluateSignal(sig, marketContext = null) {
         mult = Math.max(mult, 0.80);
       } else if (cat === 'm15_candle_geometry' && val === 'M15_PUNCTURED_LIGHT') {
         mult = Math.max(mult, 0.88);
+      } else if (cat === 'candle_shape' && (val === 'CANDLE_MARUBOZU_DUMP' || val === 'CANDLE_MARUBOZU_PUMP') &&
+                 !isCounterTrainSig && features['h1_volatility'] !== 'H1_EXTREME_STORM_PUMP_DUMP') {
+        mult = Math.max(mult, 0.72); // M15 Marubozu đơn lẻ khi H1 giữ mốc & SL rộng (2x-4x) -> phạt -28% thay vì -55%
+      } else if (cat === 'm15_volatility' && val === 'M15_VOLATILE_DANGER' && !isRunaway && !isCounterTrainSig) {
+        mult = Math.max(mult, 0.85); // Đồng bộ bot-h4: SL rộng (2x-4x) + H1 giữ mốc -> chỉ cảnh báo -15%
+      }
+    }
+    // 1b2. Nhóm 2b (H1 Puncture khi kèo sạch trên cấu hình SL rộng / 2x-4x — đồng bộ bot-h4):
+    // - H1_PUNCTURED_LIGHT (case XLM): chớm lụt nhẹ khi M15/vol sạch -> phạt tối đa -22% (x0.78) thay vì -46%
+    // - INTERACTION_H1_PUNCTURED_DEEP (case BLUAI): H1 trước lụt sâu nhưng M15 đã bình ổn & không bão/vol nổ -> nâng sàn x0.65 thay vì x0.40
+    const isCleanForH1Puncture = !isRunaway && !isCounterTrainSig && !isM15PuncturedDeep && !isM15Storm &&
+      features['h1_volatility'] !== 'H1_EXTREME_STORM_PUMP_DUMP' &&
+      features['h1_volatility'] !== 'H1_VOLATILE_DANGER' &&
+      features['realtime_volume'] !== 'VOL_BURST_DANGER' &&
+      features['h1_volume_burst'] !== 'H1_VOL_BURST_DANGER' &&
+      features['wick_rejection'] !== 'OPPOSING_WICK_TRAP';
+    if (isWideSlOrLowLev && isCleanForH1Puncture) {
+      if (cat === 'h1_candle_geometry' && val === 'H1_PUNCTURED_LIGHT') {
+        mult = Math.max(mult, 0.78);
+      } else if ((cat === 'puncture_interaction' && val === 'INTERACTION_H1_PUNCTURED_DEEP') ||
+                 (cat === 'h1_candle_geometry' && val === 'H1_PUNCTURED_DEEP')) {
+        mult = Math.max(mult, 0.65);
       }
     }
     if (cat === 'wick_rejection' && val === 'OPPOSING_WICK_TRAP' && isWideSlOrLowLev && features['h1_candle_geometry'] !== 'H1_PUNCTURED_DEEP') {
@@ -550,6 +578,14 @@ function evaluateSignal(sig, marketContext = null) {
         mult = Math.max(mult, 0.92);
       } else if (!isCleanCandle) {
         mult = Math.min(mult, 0.70);
+      }
+    }
+    if (cat === 'h1_volume_burst' && val === 'H1_VOL_BURST_DANGER') {
+      const isCleanCandleForH1Vol = !isRunaway && !isM15PuncturedDeep && !isM15Storm &&
+        features['h1_candle_geometry'] !== 'H1_PUNCTURED_DEEP' &&
+        !isCounterTrainSig;
+      if (isWideSlOrLowLev && isCleanCandleForH1Vol) {
+        mult = Math.max(mult, 0.95); // Đồng bộ bot-h4: SL rộng + nến sạch -> giảm phạt H1 volume burst về x0.95
       }
     }
     // 4. Khóa trần phạt cho rủi ro thanh khoản cực đoan
@@ -612,15 +648,18 @@ function evaluateSignal(sig, marketContext = null) {
   const isEvOk = netEvRoi >= minNetEvRoi;
   const isStandardApproved = isWinProbOk && isEvOk;
 
-  // ── LÀN CẬN BIÊN (BORDERLINE CLEAN-STRUCTURE LANE — FULL MARGIN, TP GỌN 1.5R) ──
-  // Đồng bộ 100% bot-h4: chỉ mở khi kèo sạch mọi bão nến/đâm thủng/spread/tường L2/BTC Flash SEVERE,
-  // R:R gốc >= 1.80, NetEV >= minNetEvRoi, Confluence mạnh, và WinProb trong [max(40%, threshold - 7%), threshold).
+  // ── LÀN CẬN BIÊN (BORDERLINE CLEAN-STRUCTURE HIGH-R:R LANE) ──
+  // Đồng bộ 100% bot-h4: chỉ mở khi kèo sạch mọi bão nến/đâm thủng/râu ngược/spread/tường L2/BTC Flash SEVERE,
+  // R:R cao (>= 1.80 khi WinProb >= 38%, >= 2.00 khi 35% <= WinProb < 38%), NetEV >= minNetEvRoi,
+  // Confluence mạnh, và WinProb trong [max(35%, threshold - 5%), threshold).
+  // Không cắt TP về 1.5R khi WinProb < 42% (bảo toàn EV dương toán học).
   const enableBorderline = process.env.ENABLE_BORDERLINE_LANE !== 'false';
   const borderlineMinProbPct = Math.max(
-    parseFloat(process.env.BORDERLINE_MIN_WINPROB || '40.0'),
-    approvalThresholdPct - parseFloat(process.env.BORDERLINE_MAX_GAP_PCT || '7.0')
+    parseFloat(process.env.BORDERLINE_MIN_WINPROB || '35.0'),
+    approvalThresholdPct - parseFloat(process.env.BORDERLINE_MAX_GAP_PCT || '5.0')
   );
-  const borderlineMinRr = parseFloat(process.env.BORDERLINE_MIN_RR || '1.80');
+  const borderlineBaseRr = parseFloat(process.env.BORDERLINE_MIN_RR || '1.80');
+  const borderlineMinRr = (winProbPct < 38.0) ? Math.max(borderlineBaseRr, 2.00) : borderlineBaseRr;
   const rrRatio = effSlPct > 0 ? (effTpPct / effSlPct) : 1.0;
   const coinRank = parseInt(sig?.marketCapRank || marketContext?.rank || 100, 10);
   const borderlineMinScore = (coinRank <= 50) ? 7.0 : 8.0;
@@ -663,17 +702,18 @@ function evaluateSignal(sig, marketContext = null) {
   );
 
   const isApproved = isStandardApproved || isBorderlineApproved;
-  const recommendedTpRatio = isBorderlineApproved ? 1.50 : null;
+  const recommendedTpRatio = (isBorderlineApproved && winProbPct >= 42.0) ? 1.50 : null;
 
   const vetoDetailParts = [];
   if (penaltyFactors.length > 0) vetoDetailParts.push(`Vi phạm: ${penaltyFactors.join(', ')}`);
   if (boostFactors.length > 0) vetoDetailParts.push(`Hỗ trợ: ${boostFactors.join(', ')}`);
   const vetoDetailStr = vetoDetailParts.length > 0 ? vetoDetailParts.join(' | ') : (keyFactors.join(', ') || 'Prior thấp dưới ngưỡng AI');
 
+  const borderlineTpTag = recommendedTpRatio ? `TP ${recommendedTpRatio.toFixed(1)}R` : `Giữ TP gốc ${rrRatio.toFixed(2)}R`;
   const reason = isStandardApproved
     ? `Duyệt lệnh (WinProb ${winProbPct.toFixed(1)}% >= ${approvalThresholdPct.toFixed(1)}%, NetEV +${netEvRoi.toFixed(2)}% ROI) | Yếu tố: ${keyFactors.join(', ') || 'Cấu trúc ổn định'}`
     : (isBorderlineApproved
-      ? `[BORDERLINE LANE | Full Margin | TP 1.5R] WinProb ${winProbPct.toFixed(1)}% (ngưỡng chuẩn ${approvalThresholdPct.toFixed(1)}%) | R:R gốc ${rrRatio.toFixed(2)}:1 >= ${borderlineMinRr.toFixed(2)} & NetEV +${netEvRoi.toFixed(2)}% ROI — Cấu trúc sạch | Yếu tố: ${keyFactors.join(', ') || 'Cấu trúc ổn định'}`
+      ? `[BORDERLINE LANE | Full Margin | ${borderlineTpTag}] WinProb ${winProbPct.toFixed(1)}% (ngưỡng chuẩn ${approvalThresholdPct.toFixed(1)}%) | R:R gốc ${rrRatio.toFixed(2)}:1 >= ${borderlineMinRr.toFixed(2)} & NetEV +${netEvRoi.toFixed(2)}% ROI — Cấu trúc sạch | Yếu tố: ${keyFactors.join(', ') || 'Cấu trúc ổn định'}`
       : (!isWinProbOk
         ? `VETO từ chối (WinProb ${winProbPct.toFixed(1)}% < ${approvalThresholdPct.toFixed(1)}%) | ${vetoDetailStr}`
         : `VETO NetEV thấp (WinProb ${winProbPct.toFixed(1)}%, NetEV ${netEvRoi.toFixed(2)}% < +${minNetEvRoi.toFixed(2)}% ROI sau phí) | Yếu tố: ${keyFactors.join(', ') || 'R:R không bù phí'}`));

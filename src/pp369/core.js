@@ -2226,7 +2226,10 @@ async function score369Method(sig369, direction) {
 
     if (m15Data && m15Data.length >= 2) {
       const prevM15 = m15Data[m15Data.length - 2];
-      const wickRes = calculateWickMetrics(prevM15, direction);
+      const estWickSlPct = (typeof sig369.gridWidthPct === 'number' && sig369.gridWidthPct > 0)
+        ? Math.min(Math.max(sig369.gridWidthPct * 0.5, 1.5), 6.0)
+        : 0;
+      const wickRes = calculateWickMetrics(prevM15, direction, estWickSlPct);
       signalMetrics.m15WickRejection = wickRes.rejectionState;
       signalMetrics.m15WickRatio = wickRes.wickRatio;
 

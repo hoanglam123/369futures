@@ -580,8 +580,11 @@ function extractSignalFeatures(reasons, score, rank, gridWidthPct, rawMarketData
     features['btc_flash'] = 'BTC_FLASH_NORMAL';
   }
 
-  // ── 18. M15 Dynamic Candle Momentum vs Signal Direction (Chống chặn đầu xe lửa Pump/Dump) ──
+  // ── 18. M15 Dynamic Candle Momentum vs Signal Direction (Co giãn theo SL để tránh phạt -70% oan trên SL rộng 2x-4x) ──
   const sigDir = (signal || '').toUpperCase();
+  const trainBodyTh = Math.max(3.0, actualSlPct > 0 ? actualSlPct * 0.70 : 0);
+  const trainRangeTh = Math.max(5.0, actualSlPct > 0 ? actualSlPct * 1.15 : 0);
+  const trainVolRangeTh = Math.max(3.5, actualSlPct > 0 ? actualSlPct * 0.80 : 0);
   const mmData = rawMarketData?.marketMetrics;
   if (mmData) {
     const isGreen = mmData.m15IsGreen;
@@ -589,9 +592,9 @@ function extractSignalFeatures(reasons, score, rank, gridWidthPct, rawMarketData
     const m15Body = mmData.m15BodyPct || 0.0;
     const m15Vol = mmData.m15VolRatio || 1.0;
 
-    if ((sigDir === 'SHORT' || sigDir === 'SELL') && isGreen === true && (m15Body >= 3.0 || m15Range >= 5.0 || (m15Range >= 3.5 && m15Vol >= 3.0))) {
+    if ((sigDir === 'SHORT' || sigDir === 'SELL') && isGreen === true && (m15Body >= trainBodyTh || m15Range >= trainRangeTh || (m15Range >= trainVolRangeTh && m15Vol >= 3.0))) {
       features['candle_momentum'] = 'MOMENTUM_COUNTER_PUMP_TRAIN';
-    } else if ((sigDir === 'LONG' || sigDir === 'BUY') && isGreen === false && (m15Body >= 3.0 || m15Range >= 5.0 || (m15Range >= 3.5 && m15Vol >= 3.0))) {
+    } else if ((sigDir === 'LONG' || sigDir === 'BUY') && isGreen === false && (m15Body >= trainBodyTh || m15Range >= trainRangeTh || (m15Range >= trainVolRangeTh && m15Vol >= 3.0))) {
       features['candle_momentum'] = 'MOMENTUM_COUNTER_DUMP_TRAIN';
     } else {
       features['candle_momentum'] = 'MOMENTUM_NORMAL';
@@ -603,9 +606,9 @@ function extractSignalFeatures(reasons, score, rank, gridWidthPct, rawMarketData
     const bodyPct = (Math.abs(c.close - c.open) / (c.low || 1)) * 100;
     const volRatio = parseFloat(rawMarketData?.m15VolRatio) || 1.0;
 
-    if ((sigDir === 'SHORT' || sigDir === 'SELL') && isGreen && (bodyPct >= 3.0 || rangePct >= 5.0 || (rangePct >= 3.5 && volRatio >= 3.0))) {
+    if ((sigDir === 'SHORT' || sigDir === 'SELL') && isGreen && (bodyPct >= trainBodyTh || rangePct >= trainRangeTh || (rangePct >= trainVolRangeTh && volRatio >= 3.0))) {
       features['candle_momentum'] = 'MOMENTUM_COUNTER_PUMP_TRAIN';
-    } else if ((sigDir === 'LONG' || sigDir === 'BUY') && !isGreen && (bodyPct >= 3.0 || rangePct >= 5.0 || (rangePct >= 3.5 && volRatio >= 3.0))) {
+    } else if ((sigDir === 'LONG' || sigDir === 'BUY') && !isGreen && (bodyPct >= trainBodyTh || rangePct >= trainRangeTh || (rangePct >= trainVolRangeTh && volRatio >= 3.0))) {
       features['candle_momentum'] = 'MOMENTUM_COUNTER_DUMP_TRAIN';
     } else {
       features['candle_momentum'] = 'MOMENTUM_NORMAL';
@@ -1063,7 +1066,8 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
       features['candle_shape'] === 'CANDLE_PINBAR_SHOOTING';
 
     const isM15PuncturedDeep = features['m15_candle_geometry'] === 'M15_PUNCTURED_DEEP';
-    const isM15Storm = features['m15_volatility'] === 'M15_VOLATILE_DANGER' || features['m15_volatility'] === 'M15_EXTREME_STORM';
+    const isM15ExtremeStorm = features['m15_volatility'] === 'M15_EXTREME_STORM';
+    const isM15Storm = features['m15_volatility'] === 'M15_VOLATILE_DANGER' || isM15ExtremeStorm;
     const liveMmStorm = rawMarketData?.marketMetrics;
     const liveM15RangeStorm = typeof liveMmStorm?.m15RangePct === 'number'
       ? liveMmStorm.m15RangePct
@@ -1075,7 +1079,8 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
       : (rawMarketData?.m15VolRatio != null ? parseFloat(rawMarketData.m15VolRatio) : null);
     // Khi nến M15 hiện tại đã co hẹp (<1.5%) và volume êm (<1.2x), bão từ nến M15/H1 cũ đã hạ nhiệt -> không coi là tâm bão đang lao dốc
     const isLiveM15Calm = (liveM15RangeStorm !== null && liveM15RangeStorm < 1.5) && (liveM15VolStorm === null || liveM15VolStorm < 1.2);
-    const isM15StormActive = isM15Storm && !isLiveM15Calm;
+    // Chỉ coi là bão tấn công M15 khi là M15_EXTREME_STORM chưa hạ nhiệt (tránh M15_VOLATILE_DANGER kéo sập domino H1/Vol/Trend)
+    const isM15StormActive = isM15ExtremeStorm && !isLiveM15Calm;
     const isVolBurst = features['realtime_volume'] === 'VOL_BURST_DANGER';
     const isOrderFlowAdverse = isLongSig
       ? (rawMarketData?.microstructure?.takerBuyRatio != null && rawMarketData.microstructure.takerBuyRatio <= 0.25)
@@ -1167,6 +1172,8 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
     if (cat === 'm15_volatility' && val === 'M15_VOLATILE_DANGER') {
       if (isBtcAligned && !isRunaway) {
         mult = Math.max(mult, 0.88); // Nới nhẹ biến động M15 khi thuận đà BTC
+      } else if (isWideSlOrLowLev && isH1Holding && !isRunaway && !isCounterTrainSig) {
+        mult = Math.max(mult, 0.85); // Đồng bộ bot-new: SL rộng (2x-4x) + H1 giữ mốc -> chỉ cảnh báo -15%
       }
     }
 
@@ -1260,6 +1267,27 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
         mult = Math.max(mult, 0.80);
       } else if (cat === 'm15_candle_geometry' && val === 'M15_PUNCTURED_LIGHT') {
         mult = Math.max(mult, 0.88);
+      } else if (cat === 'candle_shape' && (val === 'CANDLE_MARUBOZU_DUMP' || val === 'CANDLE_MARUBOZU_PUMP') &&
+                 !isCounterTrainSig && features['h1_volatility'] !== 'H1_EXTREME_STORM_PUMP_DUMP') {
+        mult = Math.max(mult, 0.72); // M15 Marubozu đơn lẻ khi H1 giữ mốc & SL rộng (2x-4x) -> phạt -28% thay vì -55%
+      }
+    }
+    // Nhóm 2b (H1 Puncture khi kèo sạch trên cấu hình SL rộng / 2x-4x):
+    // - H1_PUNCTURED_LIGHT (case XLM): chớm lụt nhẹ khi M15/vol sạch -> phạt tối đa -22% (x0.78) thay vì -46%
+    // - INTERACTION_H1_PUNCTURED_DEEP (case BLUAI): H1 trước lụt sâu nhưng M15 đã bình ổn & không bão/vol nổ (fakeout) -> nâng sàn x0.65 thay vì x0.40
+    // - Vẫn giữ nguyên phạt nặng nếu cả H1+M15 cùng lụt (INTERACTION_H1_M15_PUNCTURED) hoặc đang bão/vol burst/ngược tàu
+    const isCleanForH1Puncture = !isRunaway && !isCounterTrainSig && !isM15PuncturedDeep && !isM15Storm &&
+      features['h1_volatility'] !== 'H1_EXTREME_STORM_PUMP_DUMP' &&
+      features['h1_volatility'] !== 'H1_VOLATILE_DANGER' &&
+      features['realtime_volume'] !== 'VOL_BURST_DANGER' &&
+      features['h1_volume_burst'] !== 'H1_VOL_BURST_DANGER' &&
+      features['wick_rejection'] !== 'OPPOSING_WICK_TRAP';
+    if (isWideSlOrLowLev && isCleanForH1Puncture) {
+      if (cat === 'h1_candle_geometry' && val === 'H1_PUNCTURED_LIGHT') {
+        mult = Math.max(mult, 0.78);
+      } else if ((cat === 'puncture_interaction' && val === 'INTERACTION_H1_PUNCTURED_DEEP') ||
+                 (cat === 'h1_candle_geometry' && val === 'H1_PUNCTURED_DEEP')) {
+        mult = Math.max(mult, 0.65);
       }
     }
     if (cat === 'wick_rejection' && val === 'OPPOSING_WICK_TRAP' && isWideSlOrLowLev && features['h1_candle_geometry'] !== 'H1_PUNCTURED_DEEP') {
@@ -1428,15 +1456,18 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
     (features['btc_flash'] === 'BTC_FLASH_PUMP_ACTIVE' && (sig.signal === 'SHORT' || sig.signal === 'SELL'));
   const isWallBlockedCondition = features['orderbook_wall'] === 'WALL_OPPOSING_BLOCK' && features['cvd_momentum'] !== 'CVD_SURGE_ALIGNED' && !isWideSlOrLowLev;
 
-  // ── LÀN CẬN BIÊN (BORDERLINE CLEAN-STRUCTURE LANE — FULL MARGIN, TP GỌN 1.5R) ──
-  // Dành cho kèo sạch hoàn toàn mọi rủi ro bão/đâm thủng/spread/tường L2, R:R >= 1.80 & EV dương >= minEvRoiThreshold,
-  // điểm Confluence mạnh, chỉ thiếu sát ngưỡng WinProb trong [max(40%, threshold - 7%), threshold).
+  // ── LÀN CẬN BIÊN (BORDERLINE CLEAN-STRUCTURE HIGH-R:R LANE) ──
+  // Dành cho kèo sạch hoàn toàn mọi rủi ro bão/đâm thủng/râu ngược/spread/tường L2, R:R cao & EV dương >= minEvRoiThreshold,
+  // điểm Confluence mạnh, chỉ thiếu sát ngưỡng WinProb trong [max(35%, threshold - 5%), threshold).
+  // Bậc R:R toán học bảo vệ EV dương: >= 1.80R khi WinProb >= 38%, >= 2.00R khi 35% <= WinProb < 38%.
+  // Không cắt TP về 1.5R khi WinProb < 42% (tránh biến kèo EV dương thành EV âm).
   const enableBorderline = process.env.ENABLE_BORDERLINE_LANE !== 'false';
   const borderlineMinProb = Math.max(
-    parseFloat(process.env.BORDERLINE_MIN_WINPROB || '40.0'),
-    threshold - parseFloat(process.env.BORDERLINE_MAX_GAP_PCT || '7.0')
+    parseFloat(process.env.BORDERLINE_MIN_WINPROB || '35.0'),
+    threshold - parseFloat(process.env.BORDERLINE_MAX_GAP_PCT || '5.0')
   );
-  const borderlineMinRr = parseFloat(process.env.BORDERLINE_MIN_RR || '1.80');
+  const borderlineBaseRr = parseFloat(process.env.BORDERLINE_MIN_RR || '1.80');
+  const borderlineMinRr = (winProb < 38.0) ? Math.max(borderlineBaseRr, 2.00) : borderlineBaseRr;
   const borderlineMinScore = (rank <= 50) ? 7.0 : 8.0;
   const hasAnyVolatilityStorm =
     features['h1_volatility'] === 'H1_EXTREME_STORM_PUMP_DUMP' ||
@@ -1475,7 +1506,7 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
   );
 
   const isApproved = isStandardApproved || isBorderlineApproved;
-  const recommendedTpRatio = isBorderlineApproved ? 1.50 : null;
+  const recommendedTpRatio = (isBorderlineApproved && winProb >= 42.0) ? 1.50 : null;
 
   let vetoCategory = null;
   let reasonText = '';
@@ -1542,7 +1573,8 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
       reasonText = `Phủ quyết bởi AI [Rank #${rank}] (${factorSummary})`;
     }
   } else if (isBorderlineApproved) {
-    reasonText = `[BORDERLINE LANE | Full Margin | TP 1.5R] Xác suất thắng ${winProb.toFixed(1)}% (ngưỡng chuẩn ${threshold}%) [Rank #${rank}] | R:R gốc ${rrRatio.toFixed(2)}:1 >= ${borderlineMinRr.toFixed(2)} & EV = +${evRoi.toFixed(2)}% ROI ($${evUsd.toFixed(2)}) (${factorSummary})`;
+    const tpTag = recommendedTpRatio ? `TP ${recommendedTpRatio.toFixed(1)}R` : `Giữ TP gốc ${rrRatio.toFixed(2)}R`;
+    reasonText = `[BORDERLINE LANE | Full Margin | ${tpTag}] Xác suất thắng ${winProb.toFixed(1)}% (ngưỡng chuẩn ${threshold}%) [Rank #${rank}] | R:R gốc ${rrRatio.toFixed(2)}:1 >= ${borderlineMinRr.toFixed(2)} & EV = +${evRoi.toFixed(2)}% ROI ($${evUsd.toFixed(2)}) (${factorSummary})`;
   } else {
     reasonText = `Xác suất thắng ${winProb.toFixed(1)}% >= ${threshold}% [Rank #${rank}] & EV = +${evRoi.toFixed(2)}% ROI ($${evUsd.toFixed(2)}) (${factorSummary})`;
   }

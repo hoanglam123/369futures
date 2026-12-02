@@ -688,7 +688,9 @@ async function run() {
     const m15OnlyNew = gatekeeperNew.evaluateSignal(sigNewWide, { candleH1: h1Hold, candleM15: m15Deep, isLiveCandle: false });
     assert.ok(m15OnlyNew.keyFactors.some(f => f.includes('INTERACTION_M15_PUNCTURED_DEEP (-20%)')), `bot-new M15 thủng đơn lẻ khi H1 giữ mốc phải là -20%: ${JSON.stringify(m15OnlyNew.keyFactors)}`);
     const h1DeepNew = gatekeeperNew.evaluateSignal(sigNewWide, { candleH1: m15Deep, candleM15: h1Hold, isLiveCandle: false });
-    assert.ok(h1DeepNew.winProbability < m15OnlyNew.winProbability - 0.15, 'H1 thủng sâu phải bị phạt nặng hơn hẳn M15 thủng đơn lẻ');
+    assert.ok(h1DeepNew.winProbability < m15OnlyNew.winProbability, 'H1 thủng sâu (dù M15 bình ổn, x0.65) vẫn phải bị phạt nặng hơn M15 thủng đơn lẻ (x0.80)');
+    const h1M15DeepNew = gatekeeperNew.evaluateSignal(sigNewWide, { candleH1: m15Deep, candleM15: m15Deep, isLiveCandle: false });
+    assert.ok(h1M15DeepNew.winProbability < m15OnlyNew.winProbability - 0.15, 'Cả H1+M15 cùng thủng sâu phải bị phạt nặng hơn hẳn M15 thủng đơn lẻ');
 
     // 7. Nhóm 2d — BTC_STORM_VOLATILE (bot-h4): thuận chiều (LONG + BTC PUMP) không phạt (x1.00); ngược chiều <1.8% chỉ phạt x0.78
     const stormAligned = aiReviewerH4.evaluateSignalWithAI(sigH4Wide, { signalMetrics: { btcStorm: 'BTC_STORM_VOLATILE', btcStormDir: 'PUMP', btcM15Pct: 1.25 } });
@@ -1075,6 +1077,146 @@ async function run() {
     if (typeof h4ShadowMod.removeShadowPosition === 'function') {
       h4ShadowMod.removeShadowPosition(regTest.shadowId);
     }
+
+    // 13. Tinh chỉnh H1_PUNCTURED_LIGHT (case XLM) & INTERACTION_H1_PUNCTURED_DEEP (case BLUAI) trên SL rộng / 2x-4x
+    const { evaluateSignal: evalNewH1Punc } = require('../src/services/riskGatekeeper');
+    const { evaluateSignalWithAI: evalH4H1Punc } = require('../../src/pp369/aiReviewer');
+
+    // Nến mẫu cho SHORT tại entry = 900 (step=30, grid=3.33%), slPct = 5.0% (lightTh = 6.75 / 0.75%, deepTh = 15.75 / 1.75%)
+    const cShortHold      = { open: 896, high: 899, low: 893, close: 896 };   // giữ mốc SHORT
+    const cShortLight     = { open: 899, high: 911, low: 898, close: 910 };   // lụt nhẹ +1.11% (>0.75%, <1.75%)
+    const cShortDeep      = { open: 899, high: 921, low: 898, close: 920 };   // lụt sâu +2.22% (>1.75%)
+
+    // 13a. Case XLM: H1_PUNCTURED_LIGHT + M15/vol sạch + 3x/SL rộng -> APPROVED trên cả 2 bot (phạt tối đa -22%)
+    const xlmSigNew = {
+      symbol: 'XLM', direction: 'SHORT', signal: 'SHORT', targetLevel: 900, entryPrice: 900, price: 900,
+      score: 8.5, slPct: 5.0, tpPct: 10.0, leverage: 3, margin: 5, marketCapRank: 20,
+    };
+    const rXlmNew = evalNewH1Punc(xlmSigNew, {
+      candleH1: cShortLight, candleM15: cShortHold, isLiveCandle: false,
+      slPct: 5.0, tpPct: 10.0, leverage: 3, rank: 20,
+      microstructure: { spreadPct: 0.02, tickCount: 1 },
+    });
+    assert.strictEqual(rXlmNew.isApproved, true, `bot-new XLM H1_PUNCTURED_LIGHT sạch phải APPROVED (got ${rXlmNew.winProbability}, reason=${rXlmNew.reason})`);
+    assert.ok(rXlmNew.keyFactors.some(f => f.includes('H1_PUNCTURED_LIGHT (-22%)')), `bot-new H1_PUNCTURED_LIGHT sạch phải nâng sàn -22%: ${JSON.stringify(rXlmNew.keyFactors)}`);
+
+    const rXlmH4 = evalH4H1Punc(
+      { symbol: 'XLM', signal: 'SHORT', targetLevel: 900, score: 8.5, marketCapRank: 20, actualSlPct: 5.0, actualTpPct: 10.0, leverage: 3, margin: 12 },
+      { signalMetrics: { h1CandleGeometry: 'H1_PUNCTURED_LIGHT', m15CandleGeometry: 'M15_HOLD_OR_HOVER' }, marketMetrics: { m15RangePct: 0.6, h1RangePct: 1.5, m15VolRatio: 0.9, h1VolRatio: 1.0 }, microstructure: { spreadPct: 0.02, tickCount: 1 } }
+    );
+    assert.strictEqual(rXlmH4.isApproved, true, `bot-h4 XLM H1_PUNCTURED_LIGHT sạch phải APPROVED (got ${rXlmH4.winProbability}, reason=${rXlmH4.reason})`);
+    assert.ok(rXlmH4.keyFactors.some(f => f.includes('H1_PUNCTURED_LIGHT (x0.78)')), `bot-h4 H1_PUNCTURED_LIGHT sạch phải nâng sàn x0.78: ${JSON.stringify(rXlmH4.keyFactors)}`);
+
+    // 13b. Case BLUAI: INTERACTION_H1_PUNCTURED_DEEP + M15 bình ổn/vol sạch + 2x/SL rộng -> APPROVED trên cả 2 bot (nâng sàn x0.65 / -35%)
+    const bluaiSigNew = {
+      symbol: 'BLUAI', direction: 'SHORT', signal: 'SHORT', targetLevel: 900, entryPrice: 900, price: 900,
+      score: 8.5, slPct: 5.0, tpPct: 10.0, leverage: 2, margin: 5, marketCapRank: 450,
+    };
+    const rBluaiNew = evalNewH1Punc(bluaiSigNew, {
+      candleH1: cShortDeep, candleM15: cShortHold, isLiveCandle: false,
+      slPct: 5.0, tpPct: 10.0, leverage: 2, rank: 450,
+      microstructure: { spreadPct: 0.03, tickCount: 1 },
+    });
+    assert.strictEqual(rBluaiNew.isApproved, true, `bot-new BLUAI INTERACTION_H1_PUNCTURED_DEEP (M15 sạch) phải APPROVED (got ${rBluaiNew.winProbability}, reason=${rBluaiNew.reason})`);
+    assert.ok(rBluaiNew.keyFactors.some(f => f.includes('INTERACTION_H1_PUNCTURED_DEEP (-35%)')), `bot-new INTERACTION_H1_PUNCTURED_DEEP sạch phải nâng sàn -35%: ${JSON.stringify(rBluaiNew.keyFactors)}`);
+
+    const rBluaiH4 = evalH4H1Punc(
+      { symbol: 'BLUAI', signal: 'SHORT', targetLevel: 900, score: 8.5, marketCapRank: 450, actualSlPct: 5.0, actualTpPct: 10.0, leverage: 2, margin: 12 },
+      { signalMetrics: { h1CandleGeometry: 'H1_PUNCTURED_DEEP', m15CandleGeometry: 'M15_HOLD_OR_HOVER' }, marketMetrics: { m15RangePct: 0.7, h1RangePct: 1.8, m15VolRatio: 0.85, h1VolRatio: 0.9 }, microstructure: { spreadPct: 0.03, tickCount: 1 } }
+    );
+    assert.strictEqual(rBluaiH4.isApproved, true, `bot-h4 BLUAI INTERACTION_H1_PUNCTURED_DEEP (M15 sạch) phải APPROVED (got ${rBluaiH4.winProbability}, reason=${rBluaiH4.reason})`);
+    assert.ok(rBluaiH4.keyFactors.some(f => f.includes('INTERACTION_H1_PUNCTURED_DEEP (x0.65)')), `bot-h4 INTERACTION_H1_PUNCTURED_DEEP sạch phải nâng sàn x0.65: ${JSON.stringify(rBluaiH4.keyFactors)}`);
+
+    // 13c. Khi CẢ H1 lẫn M15 cùng lụt sâu (INTERACTION_H1_M15_PUNCTURED) -> vẫn phải VETO nghiêm khắc trên cả 2 bot
+    const rDirtyNew = evalNewH1Punc(bluaiSigNew, {
+      candleH1: cShortDeep, candleM15: cShortDeep, isLiveCandle: false,
+      slPct: 5.0, tpPct: 10.0, leverage: 2, rank: 450,
+      microstructure: { spreadPct: 0.03, tickCount: 1 },
+    });
+    assert.strictEqual(rDirtyNew.isApproved, false, `bot-new H1+M15 cùng lụt sâu phải tiếp tục bị VETO (got ${rDirtyNew.winProbability})`);
+
+    const rDirtyH4 = evalH4H1Punc(
+      { symbol: 'BLUAI', signal: 'SHORT', targetLevel: 900, score: 8.5, marketCapRank: 450, actualSlPct: 5.0, actualTpPct: 10.0, leverage: 2, margin: 12 },
+      { signalMetrics: { h1CandleGeometry: 'H1_PUNCTURED_DEEP', m15CandleGeometry: 'M15_PUNCTURED_DEEP' }, marketMetrics: { m15RangePct: 0.7, h1RangePct: 1.8, m15VolRatio: 0.85, h1VolRatio: 0.9 }, microstructure: { spreadPct: 0.03, tickCount: 1 } }
+    );
+    assert.strictEqual(rDirtyH4.isApproved, false, `bot-h4 H1+M15 cùng lụt sâu phải tiếp tục bị VETO (got ${rDirtyH4.winProbability})`);
+
+    // 14. Rà soát tổng thể 1-5 & Borderline Clean High-R:R Lane trên CẢ 2 bot
+    const { extractGatekeeperFeatures: extNewAll } = require('../src/services/riskGatekeeper');
+
+    // 14a. Item 1: MOMENTUM_COUNTER_DUMP_TRAIN co giãn theo SL (body 3.5% trên SL 6% -> NORMAL, trên SL 2% -> DUMP_TRAIN)
+    const m15Body35 = { open: 103.5, high: 103.6, low: 100.0, close: 100.0 }; // body = 3.5%
+    assert.strictEqual(
+      extNewAll({ symbol: 'ALT', signal: 'LONG', targetLevel: 100, slPct: 6.0, leverage: 2 }, { candleM15: m15Body35 }).candle_momentum,
+      'MOMENTUM_NORMAL', 'bot-new SL 6% nến thân 3.5% (<4.2%) không bị gán DUMP_TRAIN -70%'
+    );
+    assert.strictEqual(
+      extNewAll({ symbol: 'ALT', signal: 'LONG', targetLevel: 100, slPct: 2.0, leverage: 10 }, { candleM15: m15Body35 }).candle_momentum,
+      'MOMENTUM_COUNTER_DUMP_TRAIN', 'bot-new SL 2% nến thân 3.5% (>=3.0%) vẫn gán DUMP_TRAIN'
+    );
+    const rTrainWideH4 = evalH4H1Punc(
+      { symbol: 'ALT', signal: 'LONG', targetLevel: 100, score: 8.5, marketCapRank: 200, actualSlPct: 6.0, actualTpPct: 12.0, leverage: 2, margin: 12 },
+      { currM15: m15Body35, marketMetrics: { m15IsGreen: false, m15BodyPct: 3.5, m15RangePct: 3.6, m15VolRatio: 1.2 } }
+    );
+    assert.ok(!rTrainWideH4.keyFactors.some(f => f.includes('MOMENTUM_COUNTER_DUMP_TRAIN')), `bot-h4 SL 6% nến thân 3.5% (<4.2%) không được gán DUMP_TRAIN: ${JSON.stringify(rTrainWideH4.keyFactors)}`);
+    const rTrainTightH4 = evalH4H1Punc(
+      { symbol: 'ALT', signal: 'LONG', targetLevel: 100, score: 8.5, marketCapRank: 200, actualSlPct: 2.0, actualTpPct: 4.0, leverage: 10, margin: 12 },
+      { currM15: m15Body35, marketMetrics: { m15IsGreen: false, m15BodyPct: 3.5, m15RangePct: 3.6, m15VolRatio: 1.2 } }
+    );
+    assert.ok(rTrainTightH4.keyFactors.some(f => f.includes('MOMENTUM_COUNTER_DUMP_TRAIN')), `bot-h4 SL 2% nến thân 3.5% (>=3.0%) vẫn phải gán DUMP_TRAIN: ${JSON.stringify(rTrainTightH4.keyFactors)}`);
+
+    // 14b. Item 2: CANDLE_MARUBOZU_DUMP đơn lẻ khi H1 giữ mốc & SL rộng (5%, 2x) -> nâng sàn x0.72 (-28%) thay vì -55%
+    const cLongHold900 = { open: 905, high: 910, low: 901, close: 906 };
+    const cLongMaru900 = { open: 922, high: 922.5, low: 898.5, close: 899 }; // range 2.67% >= 2.25%, close <= 900, body/range > 0.70
+    const rMaruNew = evalNewH1Punc(
+      { symbol: 'ALT', signal: 'LONG', targetLevel: 900, price: 900, score: 8.5, slPct: 5.0, tpPct: 10.0, leverage: 2, margin: 5, marketCapRank: 200 },
+      { candleH1: cLongHold900, candleM15: cLongMaru900, isLiveCandle: false, slPct: 5.0, tpPct: 10.0, leverage: 2 }
+    );
+    assert.ok(rMaruNew.keyFactors.some(f => f.includes('CANDLE_MARUBOZU_DUMP (-28%)')), `bot-new Marubozu đơn lẻ khi H1 giữ mốc phải nâng sàn -28%: ${JSON.stringify(rMaruNew.keyFactors)}`);
+    const rMaruH4 = evalH4H1Punc(
+      { symbol: 'ALT', signal: 'LONG', targetLevel: 900, score: 8.5, marketCapRank: 200, actualSlPct: 5.0, actualTpPct: 10.0, leverage: 2, margin: 12 },
+      { signalMetrics: { h1CandleGeometry: 'H1_HOLD_OR_HOVER', m15CandleGeometry: 'M15_HOLD_OR_HOVER' }, lastM15: cLongMaru900, m15RangePct: 2.67, m15VolRatio: 1.2 }
+    );
+    assert.ok(rMaruH4.keyFactors.some(f => f.includes('CANDLE_MARUBOZU_DUMP (x0.72)')), `bot-h4 Marubozu đơn lẻ khi H1 giữ mốc phải nâng sàn x0.72: ${JSON.stringify(rMaruH4.keyFactors)}`);
+
+    // 14c. Item 3: core.js (bot-h4) truyền estWickSlPct vào calculateWickMetrics
+    const h4CoreSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'pp369', 'core.js'), 'utf8');
+    assert.ok(h4CoreSrc.includes('calculateWickMetrics(prevM15, direction, estWickSlPct)'), 'bot-h4 core.js phải truyền estWickSlPct vào calculateWickMetrics');
+
+    // 14d. Item 4: M15_VOLATILE_DANGER đơn lẻ KHÔNG được kích hoạt domino ép H1_VOLATILE_DANGER xuống x0.55
+    const rNoDominoH4 = evalH4H1Punc(
+      { symbol: 'ALT', signal: 'LONG', targetLevel: 900, score: 8.5, marketCapRank: 200, actualSlPct: 4.0, actualTpPct: 8.0, leverage: 3, margin: 12 },
+      { signalMetrics: { h1CandleGeometry: 'H1_HOLD_OR_HOVER', m15CandleGeometry: 'M15_HOLD_OR_HOVER' }, marketMetrics: { h1RangePct: 6.0, m15RangePct: 3.8, m15VolRatio: 1.4, h1VolRatio: 1.2 } }
+    );
+    assert.ok(!rNoDominoH4.keyFactors.some(f => f.includes('H1_VOLATILE_DANGER (x0.55)')), `M15_VOLATILE_DANGER đơn lẻ không được kích hoạt domino ép H1_VOLATILE_DANGER về x0.55: ${JSON.stringify(rNoDominoH4.keyFactors)}`);
+
+    // 14e. Item 6: Borderline Clean High-R:R Lane (WinProb trong [35%, 40%) + kèo sạch + R:R cao đạt NetEV >= 2.0% -> APPROVED & giữ nguyên TP gốc!)
+    // Trên SL 2.0%, TP 5.0% (R:R 2.50), 5x: WinProb 36.9% -> NetEV = +2.31% >= 2.0% -> QUA Borderline!
+    const cShortLight2Pct = { open: 899, high: 904.5, low: 898, close: 904 };
+    const rBlHighRrNew = evalNewH1Punc(
+      { symbol: 'XLM', signal: 'SHORT', targetLevel: 900, price: 900, score: 8.5, slPct: 2.0, tpPct: 5.0, leverage: 5, margin: 5, marketCapRank: 20 },
+      { candleH1: cShortLight2Pct, candleM15: cShortHold, isLiveCandle: false, slPct: 2.0, tpPct: 5.0, leverage: 5, rank: 20 }
+    );
+    assert.strictEqual(rBlHighRrNew.isBorderlineApproved, true, `bot-new kèo sạch WinProb ${rBlHighRrNew.winProbability} + R:R 2.50 phải qua Borderline (reason=${rBlHighRrNew.reason})`);
+    assert.strictEqual(rBlHighRrNew.isApproved, true);
+    assert.strictEqual(rBlHighRrNew.recommendedTpRatio, null, 'Borderline WinProb < 42% phải giữ nguyên TP gốc (không cắt về 1.5R làm âm EV)');
+
+    // Cùng kèo nhưng R:R thấp (1.5 < 2.0) -> KHÔNG được qua Borderline
+    const rBlLowRrNew = evalNewH1Punc(
+      { symbol: 'XLM', signal: 'SHORT', targetLevel: 900, price: 900, score: 8.5, slPct: 2.0, tpPct: 3.0, leverage: 5, margin: 5, marketCapRank: 20 },
+      { candleH1: cShortLight2Pct, candleM15: cShortHold, isLiveCandle: false, slPct: 2.0, tpPct: 3.0, leverage: 5, rank: 20 }
+    );
+    assert.strictEqual(rBlLowRrNew.isBorderlineApproved, false, 'bot-new R:R 1.5 thấp không được qua Borderline');
+    assert.strictEqual(rBlLowRrNew.isApproved, false);
+
+    // bot-h4 Borderline Clean High-R:R Lane tương đương (SL 2.0%, TP 5.0%, R:R 2.50, 5x)
+    const rBlHighRrH4 = evalH4H1Punc(
+      { symbol: 'XLM', signal: 'SHORT', targetLevel: 900, score: 8.5, marketCapRank: 20, actualSlPct: 2.0, actualTpPct: 5.0, leverage: 5, margin: 12 },
+      { signalMetrics: { h1CandleGeometry: 'H1_PUNCTURED_LIGHT', m15CandleGeometry: 'M15_HOLD_OR_HOVER' }, marketMetrics: { m15RangePct: 0.6, h1RangePct: 1.5, m15VolRatio: 0.9, h1VolRatio: 1.0 } }
+    );
+    assert.strictEqual(rBlHighRrH4.isBorderlineApproved, true, `bot-h4 kèo sạch WinProb ${rBlHighRrH4.winProbability}% + R:R 2.50 phải qua Borderline (reason=${rBlHighRrH4.reason})`);
+    assert.strictEqual(rBlHighRrH4.isApproved, true);
+    assert.strictEqual(rBlHighRrH4.recommendedTpRatio, null, 'bot-h4 Borderline WinProb < 42% phải giữ nguyên TP gốc');
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
