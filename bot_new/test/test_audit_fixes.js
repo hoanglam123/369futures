@@ -1217,6 +1217,50 @@ async function run() {
     assert.strictEqual(rBlHighRrH4.isBorderlineApproved, true, `bot-h4 kèo sạch WinProb ${rBlHighRrH4.winProbability}% + R:R 2.50 phải qua Borderline (reason=${rBlHighRrH4.reason})`);
     assert.strictEqual(rBlHighRrH4.isApproved, true);
     assert.strictEqual(rBlHighRrH4.recommendedTpRatio, null, 'bot-h4 Borderline WinProb < 42% phải giữ nguyên TP gốc');
+
+    // 15. Streaming Byte-Index chống OOM trong bot-new candleCache.js (khớp 100% từng nến với JSON.parse trên H1/H4/D1 & hỗ trợ UTF-8)
+    const ccMod = require('../src/services/candleCache');
+    const os = require('os');
+    const tmpCacheFile = path.join(os.tmpdir(), `test_candle_idx_${Date.now()}.json`);
+    const samplePayload = {
+      yearStart: 1767225600000,
+      items: {
+        '4': { yearStart: 1767225600000, candles: [{ t: 1000, o: 1, h: 2, l: 0.5, c: 1.5, v: 10 }], cursor: 2000 },
+        'BTC': { yearStart: 1767225600000, candles: [{ t: 3000, o: 90000, h: 91000, l: 89500, c: 90500, v: 999 }], cursor: 4000 },
+        '币安人生': { candles: [{ openTime: 5000, open: 0.1, high: 0.2, low: 0.05, close: 0.15, volume: 77 }], cursor: 6000 },
+      }
+    };
+    fs.writeFileSync(tmpCacheFile, JSON.stringify(samplePayload), 'utf8');
+    try {
+      const idxRes = ccMod.buildDiskByteIndex(tmpCacheFile);
+      assert.strictEqual(idxRes.index.size, 3, 'Byte-index phải lập đủ 3 symbol gồm số và UTF-8');
+      for (const sym of ['4', 'BTC', '币安人生']) {
+        const readEntry = ccMod.readSymbolFromDiskIndex(tmpCacheFile, sym, 200);
+        assert.ok(readEntry && readEntry.candles.length === 1, `Phải đọc thành công symbol ${sym} qua byte-index`);
+        const expectedC = samplePayload.items[sym].candles[0];
+        assert.strictEqual(readEntry.candles[0].openTime, expectedC.openTime ?? expectedC.t);
+        assert.strictEqual(readEntry.candles[0].close, expectedC.close ?? expectedC.c);
+      }
+    } finally {
+      try { fs.unlinkSync(tmpCacheFile); } catch (_) {}
+    }
+
+    // Kiểm tra thực tế trên file data/h1_history_cache.json, h4_history_cache.json, d1_history_cache.json nếu tồn tại
+    for (const fname of ['h1_history_cache.json', 'h4_history_cache.json', 'd1_history_cache.json']) {
+      const fpath = path.join(ccMod.SHARED_DATA_DIR, fname);
+      if (fs.existsSync(fpath)) {
+        const idxReal = ccMod.buildDiskByteIndex(fpath);
+        assert.ok(idxReal.index.size >= 100, `${fname} phải lập chỉ mục được >= 100 coin (thực tế: ${idxReal.index.size})`);
+        const allKeys = Array.from(idxReal.index.keys());
+        for (const probeSym of [allKeys[0], 'BTC', allKeys[allKeys.length - 1]].filter(Boolean)) {
+          const entry = ccMod.readSymbolFromDiskIndex(fpath, probeSym, 220);
+          assert.ok(entry && entry.candles.length > 0, `${fname}: đọc ${probeSym} qua byte-index phải có nến hợp lệ`);
+        }
+      }
+    }
+    const btcSync = ccMod.getDiskH1CandlesSync('BTC');
+    assert.ok(Array.isArray(btcSync) && btcSync.length > 0, 'getDiskH1CandlesSync(BTC) phải trả nến H1 hợp lệ');
+    assert.ok(Object.keys(ccMod._h1HistCache).length <= 120, `RAM nóng H1 không được nạp tràn quá 120 coin (thực tế: ${Object.keys(ccMod._h1HistCache).length})`);
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);

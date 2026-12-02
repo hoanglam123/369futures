@@ -234,6 +234,28 @@ function floorToH1(tsMs) {
 const _h1MonthCache = {};
 const _m1CurrCache = {};
 
+// Dọn rác định kỳ các entry đã hết hạn (giờ H1 cũ / tháng cũ) để không phình RAM khi chạy dài ngày (0% ảnh hưởng logic)
+const _monthM1PruneTimer = setInterval(() => {
+  try {
+    const curH1 = floorToH1(Date.now());
+    const curMonth = monthStartMs();
+    for (const [sym, entry] of Object.entries(_m1CurrCache)) {
+      if (!entry || entry.h1Start < curH1) delete _m1CurrCache[sym];
+    }
+    const h1Keys = Object.keys(_h1MonthCache);
+    for (const sym of h1Keys) {
+      const entry = _h1MonthCache[sym];
+      if (!entry || entry.monthStart !== curMonth) delete _h1MonthCache[sym];
+    }
+    const remKeys = Object.keys(_h1MonthCache);
+    if (remKeys.length > 150) {
+      remKeys.sort((a, b) => (_h1MonthCache[a]?._lastAccess || 0) - (_h1MonthCache[b]?._lastAccess || 0));
+      for (let i = 0; i < remKeys.length - 120; i++) delete _h1MonthCache[remKeys[i]];
+    }
+  } catch (_) {}
+}, 15 * 60 * 1000);
+if (typeof _monthM1PruneTimer.unref === 'function') _monthM1PruneTimer.unref();
+
 /**
  * Lấy nến H1 lịch sử từ đầu tháng đến H1 hiện tại (incremental, đồng bộ kiến trúc Hybrid từ bot-h4).
  * Tối đa ~744 nến H1 trong cả tháng -> Chỉ tốn 1 API call lần đầu, các lần sau trong cùng giờ tốn 0 API call!
@@ -245,8 +267,10 @@ async function fetchH1MonthHistorical(symbol) {
 
   let cache = _h1MonthCache[symbol];
   if (!cache || cache.monthStart !== startMs) {
-    cache = { monthStart: startMs, candles: [], cursor: startMs };
+    cache = { monthStart: startMs, candles: [], cursor: startMs, _lastAccess: Date.now() };
     _h1MonthCache[symbol] = cache;
+  } else {
+    cache._lastAccess = Date.now();
   }
 
   // Nếu đã có đủ nến H1 tới giờ vừa đóng -> 0 API calls
@@ -255,11 +279,13 @@ async function fetchH1MonthHistorical(symbol) {
     return cache.candles;
   }
 
-  // Tận dụng disk cache từ candleCache nếu có sẵn nến trong tháng
+  // Tận dụng disk cache từ candleCache (qua Streaming Byte-Index 0.3ms, 0-OOM, 0 API call) nếu có sẵn nến trong tháng
   if (cache.candles.length === 0) {
     try {
-      const { _h1HistCache } = require('../services/candleCache');
-      const diskCandles = _h1HistCache?.[symbol]?.candles;
+      const candleCacheMod = require('../services/candleCache');
+      const diskCandles = typeof candleCacheMod.getDiskH1CandlesSync === 'function'
+        ? candleCacheMod.getDiskH1CandlesSync(symbol)
+        : candleCacheMod._h1HistCache?.[symbol]?.candles;
       if (Array.isArray(diskCandles) && diskCandles.length > 0 && diskCandles[0].openTime <= startMs) {
         const monthCandles = diskCandles.filter(c => c.openTime >= startMs && c.openTime < currentH1Start);
         if (monthCandles.length > 0) {

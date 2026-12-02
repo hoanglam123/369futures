@@ -17,5 +17,20 @@ module.exports = {
         NODE_ENV: 'production',
       },
     },
+    {
+      name: 'bot-new',
+      script: './bot_new/index.js',
+      exec_mode: 'fork',
+      node_args: '--max-old-space-size=320 --expose-gc', // Tránh V8 tự ép trần ~200MB gây OOM trên VPS RAM thấp
+      instances: 1,
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '380M',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss',
+      merge_logs: true,
+      env: {
+        NODE_ENV: 'production',
+      },
+    },
   ],
 };
