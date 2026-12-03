@@ -1375,6 +1375,59 @@ async function run() {
     assert.strictEqual(h4PlaceCalls, 1, `bot-h4 ratchetTrailingFractal không được rollback khi vị thế đã đóng, thực tế=${h4PlaceCalls}`);
   });
 
+  await test('bot-h4 & bot-new: classifyCandleGeometry không báo oan PUNCTURED_DEEP cho nến cũ trước cú Breakdown-Retest SHORT (case AKE) hoặc Breakout-Retest LONG', async () => {
+    const { classifyCandleGeometry: classifyH4 } = require('../../src/pp369/core');
+    const { classifyCandleGeometry: classifyNew } = require('../src/services/riskGatekeeper');
+
+    // 1. Case thực tế AKEUSDT SHORT @ 0.0007536 lúc 13:50:14 (2026-12-03):
+    // prevH1 và prevM15 nằm hoàn toàn phía trên mốc trước khi xả -10.5% xuống 0.000718
+    const akeTarget = 0.0007536;
+    const akeStep   = 0.00003;
+    const akePrevH1  = { open: 0.000856, high: 0.000864, low: 0.000793, close: 0.000804 };
+    const akeCurrH1  = { open: 0.000804, high: 0.000809, low: 0.000718, close: 0.000750 };
+    const akePrevM15 = { open: 0.000805, high: 0.000807, low: 0.000801, close: 0.000802 };
+    const akeCurrM15 = { open: 0.000802, high: 0.000802, low: 0.000718, close: 0.000750 };
+
+    for (const [name, fn] of [['bot-h4', classifyH4], ['bot-new', classifyNew]]) {
+      assert.strictEqual(fn(akePrevH1, akeTarget, false, akeStep, false, 3.5), 'HOLD_OR_HOVER', `${name}: AKE prevH1 trên cao trước cú dump KHÔNG được báo PUNCTURED`);
+      assert.strictEqual(fn(akePrevM15, akeTarget, false, akeStep, false, 3.5), 'HOLD_OR_HOVER', `${name}: AKE prevM15 trên cao trước cú dump KHÔNG được báo PUNCTURED`);
+      assert.strictEqual(fn(akeCurrH1, akeTarget, false, akeStep, true, 3.5), 'HOLD_OR_HOVER', `${name}: AKE currH1 đang dưới mốc phải là HOLD_OR_HOVER`);
+      assert.strictEqual(fn(akeCurrM15, akeTarget, false, akeStep, true, 3.5), 'HOLD_OR_HOVER', `${name}: AKE currM15 đang dưới mốc phải là HOLD_OR_HOVER`);
+
+      // Nến nằm tuốt trên cao có râu trên dài cũng KHÔNG được báo nhầm REJECT_PINBAR cho mốc bên dưới
+      const highWickAbove = { open: 0.000810, high: 0.000850, low: 0.000805, close: 0.000812 };
+      assert.strictEqual(fn(highWickAbove, akeTarget, false, akeStep, false, 3.5), 'HOLD_OR_HOVER', `${name}: nến trên cao không chạm mốc không được báo REJECT_PINBAR`);
+
+      // 2. Đối xứng Breakout-Retest LONG @ 100 (nến cũ nằm hoàn toàn dưới mốc 100 trước cú pump)
+      const prevBelowGreen = { open: 92, high: 96, low: 91, close: 95 };
+      const prevBelowRed   = { open: 96, high: 97, low: 92, close: 93 };
+      const prevBelowPin   = { open: 95, high: 96, low: 88, close: 95.5 };
+      assert.strictEqual(fn(prevBelowGreen, 100, true, 3, false, 3.5), 'HOLD_OR_HOVER', `${name}: Breakout-Retest LONG prev xanh dưới mốc -> HOLD_OR_HOVER`);
+      assert.strictEqual(fn(prevBelowRed,   100, true, 3, false, 3.5), 'HOLD_OR_HOVER', `${name}: Breakout-Retest LONG prev đỏ dưới mốc không chạm mốc -> HOLD_OR_HOVER`);
+      assert.strictEqual(fn(prevBelowPin,   100, true, 3, false, 3.5), 'HOLD_OR_HOVER', `${name}: prev dưới mốc không chạm mốc không được báo REJECT_PINBAR`);
+
+      // 3. Đâm lụt THẬT trên nến đã đóng (xuyên qua mốc ngược chiều Entry) VẪN PHẢI bắt chuẩn PUNCTURED_DEEP
+      const trueShortPunc = { open: 0.000745, high: 0.000775, low: 0.000744, close: 0.000772 }; // xanh đâm từ dưới lên qua 0.0007536
+      const trueLongPunc  = { open: 101.0,    high: 101.2,    low: 96.5,     close: 97.0 };     // đỏ đâm từ trên xuống qua 100
+      assert.strictEqual(fn(trueShortPunc, akeTarget, false, akeStep, false, 3.5), 'PUNCTURED_DEEP', `${name}: SHORT đâm lụt thật phải giữ PUNCTURED_DEEP`);
+      assert.strictEqual(fn(trueLongPunc,  100,       true,  3,       false, 3.5), 'PUNCTURED_DEEP', `${name}: LONG đâm lụt thật phải giữ PUNCTURED_DEEP`);
+
+      // 4. Đâm lụt THẬT trên nến đang chạy (isLive=true) VẪN PHẢI bắt chuẩn PUNCTURED_DEEP
+      const liveShortPunc = { open: 0.000745, high: 0.000780, low: 0.000744, close: 0.000775 };
+      const liveLongPunc  = { open: 100.5,    high: 100.6,    low: 96.0,     close: 96.5 };
+      assert.strictEqual(fn(liveShortPunc, akeTarget, false, akeStep, true, 3.5), 'PUNCTURED_DEEP', `${name}: SHORT live đâm lụt phải giữ PUNCTURED_DEEP`);
+      assert.strictEqual(fn(liveLongPunc,  100,       true,  3,       true, 3.5), 'PUNCTURED_DEEP', `${name}: LONG live đâm lụt phải giữ PUNCTURED_DEEP`);
+    }
+
+    // 5. Xác minh end-to-end trên bot-h4 aiReviewer: case AKE KHÔNG còn bị phạt INTERACTION_H1_M15_PUNCTURED / INTERACTION_PUNCTURE_RUNAWAY
+    const akeEvalH4 = aiReviewerH4.evaluateSignalWithAI(
+      { symbol: 'AKE', signal: 'SHORT', targetLevel: akeTarget, score: 8.5, marketCapRank: 222, actualSlPct: 3.5, actualTpPct: 7.0, leverage: 3, margin: 12 },
+      { targetLevel: akeTarget, step: akeStep, currH1: akeCurrH1, lastClosedH1: akePrevH1, currM15: akeCurrM15, lastClosedM15: akePrevM15 }
+    );
+    assert.ok(!akeEvalH4.keyFactors.some(f => f.includes('PUNCTURED')), `bot-h4 AKE không được gắn cờ PUNCTURED oan: ${JSON.stringify(akeEvalH4.keyFactors)}`);
+    assert.ok(!akeEvalH4.keyFactors.some(f => f.includes('INTERACTION_PUNCTURE_RUNAWAY')), `bot-h4 AKE không được phạt INTERACTION_PUNCTURE_RUNAWAY oan: ${JSON.stringify(akeEvalH4.keyFactors)}`);
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

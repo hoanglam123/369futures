@@ -2103,24 +2103,38 @@ function classifyCandleGeometry(candle, targetLevel, isLong, step, isLive = fals
 
   if (isLong) {
     const lowerWick = Math.min(candle.open, candle.close) - candle.low;
-    const isWickRejection = (lowerWick / totalRange >= 0.35) && (candle.low <= targetLevel);
+    const isWickRejection = (lowerWick / totalRange >= 0.35) && (candle.low <= targetLevel) && (candle.high >= targetLevel);
 
     if (isWickRejection) {
       return 'REJECT_PINBAR';
     }
     if (candle.close < targetLevel) {
+      // Nến đã đóng (prevH1/prevM15): CHỈ tính đâm lụt khi chính cây nến đó đâm xuyên TỪ TRÊN XUỐNG qua mốc
+      // (tránh chụp mũ oan nến nằm sẵn phía dưới mốc trước cú Breakout-Retest LONG)
+      if (!isLive && typeof candle.open === 'number' && typeof candle.high === 'number') {
+        if (!(candle.high >= targetLevel && candle.close < candle.open)) {
+          return 'HOLD_OR_HOVER';
+        }
+      }
       if (targetLevel - candle.close >= deepThreshold) return 'PUNCTURED_DEEP';
       if (targetLevel - candle.close >= lightThreshold) return 'PUNCTURED_LIGHT';
     }
     return 'HOLD_OR_HOVER';
   } else {
     const upperWick = candle.high - Math.max(candle.open, candle.close);
-    const isWickRejection = (upperWick / totalRange >= 0.35) && (candle.high >= targetLevel);
+    const isWickRejection = (upperWick / totalRange >= 0.35) && (candle.high >= targetLevel) && (candle.low <= targetLevel);
 
     if (isWickRejection) {
       return 'REJECT_PINBAR';
     }
     if (candle.close > targetLevel) {
+      // Nến đã đóng (prevH1/prevM15): CHỈ tính đâm lụt khi chính cây nến đó đâm xuyên TỪ DƯỚI LÊN qua mốc
+      // (tránh chụp mũ oan nến nằm sẵn phía trên mốc trước cú Breakdown-Retest SHORT như case AKE)
+      if (!isLive && typeof candle.open === 'number' && typeof candle.low === 'number') {
+        if (!(candle.low <= targetLevel && candle.close > candle.open)) {
+          return 'HOLD_OR_HOVER';
+        }
+      }
       if (candle.close - targetLevel >= deepThreshold) return 'PUNCTURED_DEEP';
       if (candle.close - targetLevel >= lightThreshold) return 'PUNCTURED_LIGHT';
     }
