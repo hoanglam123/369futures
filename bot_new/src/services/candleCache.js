@@ -44,6 +44,7 @@ const _h1HistCache = {};
 const _h4HistCache = {};
 const _d1HistCache = {};
 const _m15RecentCache = new Map(); // sym -> { ts, candles }
+const _h1RecentCache  = new Map(); // sym -> { ts, candles }
 
 const MAX_HOT_RAM_COINS = parseInt(process.env.CANDLE_RAM_MAX_COINS || '120', 10); // Giới hạn 120 coin nóng trên RAM; coin lạnh đọc từ byte-index đĩa trong 0.3ms (0 REST weight)
 const STALE_MS_H1 = 45 * 60 * 1000;    // 45 phút (đảm bảo nến H1 vừa đóng luôn tươi cho Fractal Trailing SL)
@@ -477,6 +478,40 @@ async function fetchM15Recent(symbol, limit = 30) {
 }
 
 /**
+ * Lấy nến H1 tươi gần nhất (mặc định 30 nến) với RAM cache TTL 3 phút — đồng bộ bot-h4 cho Fractal H1 Trailing SL (50%-70% TP).
+ * Fallback về fetchH1Historical nếu đang bị IP ban hoặc gọi API lỗi.
+ */
+async function fetchH1Recent(symbol, limit = 30) {
+  const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
+  const now = Date.now();
+  const cached = _h1RecentCache.get(cleanSym);
+  if (cached && (now - cached.ts < M15_TTL_MS) && cached.candles.length >= Math.min(limit, 10)) {
+    return cached.candles;
+  }
+  if (isIpBanned()) {
+    if (cached?.candles?.length >= 6) return cached.candles;
+    return await fetchH1Historical(cleanSym).catch(() => []);
+  }
+  const raw = await fetchBinanceKlines(cleanSym, '1h', null, limit);
+  if (raw && raw.length > 0) {
+    if (_h1RecentCache.size >= 80) {
+      for (const [k, v] of _h1RecentCache.entries()) {
+        if (now - v.ts >= M15_TTL_MS) _h1RecentCache.delete(k);
+      }
+      while (_h1RecentCache.size >= 80) {
+        const firstKey = _h1RecentCache.keys().next().value;
+        if (!firstKey) break;
+        _h1RecentCache.delete(firstKey);
+      }
+    }
+    _h1RecentCache.set(cleanSym, { ts: now, candles: raw });
+    return raw;
+  }
+  if (cached?.candles?.length >= 6) return cached.candles;
+  return await fetchH1Historical(cleanSym).catch(() => []);
+}
+
+/**
  * Tìm Đáy/Đỉnh sóng gần nhất theo mô hình Williams Fractal chuẩn 5 nến (đồng bộ 100% bot-h4).
  * Nến tâm idx so với 2 nến trước (idx-2, idx-1) và 2 nến sau (idx+1, idx+2).
  * Bỏ qua nến cuối cùng đang chạy (chưa đóng) để không repaint.
@@ -588,6 +623,7 @@ module.exports = {
   fetchH4Historical,
   fetchD1Historical,
   fetchM15Recent,
+  fetchH1Recent,
   fetchBinanceKlines,
   calculateATR,
   findSwingPoints,
@@ -602,5 +638,6 @@ module.exports = {
   _h1HistCache,
   _h4HistCache,
   _d1HistCache,
-  _m15RecentCache
+  _m15RecentCache,
+  _h1RecentCache
 };

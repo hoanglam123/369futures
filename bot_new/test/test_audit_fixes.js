@@ -1428,6 +1428,79 @@ async function run() {
     assert.ok(!akeEvalH4.keyFactors.some(f => f.includes('INTERACTION_PUNCTURE_RUNAWAY')), `bot-h4 AKE không được phạt INTERACTION_PUNCTURE_RUNAWAY oan: ${JSON.stringify(akeEvalH4.keyFactors)}`);
   });
 
+  await test('bot-new: Đồng bộ Fractal H1/M15 Trailing SL chuẩn bot-h4 (Mark Price WS /market/stream, H1 chạy ngay <4h, gửi Telegram kênh chính cho cả BE & Fractal)', async () => {
+    const tmSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'tradeMonitor.js'), 'utf8');
+    assert.ok(tmSrc.includes('wss://fstream.binance.com/market/stream?streams='), 'Mark Price WS phải dùng endpoint mới /market/stream của Binance Futures');
+    assert.ok(!tmSrc.includes('wss://fstream.binance.com/stream?streams='), 'Không được giữ URL cũ /stream?streams= bị câm');
+
+    const ccMod = require('../src/services/candleCache');
+    assert.strictEqual(typeof ccMod.fetchH1Recent, 'function', 'candleCache phải export fetchH1Recent cho Fractal H1');
+
+    const sentMsgs = [];
+    const mockSend = async (msgs, ...extraArgs) => {
+      sentMsgs.push({ text: msgs[0], extraArgs });
+      return true;
+    };
+    const mockClient = {
+      cancelAlgoOrder: async () => {},
+      cancelOrderById: async () => {},
+      getOpenAlgoOrders: async () => [],
+      placeStopOrder: async () => ({ algoId: 'sl_fractal_h1_777' }),
+    };
+
+    // Lệnh mới khớp 1 tiếng trước (chưa đủ 6 nến H1 sau entry) -> VẪN phải dời được Fractal H1 tại 58% TP nếu đáy H1 nằm trên BE!
+    const nowMs = Date.now();
+    const h1CandlesRealTs = [
+      { openTime: nowMs - 7 * 3600_000, open: 2040, high: 2045, low: 2036, close: 2042 },
+      { openTime: nowMs - 6 * 3600_000, open: 2042, high: 2044, low: 2032, close: 2035 },
+      { openTime: nowMs - 5 * 3600_000, open: 2035, high: 2036, low: 2028, close: 2030 },
+      { openTime: nowMs - 4 * 3600_000, open: 2030, high: 2035, low: 2025, close: 2033 }, // Williams Fractal Swing Low = 2025 (> BE 2002.8)
+      { openTime: nowMs - 3 * 3600_000, open: 2033, high: 2045, low: 2030, close: 2044 },
+      { openTime: nowMs - 2 * 3600_000, open: 2044, high: 2055, low: 2040, close: 2052 },
+      { openTime: nowMs - 1 * 3600_000, open: 2052, high: 2060, low: 2050, close: 2058 }, // nến H1 đang chạy
+    ];
+
+    const freshTrade = {
+      id: 't_h1_fresh',
+      symbol: 'ETH',
+      direction: 'LONG',
+      status: 'active',
+      entryFilled: true,
+      filledAt: nowMs - 1 * 3600_000, // mới khớp 1h (trước đây bị khóa trắng 4-5h!)
+      recommendedAt: new Date(nowMs - 1 * 3600_000),
+      entryPrice: 2000,
+      targetPrice: 2100,
+      slPrice: 1950,
+      leverage: 3,
+      binanceSlOrderId: 'old_sl_h1',
+    };
+
+    // 1. Đầu tiên kiểm tra BE 50% (h1Candles rỗng) gửi Telegram vào kênh chính (không truyền NEWS_CHAT_ID)
+    const rBe = await tradeMonitorNew.checkAndApplyFractalTrailingSL(freshTrade, 2055, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: false,
+      sendMessagesFn: mockSend, client: mockClient, h1Candles: [], retryDelayMs: 1,
+    });
+    assert.strictEqual(rBe.moved, true);
+    assert.strictEqual(rBe.stage, 'BREAKEVEN');
+    assert.strictEqual(sentMsgs.length, 1, 'Phải gửi 1 thông báo Telegram khi dời Breakeven');
+    assert.strictEqual(sentMsgs[0].extraArgs.length, 0, 'Breakeven alert phải gửi vào kênh trade chính (không truyền NEWS_CHAT_ID)');
+    assert.ok(sentMsgs[0].text.includes('RISK-FREE BREAKEVEN'));
+
+    // 2. Sau đó tại 58% TP (2058), lệnh mới giữ 1h vẫn phải nâng được Fractal H1 (2025 * 0.9985 = 2021.96) & gửi Telegram kênh chính!
+    const rH1 = await tradeMonitorNew.checkAndApplyFractalTrailingSL(freshTrade, 2058, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: false,
+      sendMessagesFn: mockSend, client: mockClient, h1Candles: h1CandlesRealTs, retryDelayMs: 1,
+    });
+    assert.strictEqual(rH1.moved, true, `Lệnh mới giữ 1h tại 58% TP phải dời được Fractal H1, thực tế=${JSON.stringify(rH1)}`);
+    assert.strictEqual(rH1.stage, 'FRACTAL');
+    assert.strictEqual(rH1.tf, 'H1');
+    assert.strictEqual(freshTrade.fractalTf, 'H1_FRACTAL');
+    assert.ok(freshTrade.slPrice > 2020 && freshTrade.slPrice < 2025, `SL H1 phải quanh 2021.96, thực tế=${freshTrade.slPrice}`);
+    assert.strictEqual(sentMsgs.length, 2, 'Phải gửi thêm thông báo Telegram khi dời Fractal H1 SL');
+    assert.strictEqual(sentMsgs[1].extraArgs.length, 0, 'Fractal SL alert phải gửi vào kênh trade chính');
+    assert.ok(sentMsgs[1].text.includes('KHÓA LÃI SÓNG H1 FRACTAL'), `Nội dung alert Fractal không khớp: ${sentMsgs[1].text}`);
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

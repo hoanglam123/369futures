@@ -17,7 +17,7 @@ const binanceTrader  = require('./binanceTrader');
 const binanceStream  = require('./binanceStream');
 const bracketManager = require('./bracketManager');
 const { isIpBanned } = require('./rateLimitGuard');
-const { fetchH1Historical, fetchM15Recent, getRecentFractalSwing } = require('./candleCache');
+const { fetchH1Recent, fetchM15Recent, getRecentFractalSwing } = require('./candleCache');
 
 const ENABLE_FRACTAL_TRAILING = process.env.ENABLE_FRACTAL_TRAILING !== 'false';
 const FRACTAL_CHECK_INTERVAL_MS = 20_000; // Quét lại tối đa mỗi 20s/vị thế (đồng bộ bot-h4)
@@ -1130,6 +1130,7 @@ async function syncManualPositions(source = 'internal') {
       if (existingPending) {
         log.system(`[TradeMonitor] ✓ Đồng bộ vị thế sàn: Lệnh LIMIT ${symbol} ${direction} đã khớp (posAmt=${posAmt}, entry=${pos.entryPrice})`);
         existingPending.entryFilled = true;
+        if (!existingPending.filledAt) existingPending.filledAt = Date.now();
         existingPending.binanceQty = Math.abs(posAmt);
         if (parseFloat(pos.entryPrice) > 0) existingPending.entryPrice = parseFloat(pos.entryPrice);
         saveTrades();
@@ -2672,13 +2673,14 @@ function _doRebuildCombinedMpWs() {
   }
 
   const streams = symbols.map(s => `${s.toLowerCase()}usdt@markPrice`).join('/');
-  const ws = new WebSocket(`wss://fstream.binance.com/stream?streams=${streams}`);
+  // Binance Futures public market streams dùng endpoint /market/stream (đồng bộ pp369/stream.js; /stream cũ mở im lặng không trả dữ liệu)
+  const ws = new WebSocket(`wss://fstream.binance.com/market/stream?streams=${streams}`);
   _combinedMpWs = ws;
   log.system(`Mark price WS: combined stream [${symbols.join(',')}]`);
 
   ws.on('message', async (raw) => {
     let streamData;
-    try { const d = JSON.parse(raw); streamData = d.data || d; } catch { return; }
+    try { const d = JSON.parse(raw.toString()); streamData = d.data || d; } catch { return; }
     const rawSym    = (streamData.s || '').toUpperCase();
     const symbol    = rawSym.endsWith('USDT') ? rawSym.slice(0, -4) : rawSym;
     const markPrice = parseFloat(streamData.p);
@@ -3274,29 +3276,21 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     }
   }
 
-  // ── 2. Tính mốc Williams Fractal H1 (50%-70% TP) / M15 (>=70% TP) ───────────
+  // ── 2. Tính mốc Williams Fractal H1 (50%-70% TP) / M15 (>=70% TP) — đồng bộ 100% bot-h4 ──
   const tfLabel = progressPct >= 70 ? 'M15' : 'H1';
   let candles = null;
   if (tfLabel === 'M15') {
     candles = opts.m15Candles || await fetchM15Recent(trade.symbol, 30).catch(() => []);
   } else {
-    candles = opts.h1Candles || await fetchH1Historical(trade.symbol).catch(() => []);
+    candles = opts.h1Candles || await fetchH1Recent(trade.symbol, 30).catch(() => []);
   }
 
-  // Lọc bỏ nến quá cũ trước thời điểm khớp lệnh (chỉ áp dụng với timestamp unix ms thực tế > 1e12)
-  let filteredCandles = candles;
-  const entryTsMs = trade.filledAt || (trade.recommendedAt ? new Date(trade.recommendedAt).getTime() : 0);
-  if (entryTsMs > 1e12 && Array.isArray(candles) && candles.length >= 6 && (candles[0]?.openTime || 0) > 1e12) {
-    const tfMs = tfLabel === 'M15' ? 15 * 60_000 : 3600_000;
-    const minWindowTs = entryTsMs - 2 * tfMs; // giữ 2 nến biên để hình thành fractal ngay sau khi khớp
-    const postEntry = candles.filter(c => (c.openTime || 0) >= minWindowTs);
-    if (postEntry.length >= 6) filteredCandles = postEntry;
-    else filteredCandles = []; // Chưa đủ 6 nến sau entry → giữ BE 50%, không bám nhầm fractal cũ từ nhiều ngày trước
-  }
+  // Dùng trực tiếp 30 nến gần nhất giống bot-h4 (không khóa cứng 4-5h đầu cho H1; One-Way Ratchet + sàn BE 0.14% đảm bảo không bao giờ kéo lùi SL)
+  const recentCandles = Array.isArray(candles) ? candles.slice(-30) : [];
 
   let validFractalPrice = null;
   let fractalRejectReason = 'NO_FRACTAL_SWING';
-  const swing = (filteredCandles && filteredCandles.length >= 6) ? getRecentFractalSwing(filteredCandles, isLong) : null;
+  const swing = recentCandles.length >= 6 ? getRecentFractalSwing(recentCandles, isLong) : null;
   if (swing && typeof swing.price === 'number') {
     const rawCandidate = isLong
       ? swing.price * (1 - FRACTAL_SWING_BUFFER_PCT)
@@ -3355,6 +3349,29 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     const lockedRoi = ((Math.abs(validFractalPrice - trade.entryPrice) / trade.entryPrice) * lev * 100) * (isProfitLock ? 1 : -1);
     log.trade(`[Fractal Trailing SL] 🌊 ${trade.symbol} ${trade.direction} (${tfLabel}, ${progressPct.toFixed(0)}% TP): Dời SL ${fmtPrice(prevSl)} → ${fmtPrice(validFractalPrice)} (Khóa ${lockedRoi >= 0 ? '+' : ''}${lockedRoi.toFixed(1)}% vốn)`);
 
+    if (!opts.silent) {
+      const dirLabel = isLong ? '🟢 LONG' : '🔴 SHORT';
+      const levTag = trade.leverage ? ` ⚡x${trade.leverage}` : '';
+      const roiSign = lockedRoi >= 0 ? '+' : '';
+      const fractalTitle = isProfitLock
+        ? `🚀 <b>KHÓA LÃI SÓNG ${tfLabel} FRACTAL (${roiSign}${lockedRoi.toFixed(1)}% vốn) — ${trade.symbol} ${dirLabel}${levTag}</b>`
+        : `🌊 <b>NÂNG SL BÁM SÓNG ${tfLabel} FRACTAL (${roiSign}${lockedRoi.toFixed(1)}% vốn) — ${trade.symbol} ${dirLabel}${levTag}</b>`;
+      const notifyFn = typeof opts.sendMessagesFn === 'function' ? opts.sendMessagesFn : sendMessages;
+      notifyFn([
+        `${fractalTitle}\n` +
+        `━━━━━━━━━━━━━━━━\n` +
+        `💰 Entry:   <code>${fmtPrice(trade.entryPrice)}</code>\n` +
+        `📈 Giá HT:  <code>${fmtPrice(currentPrice)}</code>  <i>(${progressPct.toFixed(0)}% quãng đường TP)</i>\n` +
+        `🔒 SL mới:  <code>${fmtPrice(validFractalPrice)}</code>  <i>(cũ: ${fmtPrice(prevSl)})</i>\n` +
+        `🎯 TP giữ:  <code>${fmtPrice(trade.targetPrice)}</code>\n` +
+        `<i>🌊 Đã dời Hard STOP_MARKET SL trên Binance bám sát đáy/đỉnh Williams Fractal ${tfLabel}</i>`,
+      ]).then(() => {
+        log.telegram(`Gửi alert Fractal ${tfLabel} SL ${trade.symbol} thành công`);
+      }).catch(e => {
+        log.warn(`Gửi alert Fractal ${tfLabel} SL ${trade.symbol} lỗi`, { error: e?.message || String(e) });
+      });
+    }
+
     return { moved: true, stage: 'FRACTAL', tf: tfLabel, prevSl, newSl: validFractalPrice, progressPct, lockedRoi };
   }
 
@@ -3385,7 +3402,8 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
         log.trade(`[Risk-Free BE @ ${bePctLabel}% TP] 🛡️ ${trade.symbol} ${trade.direction} (${progressPct.toFixed(0)}% TP): Dời SL ${fmtPrice(prevSl)} → ${fmtPrice(validBePrice)} (Khóa hòa vốn + phí 0.14%)`);
         if (!opts.silent) {
           const dirLabel = isLong ? '🟢 LONG' : '🔴 SHORT';
-          sendMessages([
+          const notifyFn = typeof opts.sendMessagesFn === 'function' ? opts.sendMessagesFn : sendMessages;
+          notifyFn([
             `🛡️ <b>RISK-FREE BREAKEVEN (${bePctLabel}% TP) — ${trade.symbol} ${dirLabel}${trade.leverage ? ` ⚡x${trade.leverage}` : ''}</b>\n` +
             `━━━━━━━━━━━━━━━━\n` +
             `💰 Entry:   <code>${fmtPrice(trade.entryPrice)}</code>\n` +
@@ -3393,7 +3411,11 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
             `🔒 SL mới:  <code>${fmtPrice(validBePrice)}</code>  <i>(Hòa vốn + phí 0.14%)</i>\n` +
             `🎯 TP giữ:  <code>${fmtPrice(trade.targetPrice)}</code>\n` +
             `<i>🌊 Bắt đầu kích hoạt Williams Fractal Trailing SL (H1 → M15)</i>`,
-          ], 1500, NEWS_CHAT_ID).catch(() => {});
+          ]).then(() => {
+            log.telegram(`Gửi alert Breakeven ${trade.symbol} thành công`);
+          }).catch(e => {
+            log.warn(`Gửi alert Breakeven ${trade.symbol} lỗi`, { error: e?.message || String(e) });
+          });
         }
         return { moved: true, stage: 'BREAKEVEN', tf: `BE_${bePctLabel}PCT`, prevSl, newSl: validBePrice, progressPct, lockedRoi: 1 };
       }
