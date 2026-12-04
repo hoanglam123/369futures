@@ -31,10 +31,12 @@ let _pollTimer = null;
 let _isPolling = false;
 let _activeTradesProvider = null;
 let _radarCoinsProvider = null;
+let _closePositionProvider = null;
 
-function setTradeProviders({ getActiveTrades, getNearbyCoins }) {
+function setTradeProviders({ getActiveTrades, getNearbyCoins, closePosition } = {}) {
   if (getActiveTrades) _activeTradesProvider = getActiveTrades;
   if (getNearbyCoins) _radarCoinsProvider = getNearbyCoins;
+  if (closePosition) _closePositionProvider = closePosition;
 }
 
 function getTelegramApiUrl() {
@@ -233,10 +235,49 @@ async function handleCooldown() {
   await sendTelegram(msg);
 }
 
+async function handleClose(args = '') {
+  const rawSym = String(args || '').trim().split(/\s+/)[0] || '';
+  const sym = rawSym.toUpperCase().replace(/USDT$/i, '').replace(/[^A-Z0-9]/g, '');
+  if (!sym) {
+    await sendTelegram(
+      `⚠️ <b>Thiếu mã coin cần đóng</b>\n` +
+      `Cú pháp: <code>/close &lt;SYMBOL&gt;</code>\n` +
+      `Ví dụ: <code>/close ETH</code> hoặc <code>/close BTC</code>`
+    );
+    return { ok: false, error: 'MISSING_SYMBOL' };
+  }
+  if (!_closePositionProvider) {
+    await sendTelegram(`❌ <b>Chưa kết nối bộ xử lý đóng lệnh Market</b> — vui lòng kiểm tra trạng thái AutoTrade.`);
+    return { ok: false, error: 'NO_HANDLER' };
+  }
+
+  await sendTelegram(`⏳ <b>Đang đóng vị thế #${sym} bằng lệnh MARKET...</b>`);
+  const res = await _closePositionProvider({ symbol: sym, source: 'telegram' });
+  if (res && res.ok) {
+    const dirIcon = res.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+    const pnlSign = (res.pnlUsd || 0) >= 0 ? '+' : '';
+    const roiSign = (res.roi || 0) >= 0 ? '+' : '';
+    await sendTelegram(
+      `✅ <b>ĐÃ ĐÓNG LỆNH MARKET (BOT-H4)</b>\n${DIVIDER}\n` +
+      `• Coin: <b>#${res.symbol} (${dirIcon}${res.leverage ? ` ×${res.leverage}` : ''})</b>\n` +
+      `• Khối lượng: <code>${res.qty}</code>\n` +
+      `• Entry: <code>$${res.entryPrice}</code> ➔ Đóng: <code>$${res.closePrice}</code>\n` +
+      `• PnL: <b>${pnlSign}$${Number(res.pnlUsd || 0).toFixed(2)} USDT</b> (ROI <b>${roiSign}${Number(res.roi || 0).toFixed(2)}%</b>)\n` +
+      `${DIVIDER}\n` +
+      `<i>${res.alreadyClosed ? 'Vị thế đã đóng trên sàn trước đó — đã hủy sạch lệnh dư.' : 'Đã hủy toàn bộ TP/SL & khớp đóng Market (reduceOnly).'}</i>`
+    );
+    return res;
+  }
+
+  await sendTelegram(`❌ <b>Không thể đóng #${sym}:</b> <code>${res?.error || 'Lỗi không xác định'}</code>`);
+  return res || { ok: false, error: 'UNKNOWN_ERROR' };
+}
+
 async function handleHelp() {
   let msg = `📖 <b>BỘ LỆNH ĐIỀU KHIỂN TELEGRAM PP369</b>\n${DIVIDER}\n`;
   msg += `<code>/status</code>   — Kiểm tra tình trạng bot, RAM, WebSocket, Safety Brake\n`;
   msg += `<code>/trades</code>   — Danh sách các vị thế đang chạy & PnL thời gian thực\n`;
+  msg += `<code>/close &lt;COIN&gt;</code> — Đóng ngay 1 vị thế đang mở bằng lệnh MARKET (hủy TP/SL)\n`;
   msg += `<code>/scan369</code>  — Xem các tín hiệu áp sát lưới PP369\n`;
   msg += `<code>/forcesync</code>— Mở khóa phanh Safety Brake & đồng bộ lại với sàn Binance\n`;
   msg += `<code>/report</code>   — Xem tổng kết PnL, Winrate, Profit Factor\n`;
@@ -253,6 +294,7 @@ const COMMANDS = {
   '/status': handleStatus,
   '/trades': handleTrades,
   '/positions': handleTrades,
+  '/close': handleClose,
   '/scan369': handleScan369,
   '/radar': handleScan369,
   '/forcesync': handleForceSync,
@@ -262,10 +304,12 @@ const COMMANDS = {
 };
 
 async function executeCommand(cmdText) {
-  const cleanCmd = (cmdText || '').trim().split(/\s+/)[0].toLowerCase();
+  const parts = String(cmdText || '').trim().split(/\s+/);
+  const cleanCmd = (parts[0] || '').split('@')[0].toLowerCase();
+  const args = parts.slice(1).join(' ');
   const handler = COMMANDS[cleanCmd];
   if (handler) {
-    await handler();
+    await handler(args);
     return true;
   }
   return false;
@@ -298,12 +342,14 @@ async function pollOnce() {
     const text = update.message?.text?.trim();
     if (!text) continue;
 
-    const cmd = text.split(/\s+/)[0].split('@')[0].toLowerCase();
+    const parts = text.split(/\s+/);
+    const cmd = parts[0].split('@')[0].toLowerCase();
+    const args = parts.slice(1).join(' ');
     const handler = COMMANDS[cmd];
     if (handler) {
-      log.system(`[TelegramCommands] Tiếp nhận lệnh: ${cmd}`);
+      log.system(`[TelegramCommands] Tiếp nhận lệnh: ${cmd}${args ? ' ' + args : ''}`);
       try {
-        await handler();
+        await handler(args);
       } catch (err) {
         log.error(`[TelegramCommands] Lỗi thực thi lệnh ${cmd}: ${err.message}`);
       }
@@ -358,6 +404,7 @@ module.exports = {
   setTradeProviders,
   handleStatus,
   handleTrades,
+  handleClose,
   handleScan369,
   handleForceSync,
   handleReport,

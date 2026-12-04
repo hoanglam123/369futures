@@ -52,6 +52,21 @@ function safeJsonParse(raw) {
   }
 }
 
+// Phân loại lỗi mạng/DNS tạm thời để retry an toàn (đồng bộ bot-h4, chống trùng lệnh POST):
+// - PRE_CONNECT_ERR_CODES: chưa kết nối được tới Binance → an toàn retry mọi method (GET/POST/DELETE)
+// - POST_CONNECT_ERR_CODES: có thể đã gửi request → CHỈ retry method idempotent (GET/DELETE)
+const PRE_CONNECT_ERR_RE  = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH/i;
+const POST_CONNECT_ERR_RE = /ETIMEDOUT|ECONNRESET|ECONNABORTED|EPIPE|timeout of \d+ms exceeded|socket hang up/i;
+
+function isRetryableNetworkError(err, method = 'GET') {
+  if (!err || err.response) return false;
+  const errKey = `${err.code || ''} ${err.message || ''}`;
+  if (PRE_CONNECT_ERR_RE.test(errKey)) return true;
+  const m = String(method || 'GET').toUpperCase();
+  if ((m === 'GET' || m === 'DELETE') && POST_CONNECT_ERR_RE.test(errKey)) return true;
+  return false;
+}
+
 // Gọi Binance Futures API (signed request)
 async function api(method, path, params = {}, attempt = 0) {
   const timestamp = Date.now() + timeOffset;
@@ -72,6 +87,12 @@ async function api(method, path, params = {}, attempt = 0) {
     const msg = err.response?.data?.msg || err.message;
     if ((code === -1021 || (typeof msg === 'string' && msg.includes('recvWindow'))) && attempt < 2) {
       await syncTimeOffset();
+      return await api(method, path, params, attempt + 1);
+    }
+    if (isRetryableNetworkError(err, method) && attempt < 2) {
+      const delayMs = (attempt + 1) * 1500;
+      log.warn(`BINANCE [${method} ${path}] lỗi mạng/DNS tạm thời (${msg}) — thử lại lần ${attempt + 1}/2 sau ${delayMs}ms`);
+      await new Promise(r => setTimeout(r, delayMs));
       return await api(method, path, params, attempt + 1);
     }
     throw new Error(`Binance API [${method} ${path}]: ${msg}`);
@@ -567,15 +588,17 @@ async function placeTPAfterEntry(trade) {
 
 /**
  * Đóng vị thế bằng MARKET order (reduceOnly).
- * Dùng cho client-side SL: khi giá chạm slPrice, gọi hàm này để đóng ngay.
+ * Dùng cho client-side SL và tính năng Đóng Market từng lệnh (Dashboard / Telegram /close).
+ * Khi opts.detailed = true, trả về object chi tiết { ok, orderId, avgPrice, executedQty, alreadyClosed, error }.
  */
-async function placeMarketClose(trade) {
-  if (!isEnabled()) return null;
+async function placeMarketClose(trade, opts = {}) {
+  const detailed = Boolean(opts && opts.detailed);
+  if (!isEnabled()) return detailed ? { ok: false, error: 'Binance trading chưa bật' } : null;
   const { symbol, direction } = trade;
   const qty = trade.binanceQty;
   if (!qty) {
     log.warn(`BINANCE: không có qty cho ${symbol} — không thể MARKET close`);
-    return null;
+    return detailed ? { ok: false, error: `Không có khối lượng (qty) cho ${symbol}` } : null;
   }
   const side = direction === 'LONG' ? 'SELL' : 'BUY';
   try {
@@ -587,15 +610,25 @@ async function placeMarketClose(trade) {
       reduceOnly: 'true',
     });
     log.trade(`BINANCE: MARKET close OK ${symbol}`, { orderId: order.orderId, qty });
+    if (detailed) {
+      return {
+        ok: true,
+        orderId: order.orderId ? String(order.orderId) : null,
+        avgPrice: parseFloat(order.avgPrice || '0') || 0,
+        executedQty: parseFloat(order.executedQty || '0') || qty,
+        alreadyClosed: false,
+      };
+    }
     return order.orderId;
   } catch (err) {
+    const msg = String(err?.message || '');
     // Algo SL có thể đã đóng vị thế trước — reduceOnly fail là bình thường
-    if (err.message.includes('-2022') || err.message.includes('ReduceOnly') || err.message.includes('no position')) {
+    if (msg.includes('-2022') || msg.includes('ReduceOnly') || msg.includes('no position')) {
       log.trade(`BINANCE: vị thế ${symbol} đã đóng rồi (algo SL đã thực thi)`);
-    } else {
-      log.error(`BINANCE: lỗi MARKET close ${symbol}`, { error: err.message });
+      return detailed ? { ok: true, alreadyClosed: true, orderId: null, avgPrice: 0, executedQty: 0 } : null;
     }
-    return null;
+    log.error(`BINANCE: lỗi MARKET close ${symbol}`, { error: msg });
+    return detailed ? { ok: false, error: msg } : null;
   }
 }
 
@@ -1021,5 +1054,6 @@ module.exports = {
   getAllPositions,
   getSymbolLeverageMap,
   getOpenOrders,
-  getRecentClosingTrades
+  getRecentClosingTrades,
+  isRetryableNetworkError
 };

@@ -18,7 +18,7 @@
 
 const axios = require('axios');
 const { sendMessage, sendMessages } = require('./telegram');
-const { getActiveTrades, checkActiveTrades, sendActiveTradesSummary, runBacktest, syncManualPositions, forceSyncBrakeOverride } = require('./tradeMonitor');
+const { getActiveTrades, checkActiveTrades, sendActiveTradesSummary, runBacktest, syncManualPositions, forceSyncBrakeOverride, closeTradeMarket } = require('./tradeMonitor');
 const { buildDetailedReport } = require('./tradeStats');
 const { getFundingRates, getNextFundingInfo } = require('../collectors/fundingRates');
 const { buildFundingSection } = require('../formatters/message');
@@ -190,10 +190,57 @@ async function handleBacktest(args, chatId) {
   }
 }
 
+async function handleClose(args, chatId) {
+  const allowedChatId = String(process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (!allowedChatId || String(chatId || '').trim() !== allowedChatId) {
+    log.warn(`[TelegramCommands] 🚫 Từ chối lệnh /close từ chat_id không hợp lệ: ${chatId || 'unknown'}`);
+    return { ok: false, error: 'UNAUTHORIZED_CHAT' };
+  }
+
+  const rawSym = String(args || '').trim().split(/\s+/)[0] || '';
+  const sym = rawSym.toUpperCase().replace(/USDT$/i, '').replace(/[^A-Z0-9]/g, '');
+  if (!sym) {
+    await sendMessage(
+      `⚠️ <b>Thiếu mã coin cần đóng</b>\n` +
+      `Cú pháp: <code>/close &lt;SYMBOL&gt;</code>\n` +
+      `Ví dụ: <code>/close ETH</code> hoặc <code>/close BTC</code>`,
+      {},
+      chatId
+    );
+    return { ok: false, error: 'MISSING_SYMBOL' };
+  }
+
+  await sendMessage(`⏳ <b>Đang đóng vị thế #${sym} bằng lệnh MARKET...</b>`, {}, chatId);
+  const res = await closeTradeMarket({ symbol: sym, source: 'telegram' });
+  if (res && res.ok) {
+    const dirIcon = res.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+    const rawSign = (res.rawPct || 0) >= 0 ? '+' : '';
+    const netSign = (res.netPct || 0) >= 0 ? '+' : '';
+    const usdStr = res.pnlUsd != null ? ` (<b>${res.pnlUsd >= 0 ? '+' : ''}$${Number(res.pnlUsd).toFixed(2)} USDT</b>)` : '';
+    await sendMessage(
+      `✅ <b>ĐÃ ĐÓNG LỆNH MARKET (BOT-NEW)</b>\n${DIVIDER}\n` +
+      `• Coin: <b>#${res.symbol} (${dirIcon}${res.leverage ? ` ×${res.leverage}` : ''})</b>\n` +
+      `• Khối lượng: <code>${res.qty}</code>\n` +
+      `• Entry: <code>$${res.entryPrice}</code> ➔ Đóng: <code>$${res.closePrice}</code>\n` +
+      `• PnL giá: <b>${rawSign}${Number(res.rawPct || 0).toFixed(2)}%</b>${usdStr}\n` +
+      (res.leverage ? `• Vốn thực: <b>${netSign}${Number(res.netPct || 0).toFixed(1)}%</b>\n` : '') +
+      `${DIVIDER}\n` +
+      `<i>${res.alreadyClosed ? 'Vị thế đã đóng trên sàn trước đó — đã dọn sạch lệnh dư.' : 'Đã hủy toàn bộ TP/SL & khớp đóng Market (reduceOnly).'}</i>`,
+      {},
+      chatId
+    );
+    return res;
+  }
+
+  await sendMessage(`❌ <b>Không thể đóng #${sym}:</b> <code>${res?.error || 'Lỗi không xác định'}</code>`, {}, chatId);
+  return res || { ok: false, error: 'UNKNOWN_ERROR' };
+}
+
 async function handleHelp(args, chatId) {
   let msg = `🤖 <b>Crypto Bot — Danh sách lệnh</b>\n${DIVIDER}\n`;
   msg += `/status   — Trạng thái bot &amp; giờ bản tin tiếp theo\n`;
   msg += `/trades   — Danh sách lệnh đang theo dõi\n`;
+  msg += `/close &lt;COIN&gt; — Đóng ngay 1 vị thế đang mở bằng lệnh MARKET (hủy TP/SL)\n`;
   msg += `/stats    — Thống kê thắng/thua tích lũy\n`;
   msg += `/runnow   — Chạy phân tích thị trường ngay\n`;
   msg += `/report   — Kiểm tra TP/SL + báo cáo lịch sử lệnh\n`;
@@ -236,6 +283,7 @@ async function handleForceSync(args, chatId) {
 const COMMANDS = {
   '/status':    handleStatus,
   '/trades':    handleTrades,
+  '/close':     handleClose,
   '/stats':     handleStats,
   '/runnow':    handleRunNow,
   '/report':    handleReport,
@@ -292,4 +340,4 @@ function stopPolling() {
   if (pollTimer) clearTimeout(pollTimer);
 }
 
-module.exports = { startPolling, stopPolling, setRunJob };
+module.exports = { startPolling, stopPolling, setRunJob, handleClose, COMMANDS };

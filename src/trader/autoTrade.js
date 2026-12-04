@@ -36,9 +36,9 @@ const {
   isSafetyBrakeActive,
   runReverseCheck,
 } = require('./safetyBrake');
-const { startDashboard, stopDashboard, broadcastWs, setPromoteShadowHandler, setCancelLimitHandler } = require('../dashboard');
+const { startDashboard, stopDashboard, broadcastWs, setPromoteShadowHandler, setCancelLimitHandler, setClosePositionHandler } = require('../dashboard');
 const { removeShadowPosition, removeShadowBySymbolDirection } = require('../pp369/shadowTracker');
-const { startTelegramCommands, stopTelegramCommands } = require('../services');
+const { startTelegramCommands, stopTelegramCommands, setTradeProviders } = require('../services');
 const {
   get369Signal,
   getLevelCache,
@@ -2308,10 +2308,209 @@ async function startAutoTrade(coins) {
       delete activeTradesMetadata[sym];
       saveActiveTradesMetadata();
     }
+    activeOrdersMap.delete(sym);
+    pendingLimitReevalInFlight.delete(sym);
+    if (!activePositionsMap.has(sym)) {
+      activeSymbols.delete(sym);
+    }
 
     log.system(`[AutoTrade] ✕ [Dashboard Cancel Limit] Đã hủy lệnh LIMIT chờ khớp ${sym} (orderIds=${canceledOrderIds.join(',') || 'cleaned'})`);
     return { ok: true, symbol: sym, canceledOrderIds };
   });
+
+  // ── Đăng ký bộ xử lý đóng từng vị thế bằng lệnh MARKET (Dashboard + Telegram /close) ──
+  const _manualCloseInFlight = new Set();
+  const clearAllTrackingForSymbol = (sym) => {
+    delete activeTradesMetadata[sym];
+    delete reversalAlertCooldown[sym];
+    activeOrdersMap.delete(sym);
+    activePositionsMap.delete(sym);
+    activeSymbols.delete(sym);
+    lastActivePositions.delete(sym);
+    partialClosedSymbols.delete(sym);
+    pendingLimitReevalInFlight.delete(sym);
+    if (pendingReversals[sym]) {
+      delete pendingReversals[sym];
+      savePendingReversals();
+    }
+    saveActiveTradesMetadata();
+    // Tự giải phóng justClosedByBot sau 30s để tránh nuốt thông báo khi mở lại cùng coin về sau
+    const t = setTimeout(() => justClosedByBot.delete(sym), 30_000);
+    if (typeof t.unref === 'function') t.unref();
+  };
+  const closePositionMarketHandler = async ({ symbol, source = 'dashboard' }) => {
+    const sym = String(symbol || '').toUpperCase().replace(/USDT$/i, '').replace(/[^A-Z0-9]/g, '');
+    if (!sym) return { ok: false, error: 'Thiếu symbol' };
+    if (isShadowMode || !client) {
+      return { ok: false, error: 'Bot đang chạy SHADOW_MODE hoặc chưa có Binance API Key' };
+    }
+    if (_manualCloseInFlight.has(sym)) {
+      return { ok: false, error: `Đang xử lý đóng Market cho ${sym}, vui lòng chờ giây lát` };
+    }
+    _manualCloseInFlight.add(sym);
+    try {
+      if (typeof client.invalidatePositionCache === 'function') {
+        client.invalidatePositionCache();
+      }
+      const rawPositions = await client.getOpenPositions().catch(() => []);
+      const pos = (Array.isArray(rawPositions) ? rawPositions : []).find(
+        p => p.symbol === `${sym}USDT` && Math.abs(parseFloat(p.positionAmt || '0')) > 0
+      );
+
+      if (!pos) {
+        if (activeTradesMetadata[sym] && !activeTradesMetadata[sym].isFilled) {
+          return { ok: false, error: `${sym} đang ở trạng thái lệnh LIMIT chờ khớp — hãy dùng nút "✕ Hủy Limit" thay vì Đóng Market` };
+        }
+        if (activeTradesMetadata[sym]?.isFilled || activePositionsMap.has(sym)) {
+          clearAllTrackingForSymbol(sym);
+        }
+        return { ok: false, error: `Không tìm thấy vị thế đang mở cho ${sym} trên sàn Binance` };
+      }
+
+      const posAmt = parseFloat(pos.positionAmt);
+      const absAmt = Math.abs(posAmt);
+      const isLong = posAmt > 0;
+      const direction = isLong ? 'LONG' : 'SHORT';
+      const oppositeSide = isLong ? 'SELL' : 'BUY';
+      const meta = activeTradesMetadata[sym] ? { ...activeTradesMetadata[sym] } : null;
+      const entryPrice = parseFloat(pos.entryPrice || '0') || Number(meta?.entryPrice || 0);
+      const markPrice = parseFloat(pos.markPrice || '0') || (typeof getMarkPrice === 'function' ? getMarkPrice(sym) : 0) || entryPrice;
+      const leverageVal = parseFloat(pos.leverage || '0') || Number(meta?.leverage || 5);
+      const unrealizedPnlUsd = parseFloat(pos.unRealizedProfit || '0');
+
+      const openAlgoOrders = await client.getOpenAlgoOrders(sym).catch(() => []);
+      let orderRes;
+      try {
+        orderRes = await closeRealPositionMarket(
+          client,
+          sym,
+          oppositeSide,
+          absAmt,
+          Array.isArray(openAlgoOrders) ? openAlgoOrders : [],
+          `ManualMarketClose:${source}`
+        );
+      } catch (closeErr) {
+        justClosedByBot.delete(sym);
+        log.error(`[AutoTrade] ⚡ [Manual Market Close (${source})] Lỗi đóng vị thế ${sym}: ${closeErr.message}`);
+        return { ok: false, error: `Không thể đóng Market ${sym}: ${closeErr.message}` };
+      }
+
+      // Dọn sạch toàn bộ trạng thái theo dõi lệnh trong RAM (activePositionsMap, activeOrdersMap, activeSymbols, reversal, pendingReversals...)
+      clearAllTrackingForSymbol(sym);
+
+      // Xác định giá khớp thực tế & PnL (ưu tiên avgPrice từ order/userTrades, fallback markPrice)
+      let closePrice = parseFloat(orderRes?.avgPrice || '0');
+      let realizedPnlFromTrades = null;
+      if (orderRes?.orderId && (!(closePrice > 0) || !Number.isFinite(closePrice))) {
+        try {
+          const fills = await client.getUserTrades(sym, 8);
+          const matched = (Array.isArray(fills) ? fills : []).filter(
+            tr => String(tr.orderId) === String(orderRes.orderId)
+          );
+          if (matched.length > 0) {
+            let totalQty = 0;
+            let totalQuote = 0;
+            let sumPnl = 0;
+            for (const tr of matched) {
+              const q = parseFloat(tr.qty || '0');
+              const px = parseFloat(tr.price || '0');
+              if (q > 0 && px > 0) {
+                totalQty += q;
+                totalQuote += q * px;
+              }
+              sumPnl += parseFloat(tr.realizedPnl || '0');
+            }
+            if (totalQty > 0) closePrice = totalQuote / totalQty;
+            realizedPnlFromTrades = sumPnl;
+          }
+        } catch (_) {}
+      }
+      if (!(closePrice > 0) || !Number.isFinite(closePrice)) {
+        closePrice = markPrice || entryPrice;
+      }
+
+      const rawPct = entryPrice > 0
+        ? (isLong ? ((closePrice - entryPrice) / entryPrice) * 100 : ((entryPrice - closePrice) / entryPrice) * 100)
+        : 0;
+      const roi = rawPct * leverageVal;
+      const pnlUsd = realizedPnlFromTrades != null
+        ? realizedPnlFromTrades
+        : (entryPrice > 0 && closePrice > 0 && closePrice !== markPrice
+          ? (isLong ? (closePrice - entryPrice) : (entryPrice - closePrice)) * absAmt
+          : unrealizedPnlUsd);
+
+      const holdingDurationMinutes = meta?.time ? (Date.now() - meta.time) / 60000 : 0;
+      const isWin = pnlUsd >= 0;
+
+      recordTradeExit({
+        tradeId: `${sym}-${meta?.orderId || orderRes?.orderId || 'manualClose'}`,
+        orderId: String(meta?.orderId || orderRes?.orderId || ''),
+        symbol: sym,
+        exitPrice: closePrice,
+        exitTimestamp: Date.now(),
+        exitType: 'MANUAL_CLOSE',
+        pnlPercent: roi,
+        pnlUsd,
+        holdingDurationMinutes,
+        isWin,
+      });
+      recordDirectionalTradeExit({
+        symbol: sym,
+        side: direction,
+        isWin,
+        exitType: 'MANUAL_CLOSE',
+        pnlUsd,
+        pnlPercent: roi,
+      });
+      recordRealTradeOutcome({
+        symbol: sym,
+        side: direction,
+        isWin,
+        exitType: 'MANUAL_CLOSE',
+        pnlUsd,
+        pnlPercent: roi,
+      });
+
+      const pnlSign = pnlUsd >= 0 ? '+' : '';
+      const roiSign = roi >= 0 ? '+' : '';
+      log.system(
+        `[AutoTrade] ⚡ [Manual Market Close (${source})] Đã đóng ${sym} (${direction} x${leverageVal}) qty=${absAmt} | ` +
+        `Entry $${entryPrice} ➔ $${closePrice} | PnL: ${pnlSign}$${pnlUsd.toFixed(2)} USDT (ROI ${roiSign}${roi.toFixed(2)}%)`
+      );
+
+      if (source !== 'telegram') {
+        const dirIcon = isLong ? '🟢 LONG' : '🔴 SHORT';
+        sendTelegram(
+          `⚡ <b>[ĐÓNG LỆNH MARKET — DASHBOARD]</b>\n` +
+          `━━━━━━━━━━━━━━━━\n` +
+          `• Coin: <b>#${sym} (${dirIcon} ×${leverageVal})</b>\n` +
+          `• Khối lượng: <code>${absAmt}</code>\n` +
+          `• Entry: <code>$${entryPrice}</code> ➔ Đóng: <code>$${closePrice}</code>\n` +
+          `• PnL ước tính: <b>${pnlSign}$${pnlUsd.toFixed(2)} USDT</b> (ROI <b>${roiSign}${roi.toFixed(2)}%</b>)\n` +
+          `• Trạng thái: <i>Đã hủy toàn bộ TP/SL còn lại & đóng vị thế Market (reduceOnly)</i>`
+        ).catch(() => {});
+      }
+
+      return {
+        ok: true,
+        symbol: sym,
+        direction,
+        qty: absAmt,
+        leverage: leverageVal,
+        entryPrice,
+        closePrice,
+        rawPct: parseFloat(rawPct.toFixed(2)),
+        roi: parseFloat(roi.toFixed(2)),
+        pnlUsd: parseFloat(pnlUsd.toFixed(2)),
+        orderId: orderRes?.orderId ? String(orderRes.orderId) : null,
+        alreadyClosed: Boolean(orderRes?.alreadyClosed),
+      };
+    } finally {
+      _manualCloseInFlight.delete(sym);
+    }
+  };
+  setClosePositionHandler(closePositionMarketHandler);
+  setTradeProviders({ closePosition: closePositionMarketHandler });
 
   // ── Khởi động Web Dashboard Express/Canvas Port 3369 (Phase 5) ──
   // Mặc định port 3369 để tránh xung đột với bot_new (port 3000) trên VPS
@@ -6143,20 +6342,24 @@ async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, ac
 async function closeRealPositionMarket(client, sym, oppositeSide, absAmt, openAlgoOrders = [], reasonLabel = 'CloseMarket') {
   justClosedByBot.add(sym);
 
-  // 1. Hủy ngay tất cả lệnh mở (TP/SL sàn) và lệnh Algo
-  client.cancelAllOpenOrders(sym).catch(() => { });
+  // 1. Hủy ngay tất cả lệnh mở (TP/SL sàn) và lệnh Algo trước khi đóng Market (tránh race TP/SL)
+  const cancelTasks = [client.cancelAllOpenOrders(sym).catch(() => { })];
   if (Array.isArray(openAlgoOrders)) {
     for (const algo of openAlgoOrders) {
-      client.cancelAlgoOrder(sym, algo.algoId || algo.orderId).catch(() => { });
+      cancelTasks.push(client.cancelAlgoOrder(sym, algo.algoId || algo.orderId).catch(() => { }));
     }
   }
+  await Promise.allSettled(cancelTasks);
 
   // 2. Bắn lệnh Market đóng vị thế với reduceOnly: true
+  let orderResult = null;
+  let alreadyClosed = false;
   try {
-    await client.placeMarket(sym, oppositeSide, absAmt, true);
+    orderResult = await client.placeMarket(sym, oppositeSide, absAmt, true);
   } catch (mErr) {
     const errCode = mErr.response?.data?.code || mErr.code;
-    if (errCode === -2022) {
+    if (errCode === -2022 || String(mErr?.message || '').includes('-2022')) {
+      alreadyClosed = true;
       log.system(`[AutoTrade] [${reasonLabel}] Vị thế ${sym} đã được sàn đóng trước đó (ReduceOnly). Hoàn tất thoát lệnh an toàn.`);
     } else {
       throw mErr;
@@ -6173,6 +6376,8 @@ async function closeRealPositionMarket(client, sym, oppositeSide, absAmt, openAl
   }
   lastActivePositions.delete(sym);
   partialClosedSymbols.delete(sym);
+
+  return orderResult ? { ...orderResult, alreadyClosed } : { alreadyClosed };
 }
 
 let isCheckingTrailingSL = false;

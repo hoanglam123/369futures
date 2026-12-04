@@ -928,6 +928,30 @@ function handleApi(req, res) {
       return true;
     }
 
+    if (urlPath === '/api/trades/close-market') {
+      readBodyJson(req).then(async (body) => {
+        const sym = String(body?.symbol || '').toUpperCase().replace(/USDT$/i, '').replace(/[^A-Z0-9]/g, '');
+        const id = body?.id != null && String(body.id).trim() !== '' ? String(body.id).trim() : null;
+        if (!sym && !id) {
+          return _sendJson(req, res, 400, { ok: false, error: 'Thiếu symbol hoặc id lệnh' });
+        }
+
+        const mod = tm();
+        if (!mod || typeof mod.closeTradeMarket !== 'function') {
+          return _sendJson(req, res, 503, { ok: false, error: 'TradeMonitor không khả dụng' });
+        }
+
+        const result = await mod.closeTradeMarket({ id, symbol: sym || null, source: 'dashboard' });
+        _cache.delete('live-trades');
+        _cache.delete('live-pnl');
+        if (result?.ok) {
+          try { broadcastWs('trades', await apiTrades()); } catch {}
+        }
+        _sendJson(req, res, result?.ok ? 200 : 400, result);
+      }).catch(handlePostErr);
+      return true;
+    }
+
     if (urlPath === '/api/shadow-trades/promote') {
       readBodyJson(req).then(async (body) => {
         const shadowId = body?.shadowId || body?.id;

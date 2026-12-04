@@ -436,7 +436,7 @@ function renderActiveTrades(active, pnlMap, tb) {
     }
     const actionCell = isPending
       ? `<td style="text-align:center"><button onclick="cancelLimitOrder('${esc(t.symbol)}','${esc(t.orderId || '')}',${Number(t.entryPrice)||0},'${esc(t.direction || '')}')" style="background:rgba(248,81,73,.15);color:var(--red);border:1px solid rgba(248,81,73,.4);padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600;white-space:nowrap" title="Hủy lệnh LIMIT chờ khớp này trên Binance">✕ Hủy Limit</button></td>`
-      : `<td style="text-align:center;color:var(--muted);font-size:11px">—</td>`;
+      : `<td style="text-align:center"><button onclick="closePositionMarket(this,'${esc(t.id)}','${esc(t.symbol)}','${esc(t.direction || '')}',${Number(t.entryPrice)||0},${Number(t.leverage)||0})" style="background:rgba(248,81,73,.18);color:var(--red);border:1px solid rgba(248,81,73,.5);padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600;white-space:nowrap" title="Đóng ngay vị thế này bằng lệnh MARKET (reduceOnly) và hủy toàn bộ TP/SL trên Binance">⚡ Đóng Market</button></td>`;
     return `<tr>
       <td><strong>${esc(t.symbol)}</strong>${pendingBadge}${confBadge}</td>
       <td>${sideBadge(t.direction)}</td>
@@ -462,6 +462,42 @@ async function cancelLimitOrder(sym, orderId, entryPrice, dir) {
     await loadAll();
   } else {
     alert('❌ Không thể hủy lệnh Limit: ' + (res?.error || 'Lỗi không xác định'));
+  }
+}
+
+async function closePositionMarket(btn, tradeId, sym, dir, entryPrice, lev) {
+  const lv = _cachedPnlMap[tradeId] || _cachedPnlMap[sym] || {};
+  const livePriceText = document.querySelector(`[data-price="${CSS.escape(String(tradeId))}"]`)?.textContent?.trim();
+  const livePnlText = document.querySelector(`[data-pnl="${CSS.escape(String(tradeId))}"]`)?.textContent?.trim();
+  const curPriceStr = (livePriceText && livePriceText !== '—') ? livePriceText : (lv.currentPrice ? fmtP(lv.currentPrice) : '—');
+  const pnlStr = (livePnlText && livePnlText !== '—') ? livePnlText : (lv.unrealizedPct != null ? fmt(lv.unrealizedPct, 2) : '—');
+  const levStr = lev ? ` (×${lev})` : '';
+  if (!confirm(
+    `⚡ ĐÓNG NGAY VỊ THẾ BẰNG LỆNH MARKET TRÊN BINANCE (BOT-H4)?\n\n` +
+    `• Coin: ${sym} ${dir}${levStr}\n` +
+    `• Entry: $${fmtP(entryPrice)} | Giá HT: $${curPriceStr}\n` +
+    `• PnL tạm tính (giá): ${pnlStr}\n\n` +
+    `Hành động này sẽ HỦY toàn bộ lệnh TP/SL đang treo của ${sym} và đóng ngay vị thế bằng lệnh MARKET (reduceOnly).`
+  )) return;
+  const prevHtml = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Đang đóng...'; }
+  try {
+    const res = await post('/api/trades/close-market', { symbol: sym });
+    if (res && res.ok) {
+      const pnlSign = (res.pnlUsd || 0) >= 0 ? '+' : '';
+      const roiSign = (res.roi || 0) >= 0 ? '+' : '';
+      const extra = res.alreadyClosed ? '\n(Vị thế đã được đóng trên sàn trước đó — đã dọn sạch lệnh dư)' : '';
+      alert(
+        `✅ Đã đóng MARKET ${res.symbol} (${res.direction}) thành công!${extra}\n` +
+        `• Giá đóng: $${fmtP(res.closePrice)}\n` +
+        `• PnL: ${pnlSign}$${Number(res.pnlUsd || 0).toFixed(2)} USDT (ROI ${roiSign}${Number(res.roi || 0).toFixed(2)}%)`
+      );
+      await loadAll();
+    } else {
+      alert('❌ Không thể đóng vị thế Market: ' + (res?.error || 'Lỗi không xác định'));
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = prevHtml || '⚡ Đóng Market'; }
   }
 }
 

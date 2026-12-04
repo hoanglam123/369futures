@@ -57,6 +57,10 @@ let _cancelLimitHandler = null;
 function setCancelLimitHandler(fn) {
   _cancelLimitHandler = typeof fn === 'function' ? fn : null;
 }
+let _closePositionHandler = null;
+function setClosePositionHandler(fn) {
+  _closePositionHandler = typeof fn === 'function' ? fn : null;
+}
 
 function broadcastWs(type, data) {
   if (!_wsClients.size) return;
@@ -1266,7 +1270,7 @@ function createDashboardServer() {
         }
       }
 
-      if (urlPath === '/api/trades/update' || urlPath === '/api/shadow-trades/promote') {
+      if (urlPath === '/api/trades/update' || urlPath === '/api/shadow-trades/promote' || urlPath === '/api/trades/cancel-limit' || urlPath === '/api/trades/close-market') {
         res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: 'Method Not Allowed — use POST' }));
         return;
@@ -1381,6 +1385,119 @@ function createDashboardServer() {
             result = { ok: true, symbol: sym, canceledOrderIds };
           }
           _cache.delete('live-trades');
+          if (result?.ok) {
+            try { broadcastWs('trades', await apiTrades()); } catch {}
+          }
+          res.writeHead(result?.ok ? 200 : 400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(err?.statusCode || 500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+        return;
+      }
+
+      if (urlPath === '/api/trades/close-market') {
+        try {
+          const body = await readBodyJson(req);
+          const sym = String(body?.symbol || '').toUpperCase().replace(/USDT$/i, '').replace(/[^A-Z0-9]/g, '');
+          if (!sym) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'Thiếu symbol' }));
+            return;
+          }
+          let result;
+          if (_closePositionHandler) {
+            result = await _closePositionHandler({ symbol: sym, source: 'dashboard' });
+          } else {
+            // Fallback khi dashboard chạy độc lập (không gắn autoTrade)
+            const client = getBinanceClient();
+            if (!client) {
+              res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'Chưa cấu hình Binance API Key cho bot-h4' }));
+              return;
+            }
+            if (typeof client.invalidatePositionCache === 'function') {
+              client.invalidatePositionCache();
+            }
+            const openPos = await client.getOpenPositions().catch(() => []);
+            const pos = (Array.isArray(openPos) ? openPos : []).find(
+              p => p.symbol === `${sym}USDT` && Math.abs(parseFloat(p.positionAmt || '0')) > 0
+            );
+            if (!pos) {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: `Không tìm thấy vị thế đang mở cho ${sym} trên Binance` }));
+              return;
+            }
+            const posAmt = parseFloat(pos.positionAmt);
+            const absAmt = Math.abs(posAmt);
+            const isLong = posAmt > 0;
+            const oppositeSide = isLong ? 'SELL' : 'BUY';
+            const entryPrice = parseFloat(pos.entryPrice || '0');
+            const markPrice = parseFloat(pos.markPrice || '0') || entryPrice;
+            const leverage = parseFloat(pos.leverage || '1') || 1;
+            const unrealizedPnlUsd = parseFloat(pos.unRealizedProfit || '0');
+
+            // Hủy toàn bộ lệnh TP/SL thường & Algo trước khi đóng Market
+            const openAlgos = await client.getOpenAlgoOrders(sym).catch(() => []);
+            await Promise.allSettled([
+              client.cancelAllOpenOrders(sym).catch(() => {}),
+              ...(Array.isArray(openAlgos) ? openAlgos : []).map(a =>
+                client.cancelAlgoOrder(sym, a.algoId || a.orderId).catch(() => {})
+              ),
+            ]);
+
+            let order = null;
+            let alreadyClosed = false;
+            try {
+              order = await client.placeMarket(sym, oppositeSide, absAmt, true);
+            } catch (mErr) {
+              const code = mErr?.response?.data?.code || mErr?.code;
+              if (code === -2022 || String(mErr?.message || '').includes('-2022')) {
+                alreadyClosed = true;
+              } else {
+                throw mErr;
+              }
+            }
+            if (typeof client.invalidatePositionCache === 'function') {
+              client.invalidatePositionCache();
+            }
+
+            // Dọn active_trades.json
+            const activeFile = path.join(DATA_DIR, 'active_trades.json');
+            const activeTrades = readJson('active_trades.json', {});
+            if (activeTrades[sym]) {
+              delete activeTrades[sym];
+              try { fs.writeFileSync(activeFile, JSON.stringify(activeTrades, null, 2), 'utf8'); } catch {}
+            }
+
+            const avgFill = parseFloat(order?.avgPrice || '0');
+            const closePrice = avgFill > 0 ? avgFill : markPrice;
+            const rawPct = entryPrice > 0
+              ? (isLong ? ((closePrice - entryPrice) / entryPrice) * 100 : ((entryPrice - closePrice) / entryPrice) * 100)
+              : 0;
+            const roi = rawPct * leverage;
+            const pnlUsd = avgFill > 0 && entryPrice > 0
+              ? (isLong ? (closePrice - entryPrice) : (entryPrice - closePrice)) * absAmt
+              : unrealizedPnlUsd;
+
+            result = {
+              ok: true,
+              symbol: sym,
+              direction: isLong ? 'LONG' : 'SHORT',
+              qty: absAmt,
+              leverage,
+              entryPrice,
+              closePrice,
+              rawPct: parseFloat(rawPct.toFixed(2)),
+              roi: parseFloat(roi.toFixed(2)),
+              pnlUsd: parseFloat(pnlUsd.toFixed(2)),
+              orderId: order?.orderId ? String(order.orderId) : null,
+              alreadyClosed,
+            };
+          }
+          _cache.delete('live-trades');
+          _cache.delete('live-pnl');
           if (result?.ok) {
             try { broadcastWs('trades', await apiTrades()); } catch {}
           }
@@ -1549,6 +1666,7 @@ module.exports = {
   broadcastWs,
   setPromoteShadowHandler,
   setCancelLimitHandler,
+  setClosePositionHandler,
   apiHealth,
   apiTrades,
   apiShadowTrades,

@@ -224,10 +224,10 @@ async function getPrices(symbols) {
   const symSet = new Set(symbols.map(s => s.toUpperCase()));
   const map = {};
 
-  // 1. Binance Futures mark price (ưu tiên)
+  // 1. Binance Futures mark price (ưu tiên — timeout 5000ms tránh fallback OKX oan khi Binance lag nhẹ 2-3s)
   try {
     const { data } = await axios.get('https://fapi.binance.com/fapi/v1/premiumIndex', {
-      headers: HEADERS, timeout: 2000,
+      headers: HEADERS, timeout: 5000,
     });
     for (const item of (Array.isArray(data) ? data : [data])) {
       const sym = item.symbol?.replace(/USDT$/, '');
@@ -1564,7 +1564,29 @@ async function syncManualPositions(source = 'internal') {
           }
         }
 
-        // Guard: WS có thể đã đóng lệnh trong lúc await getOrderStatus
+        // Bước 2b: Nếu markPrice đã giật ngược sau khi quét râu TP/SL (vd Fractal Trailing SL khớp rồi giá bật lại),
+        // truy vấn giá khớp đóng thực tế từ Binance userTrades TRƯỚC khi kết luận manual_close!
+        let closeDataPreFetched = null;
+        if (!hit) {
+          const sinceMsPre = trade.recommendedAt instanceof Date
+            ? trade.recommendedAt.getTime()
+            : new Date(trade.recommendedAt || Date.now()).getTime();
+          closeDataPreFetched = await binanceTrader.getRecentClosingTrades(
+            trade.symbol, trade.direction, sinceMsPre, trade.binanceQty
+          ).catch(e => {
+            log.warn(`syncManualPositions: getRecentClosingTrades thất bại ${trade.symbol}`, { error: e.message });
+            return null;
+          });
+          if (closeDataPreFetched && closeDataPreFetched.avgPrice > 0) {
+            const matchedHit = classifySyncCloseByFillPrice(trade, closeDataPreFetched.avgPrice);
+            if (matchedHit) {
+              hit = matchedHit;
+              closePrice = closeDataPreFetched.avgPrice;
+            }
+          }
+        }
+
+        // Guard: WS có thể đã đóng lệnh trong lúc await getOrderStatus / getRecentClosingTrades
         if (trade.status !== 'active') continue;
 
         const dirLabel = trade.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
@@ -1574,6 +1596,10 @@ async function syncManualPositions(source = 'internal') {
           trade.status   = hit === 'TP' ? 'tp_hit' : 'sl_hit';
           trade.closedAt = new Date();
           saveTrades();
+          // Dọn sạch lệnh đối ứng còn sót trên Binance (TP LIMIT nếu SL khớp, SL Algo nếu TP khớp)
+          if (binanceTrader.isEnabled()) {
+            await bracketManager.autoCleanOppositeOrder({ client: binanceTrader, sym: trade.symbol, filledType: hit, meta: trade }).catch(() => {});
+          }
           const { rawPct, netPct, feeImpactPct } = calcPnl(trade.entryPrice, closePrice, trade.direction, trade.leverage);
           const isProtectedExit = hit === 'SL' && (trade.slMovedToBreakeven || trade.fractalTrailingActive) && rawPct >= -0.05;
           const syncResult = isProtectedExit
@@ -1600,21 +1626,16 @@ async function syncManualPositions(source = 'internal') {
                 `<i>⚠️ Phát hiện qua sync định kỳ — WS event bị miss</i>`,
           ]).catch(() => {});
         } else {
-          // Bước 3: Manual close — query Binance userTrades để lấy giá đóng thực tế
+          // Bước 3: Manual close thật sự (giá đóng nằm ngoài vùng TP/SL hoặc không có closeData)
           trade.status   = 'manual_close';
           trade.closedAt = new Date();
           saveTrades();
-          log.warn(`syncManualPositions: manual_close ${trade.symbol} ${trade.direction} — query userTrades để xác định giá đóng`);
+          if (binanceTrader.isEnabled()) {
+            await bracketManager.autoCleanOppositeOrder({ client: binanceTrader, sym: trade.symbol, filledType: 'MANUAL', meta: trade }).catch(() => {});
+          }
+          log.warn(`syncManualPositions: manual_close ${trade.symbol} ${trade.direction} — giá đóng không khớp TP/SL`);
 
-          const sinceMs = trade.recommendedAt instanceof Date
-            ? trade.recommendedAt.getTime()
-            : new Date(trade.recommendedAt).getTime();
-          const closeData = await binanceTrader.getRecentClosingTrades(
-            trade.symbol, trade.direction, sinceMs, trade.binanceQty
-          ).catch(e => {
-            log.warn(`syncManualPositions: getRecentClosingTrades thất bại ${trade.symbol}`, { error: e.message });
-            return null;
-          });
+          const closeData = closeDataPreFetched;
 
           let manualClosePrice = null, manualRawPct = null, manualResult = null;
           if (closeData) {
@@ -2663,14 +2684,14 @@ async function runBacktest() {
  * Tự reconnect nếu mất kết nối và vẫn còn lệnh active.
  */
 function _doRebuildCombinedMpWs() {
-  const symbols = [..._combinedMpSymbols];
-  if (!symbols.length) return;
-
   if (_combinedMpWs) {
     const oldWs = _combinedMpWs;
     _combinedMpWs = null;
     try { oldWs.removeAllListeners(); oldWs.terminate(); } catch {}
   }
+
+  const symbols = [..._combinedMpSymbols];
+  if (!symbols.length) return;
 
   const streams = symbols.map(s => `${s.toLowerCase()}usdt@markPrice`).join('/');
   // Binance Futures public market streams dùng endpoint /market/stream (đồng bộ pp369/stream.js; /stream cũ mở im lặng không trả dữ liệu)
@@ -3030,6 +3051,8 @@ function initBinanceStream() {
     const manualTrade = activeTrades.find(t => {
       if (t.status !== 'active' || !t.entryFilled || !t.binanceEntryOrderId) return false;
       if (t.symbol !== symbol) return false;
+      // Bỏ qua nếu lệnh đang được đóng Market từ Dashboard / Telegram `/close` (tránh ghi nhận & báo Telegram trùng 2 lần)
+      if (_manualCloseInFlight.has(t.symbol) || t._closingMarket) return false;
       const closingSide = t.direction === 'LONG' ? 'SELL' : 'BUY';
       // Bỏ qua lệnh bồi thêm cùng chiều (scale-in) không phải reduceOnly
       if (!reduceOnly && side && side !== closingSide) return false;
@@ -3213,7 +3236,266 @@ async function removeActiveTrade(id) {
   return { ok: true, id: trade.id, symbol: trade.symbol };
 }
 
+const _manualCloseInFlight = new Set();
+
+/**
+ * Đóng 1 vị thế đang mở bằng lệnh MARKET (reduceOnly) và hủy toàn bộ TP/SL còn lại.
+ * Dùng chung cho nút "⚡ Đóng Market" trên Dashboard và lệnh Telegram `/close <COIN>`.
+ */
+async function closeTradeMarket({
+  id = null,
+  symbol = null,
+  source = 'dashboard',
+  silent = false,
+  trader = binanceTrader,
+  bracket = bracketManager,
+  tradesList = activeTrades,
+  skipSave = false,
+  skipRecord = false,
+} = {}) {
+  const cleanSym = symbol
+    ? String(symbol).toUpperCase().replace(/USDT$/i, '').replace(/[^A-Z0-9]/g, '')
+    : '';
+  const list = Array.isArray(tradesList) ? tradesList : activeTrades;
+  let trade = null;
+  if (id != null && String(id).trim() !== '') {
+    trade = list.find(t => t.status === 'active' && String(t.id) === String(id)) || null;
+  }
+  if (!trade && cleanSym) {
+    trade = list.find(t => t.status === 'active' && t.symbol === cleanSym) || null;
+  }
+
+  const targetSym = cleanSym || trade?.symbol || '';
+  if (!targetSym) {
+    return { ok: false, error: 'Thiếu symbol hoặc id lệnh cần đóng' };
+  }
+
+  if (_manualCloseInFlight.has(targetSym)) {
+    return { ok: false, error: `Đang xử lý đóng Market cho ${targetSym}, vui lòng chờ giây lát` };
+  }
+  _manualCloseInFlight.add(targetSym);
+  if (trade) trade._closingMarket = true;
+
+  try {
+    const traderEnabled = Boolean(trader && typeof trader.isEnabled === 'function' && trader.isEnabled());
+    let livePos = null;
+    if (traderEnabled && typeof trader.getPositionInfo === 'function') {
+      livePos = await trader.getPositionInfo(targetSym).catch(() => null);
+    }
+    const liveAmt = livePos && Number.isFinite(livePos.positionAmt) ? livePos.positionAmt : 0;
+    const hasLivePos = Math.abs(liveAmt) > 0;
+
+    // Không dùng Đóng Market cho lệnh LIMIT chưa khớp
+    if (trade && trade.entryFilled === false && !hasLivePos) {
+      return {
+        ok: false,
+        error: `${targetSym} đang ở trạng thái lệnh LIMIT chờ khớp — hãy dùng nút "✕ Hủy Limit" thay vì Đóng Market`,
+      };
+    }
+
+    if (!trade && !hasLivePos) {
+      return { ok: false, error: `Không tìm thấy vị thế đang mở cho ${targetSym}` };
+    }
+
+    const direction = hasLivePos ? (liveAmt > 0 ? 'LONG' : 'SHORT') : (trade?.direction || 'LONG');
+    const qty = hasLivePos ? Math.abs(liveAmt) : Number(trade?.binanceQty || 0);
+    const entryPrice = (hasLivePos && livePos.entryPrice > 0)
+      ? livePos.entryPrice
+      : Number(trade?.entryPrice || 0);
+    const leverage = Number(trade?.leverage || 0) || null;
+
+    let orderId = null;
+    let avgFillPrice = 0;
+    let alreadyClosed = false;
+
+    if (traderEnabled) {
+      // 1. Hủy toàn bộ lệnh TP LIMIT & SL Algo đang treo trước khi đóng Market (tránh kẹt reduceOnly / race)
+      const metaForClean = trade || { symbol: targetSym };
+      if (bracket && typeof bracket.autoCleanOppositeOrder === 'function') {
+        await bracket.autoCleanOppositeOrder({
+          client: trader,
+          sym: targetSym,
+          filledType: 'MANUAL',
+          meta: metaForClean,
+        }).catch(() => {});
+      }
+      if (typeof trader.getOpenOrders === 'function' && typeof trader.cancelOrderById === 'function') {
+        const openOrders = await trader.getOpenOrders(targetSym).catch(() => []);
+        for (const o of (Array.isArray(openOrders) ? openOrders : [])) {
+          if (o.reduceOnly || o.closePosition) {
+            await trader.cancelOrderById(targetSym, o.orderId).catch(() => {});
+          }
+        }
+      }
+
+      // 2. Đặt lệnh MARKET reduceOnly (hoặc ghi nhận đã đóng nếu positionAmt === 0 trên sàn)
+      if (livePos && !hasLivePos) {
+        alreadyClosed = true;
+      } else {
+        if (!(qty > 0)) {
+          return { ok: false, error: `Không xác định được khối lượng (qty) vị thế ${targetSym} trên Binance` };
+        }
+        const closeRes = await trader.placeMarketClose(
+          { symbol: targetSym, direction, binanceQty: qty },
+          { detailed: true }
+        );
+        if (!closeRes || closeRes.ok === false) {
+          return {
+            ok: false,
+            error: `Đóng Market ${targetSym} thất bại: ${closeRes?.error || 'Lỗi Binance API'}`,
+          };
+        }
+        orderId = closeRes.orderId || null;
+        avgFillPrice = Number(closeRes.avgPrice || 0);
+        alreadyClosed = Boolean(closeRes.alreadyClosed);
+      }
+    }
+
+    // 3. Xác định giá đóng chính xác nhất (order avgPrice -> userTrades -> live markPrice -> REST -> entry)
+    let closePrice = avgFillPrice > 0 ? avgFillPrice : 0;
+    if (!(closePrice > 0) && traderEnabled && typeof trader.getRecentClosingTrades === 'function') {
+      const sinceMs = Math.max(0, Date.now() - 120_000);
+      const recent = await trader.getRecentClosingTrades(targetSym, direction, sinceMs, qty || null).catch(() => null);
+      if (recent && recent.avgPrice > 0) {
+        closePrice = recent.avgPrice;
+      }
+    }
+    if (!(closePrice > 0) && _lastMarkPrices[targetSym] > 0) {
+      closePrice = _lastMarkPrices[targetSym];
+    }
+    if (!(closePrice > 0)) {
+      const prices = await getPrices([targetSym]).catch(() => ({}));
+      if (prices[targetSym] > 0) closePrice = prices[targetSym];
+    }
+    if (!(closePrice > 0)) {
+      closePrice = entryPrice;
+    }
+
+    const { rawPct, netPct, feeImpactPct } = (entryPrice > 0 && closePrice > 0)
+      ? calcPnl(entryPrice, closePrice, direction, leverage)
+      : { rawPct: 0, netPct: 0, feeImpactPct: 0 };
+    const pnlUsd = (entryPrice > 0 && closePrice > 0 && qty > 0)
+      ? (direction === 'LONG' ? (closePrice - entryPrice) : (entryPrice - closePrice)) * qty
+      : null;
+    const tradeResult = rawPct > 0.05 ? 'win' : rawPct < -0.05 ? 'loss' : 'breakeven';
+
+    // 4. Cập nhật trạng thái trade, dọn toàn bộ trạng thái theo dõi RAM/WS & lưu lịch sử
+    if (trade) {
+      trade.status = 'manual_close';
+      trade.isClosed = true;
+      trade.closedAt = new Date();
+      trade.closeReason = `manual_market_${source}`;
+      trade.closePrice = closePrice;
+      trade.binanceTpOrderId = null;
+      trade.binanceSlOrderId = null;
+      if (trade.pendingReversalEntry) delete trade.pendingReversalEntry;
+
+      _fillCheckMs.delete(trade.id);
+      _pendingReevalInFlight.delete(trade.id);
+      if (trade.binanceEntryOrderId) _slTpRecoveryAt.delete(String(trade.binanceEntryOrderId));
+      _slTpRecoveryAt.delete(`manual_tp_${trade.id}`);
+      try {
+        require('./bounceCancel').untrackLimit(targetSym, trade.targetLevel || trade.entryPrice);
+      } catch (_) {}
+
+      if (!skipSave) saveTrades();
+      if (!skipRecord) {
+        recordTradeResult({
+          trade,
+          exitReason: 'manual_close',
+          result: tradeResult,
+          closePrice,
+          pnlPct: rawPct,
+        });
+      }
+    }
+
+    // Hủy đăng ký Mark Price WebSocket & cache giá nếu không còn lệnh active nào cho symbol này
+    const stillHasActive = list.some(t => t.status === 'active' && t.symbol === targetSym);
+    if (!stillHasActive) {
+      _combinedMpSymbols.delete(targetSym);
+      delete _lastMarkPrices[targetSym];
+      if (!skipSave) {
+        clearTimeout(_combinedMpRebuildTimer);
+        _combinedMpRebuildTimer = setTimeout(_doRebuildCombinedMpWs, 200);
+      }
+    }
+
+    const rawSign = rawPct >= 0 ? '+' : '';
+    const netSign = netPct >= 0 ? '+' : '';
+    log.trade(`Manual Market Close (${source}): ${targetSym} ${direction} qty=${qty} @ ${fmtPrice(closePrice)}`, {
+      entryPrice,
+      closePrice,
+      rawPct: rawPct.toFixed(2),
+      netPct: netPct.toFixed(2),
+      pnlUsd: pnlUsd != null ? pnlUsd.toFixed(2) : null,
+      orderId,
+      alreadyClosed,
+    });
+
+    if (!silent && source !== 'telegram') {
+      const dirLabel = direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+      const levStr = leverage ? ` ⚡x${leverage}` : '';
+      const usdStr = pnlUsd != null ? ` (<b>${pnlUsd >= 0 ? '+' : ''}$${pnlUsd.toFixed(2)} USDT</b>)` : '';
+      sendMessages([
+        `⚡ <b>ĐÓNG LỆNH MARKET (${source.toUpperCase()}) — ${targetSym} ${dirLabel}${levStr}</b>\n` +
+        `━━━━━━━━━━━━━━━━\n` +
+        `💰 Entry:  <code>${fmtPrice(entryPrice)}</code>\n` +
+        `⚡ Đóng:   <code>${fmtPrice(closePrice)}</code>  <b>${rawSign}${rawPct.toFixed(2)}%</b>${usdStr}\n` +
+        (leverage ? `📊 Vốn thực: <b>${netSign}${netPct.toFixed(1)}%</b>  <i>(phí -${feeImpactPct.toFixed(2)}%)</i>\n` : '') +
+        `━━━━━━━━━━━━━━━━\n` +
+        `<i>${alreadyClosed ? 'Vị thế đã đóng trên sàn trước đó — đã dọn sạch lệnh dư.' : 'Đã hủy toàn bộ TP/SL & khớp đóng Market (reduceOnly).'}</i>`,
+      ]).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      id: trade?.id ?? null,
+      symbol: targetSym,
+      direction,
+      qty,
+      leverage,
+      entryPrice,
+      closePrice,
+      rawPct: parseFloat(rawPct.toFixed(2)),
+      netPct: parseFloat(netPct.toFixed(2)),
+      pnlUsd: pnlUsd != null ? parseFloat(pnlUsd.toFixed(2)) : null,
+      orderId,
+      alreadyClosed,
+    };
+  } finally {
+    if (trade) delete trade._closingMarket;
+    _manualCloseInFlight.delete(targetSym);
+  }
+}
+
 function forceSyncBrakeOverride() { _forceSyncBrake = true; }
+
+/**
+ * Đối chiếu giá khớp đóng thực tế từ Binance userTrades với mốc TP / SL hiện tại của lệnh
+ * để tránh gắn nhầm `manual_close` khi lệnh đóng bằng Fractal Trailing SL hoặc Hard SL rồi giá bật lại.
+ * @returns {'TP' | 'SL' | null}
+ */
+function classifySyncCloseByFillPrice(trade, fillPrice) {
+  if (!trade || typeof fillPrice !== 'number' || !isFinite(fillPrice) || fillPrice <= 0) return null;
+  const isLong = trade.direction === 'LONG';
+  const tp = typeof trade.targetPrice === 'number' && trade.targetPrice > 0 ? trade.targetPrice : null;
+  const sl = bracketManager.getTightestCurrentSl(trade, isLong) ||
+    (typeof trade.slPrice === 'number' && trade.slPrice > 0 ? trade.slPrice : null);
+
+  if (tp) {
+    if (isLong ? (fillPrice >= tp * 0.995) : (fillPrice <= tp * 1.005)) {
+      return 'TP';
+    }
+  }
+  if (sl) {
+    // Buffer ±0.5% phía có lợi (xử lý làm tròn tick) và toàn bộ phía trượt giá của STOP_MARKET SL
+    if (isLong ? (fillPrice <= sl * 1.005) : (fillPrice >= sl * 0.995)) {
+      return 'SL';
+    }
+  }
+  return null;
+}
 
 /**
  * Quản lý SL hợp nhất chuẩn bot-h4 (đã loại bỏ cơ chế TP1/TP2 cũ):
@@ -3692,4 +3974,4 @@ async function runPendingLimitReevalIfDue(trade, price, now = Date.now(), pendin
   }
 }
 
-module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue };
+module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, closeTradeMarket, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue, classifySyncCloseByFillPrice };

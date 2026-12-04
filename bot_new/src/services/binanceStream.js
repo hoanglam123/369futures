@@ -3,14 +3,15 @@
 /**
  * Binance Futures User Data Stream (WebSocket)
  *
- * Kết nối wss://fstream.binance.com/ws/<listenKey> để nhận event real-time:
+ * Kết nối wss://fstream.binance.com/private/ws/<listenKey> để nhận event real-time:
  *   ORDER_TRADE_UPDATE: khi order status thay đổi (FILLED, CANCELED, ...)
+ *   listenKeyExpired: tự động tái tạo listenKey & reconnect tức thì
  *
  * Flow:
  *   1. POST /fapi/v1/listenKey     → lấy listenKey
- *   2. Kết nối WebSocket
+ *   2. Kết nối WebSocket (/private/ws/<listenKey>)
  *   3. Keepalive PUT mỗi 30 phút  → giữ listenKey sống (hết hạn sau 60 phút)
- *   4. Auto-reconnect khi mất kết nối
+ *   4. Auto-reconnect khi mất kết nối, lỗi 400/-1125 hoặc listenKeyExpired
  */
 
 const WebSocket = require('ws');
@@ -19,7 +20,8 @@ const { log }   = require('./logger');
 const { isIpBanned } = require('./rateLimitGuard');
 
 const BASE_URL  = 'https://fapi.binance.com';
-const WS_URL    = 'wss://fstream.binance.com/ws';
+// Binance Futures USDS-M đã chuyển User Data Stream sang /private/ws/<listenKey> (đường dẫn cũ /ws/<listenKey> ngừng đẩy ORDER_TRADE_UPDATE)
+const WS_URL    = 'wss://fstream.binance.com/private/ws';
 const API_KEY   = process.env.BINANCE_API_KEY || '';
 
 const KEEPALIVE_INTERVAL_MS = 30 * 60 * 1000; // 30 phút (listenKey hết hạn sau 60 phút)
@@ -82,18 +84,33 @@ function handleMessage(raw) {
   try {
     // Giữ nguyên orderId / algoId 64-bit (>= 16 chữ số, vd ETH) dạng chuỗi để tránh mất 3 số cuối
     const safeRaw = typeof raw === 'string'
-      ? raw.replace(/"(i|si|aid|orderId|algoId)":\s*(\d{16,})/g, '"$1":"$2"')
+      ? raw.replace(/"(i|ai|si|aid|orderId|algoId)":\s*(\d{16,})/g, '"$1":"$2"')
       : raw;
-    msg = JSON.parse(safeRaw);
+    msg = typeof safeRaw === 'string' ? JSON.parse(safeRaw) : safeRaw;
   } catch { return; }
+  if (msg && msg.data && !msg.e) msg = msg.data;
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.e === 'listenKeyExpired') {
+    log.warn('Binance WS: nhận event listenKeyExpired — tái tạo listenKey & kết nối lại ngay');
+    _listenKey = null;
+    if (_ws) {
+      const oldWs = _ws;
+      _ws = null;
+      try { oldWs.removeAllListeners(); oldWs.terminate(); } catch {}
+    }
+    scheduleReconnect();
+    return;
+  }
 
   if (msg.e !== 'ORDER_TRADE_UPDATE') return;
 
   const o = msg.o;
+  if (!o) return;
   const orderId   = o.i != null ? String(o.i) : null;
   const symbol    = (o.s || '').replace(/USDT$/, '');
   const orderType = o.ot;
-  const rawAlgoId = o.si ?? o.aid ?? null;
+  const rawAlgoId = o.ai ?? o.si ?? o.aid ?? null;
   const algoId    = rawAlgoId != null ? String(rawAlgoId) : null;
 
   if (o.X === 'FILLED') {
@@ -193,12 +210,19 @@ function _ensureKeepaliveTimer() {
       log.system('[PP369] [BinanceStream] Keepalive listenKey thành công');
     } catch (e) {
       log.warn('Binance WS: keepalive thất bại', { error: e.message });
-      // HTTP 400 = listenKey đã hết hạn → lấy key mới + reconnect WS
-      const is400 = e.response?.status === 400 || String(e.message).includes('400');
-      if (is400) {
+      // HTTP 400 hoặc Binance -1125 = listenKey đã hết hạn → lấy key mới + reconnect WS
+      const isExpired = e.response?.status === 400 ||
+        e.response?.data?.code === -1125 ||
+        String(e.message).includes('400') ||
+        String(e.message).includes('-1125');
+      if (isExpired) {
         log.warn('Binance WS: listenKey hết hạn — khởi động lại WS để lấy key mới');
         _listenKey = null;
-        if (_ws) { _ws.terminate(); _ws = null; }
+        if (_ws) {
+          const oldWs = _ws;
+          _ws = null;
+          try { oldWs.removeAllListeners(); oldWs.terminate(); } catch {}
+        }
         scheduleReconnect();
       }
     }
@@ -235,4 +259,4 @@ function stopStream() {
   log.system('Binance WS: đã dừng');
 }
 
-module.exports = { startStream, stopStream, onEntryFill, onOrderCancel, isEnabled };
+module.exports = { startStream, stopStream, onEntryFill, onOrderCancel, isEnabled, handleMessage, WS_URL };

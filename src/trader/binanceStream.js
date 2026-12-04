@@ -3,15 +3,16 @@
 /**
  * Binance Futures User Data Stream (WebSocket) — Phase 4
  *
- * Kết nối wss://fstream.binance.com/ws/<listenKey> để nhận event real-time:
+ * Kết nối wss://fstream.binance.com/private/ws/<listenKey> để nhận event real-time:
  *   - ORDER_TRADE_UPDATE: Khi order status thay đổi (FILLED, CANCELED, PARTIALLY_FILLED, EXPIRED)
  *   - ACCOUNT_UPDATE: Cập nhật biến động số dư và vị thế thực tế
+ *   - listenKeyExpired: Tự động tái tạo listenKey & kết nối lại tức thì
  *
  * Vòng đời kết nối:
  *   1. POST /fapi/v1/listenKey     → Tạo listenKey
- *   2. Kết nối WebSocket
+ *   2. Kết nối WebSocket (/private/ws/<listenKey>)
  *   3. Keepalive PUT mỗi 30 phút   → Giữ listenKey sống (hết hạn sau 60 phút)
- *   4. Auto-reconnect sau 5s khi mất kết nối hoặc khi nhận mã lỗi 400
+ *   4. Auto-reconnect sau 5s khi mất kết nối, khi nhận mã lỗi 400/-1125 hoặc listenKeyExpired
  */
 
 const WebSocket = require('ws');
@@ -20,7 +21,8 @@ const { log }   = require('../pp369/_logger');
 const { isIpBanned } = require('./circuitBreaker');
 
 const BASE_URL  = 'https://fapi.binance.com';
-const WS_URL    = 'wss://fstream.binance.com/ws';
+// Binance Futures USDS-M đã chuyển User Data Stream sang /private/ws/<listenKey> (đường dẫn cũ /ws/<listenKey> ngừng đẩy ORDER_TRADE_UPDATE)
+const WS_URL    = 'wss://fstream.binance.com/private/ws';
 
 const KEEPALIVE_INTERVAL_MS = 30 * 60 * 1000; // 30 phút (listenKey hết hạn sau 60 phút)
 const RECONNECT_DELAY_MS    = 5_000;           // 5 giây cơ sở (exponential backoff tối đa 60s)
@@ -139,6 +141,21 @@ function handleMessage(raw) {
   try {
     msg = typeof raw === 'string' ? _safeJsonParseStream(raw) : raw;
   } catch {
+    return;
+  }
+  if (msg && msg.data && !msg.e) msg = msg.data;
+  if (!msg || typeof msg !== 'object') return;
+
+  // 0. Sự kiện listenKey hết hạn -> tái tạo listenKey & kết nối lại ngay lập tức
+  if (msg.e === 'listenKeyExpired') {
+    log.warn('[BinanceStream] Nhận event listenKeyExpired — tái tạo listenKey & kết nối lại ngay');
+    _listenKey = null;
+    if (_ws) {
+      const oldWs = _ws;
+      _ws = null;
+      try { oldWs.removeAllListeners(); oldWs.terminate(); } catch {}
+    }
+    scheduleReconnect();
     return;
   }
 
@@ -268,11 +285,18 @@ function _ensureKeepaliveTimer() {
       log.system('[BinanceStream] Keepalive listenKey thành công');
     } catch (e) {
       log.warn(`[BinanceStream] Keepalive thất bại: ${e.message}`);
-      const is400 = e.response?.status === 400 || String(e.message).includes('400');
-      if (is400) {
+      const isExpired = e.response?.status === 400 ||
+        e.response?.data?.code === -1125 ||
+        String(e.message).includes('400') ||
+        String(e.message).includes('-1125');
+      if (isExpired) {
         log.warn('[BinanceStream] listenKey đã hết hạn — khởi động lại WS để lấy key mới');
         _listenKey = null;
-        if (_ws) { _ws.terminate(); _ws = null; }
+        if (_ws) {
+          const oldWs = _ws;
+          _ws = null;
+          try { oldWs.removeAllListeners(); oldWs.terminate(); } catch {}
+        }
         scheduleReconnect();
       }
     }
@@ -348,4 +372,5 @@ module.exports = {
   createListenKey,
   refreshListenKey,
   clearCallbacks,
+  WS_URL,
 };

@@ -200,11 +200,28 @@ function _executePythonTraining() {
 }
 
 /**
+ * Hàm quyết định thống nhất điều kiện kích hoạt Auto-Retrain (dùng chung cho cả scheduler lẫn runRetrainCycle
+ * để loại bỏ hoàn toàn lệch điều kiện lúc 03:00 VN).
+ */
+function evaluateRetrainTrigger({ newSamples, hoursSinceLast, vnHour, minSamples = 20, datasetReset = false, force = false }) {
+  if (force) return { shouldTrain: true, reason: 'FORCE' };
+  if (newSamples >= minSamples) return { shouldTrain: true, reason: `SAMPLE_THRESHOLD (${newSamples} >= ${minSamples})` };
+  if (vnHour === 3 && newSamples >= 5 && hoursSinceLast >= 6) {
+    return { shouldTrain: true, reason: `DAILY_03H_VN (${newSamples} >= 5, ${hoursSinceLast.toFixed(1)}h since last)` };
+  }
+  if (hoursSinceLast >= 24 && (newSamples >= 5 || datasetReset)) {
+    return { shouldTrain: true, reason: `PERIODIC_24H (${hoursSinceLast.toFixed(1)}h, newSamples=${newSamples})` };
+  }
+  return { shouldTrain: false, reason: 'NOT_DUE' };
+}
+
+/**
  * Run a full retraining cycle
  *
  * @param {boolean} [force=false] - Force training even if threshold not reached
+ * @param {object} [opts={}] - Optional overrides ({ minNewSamples })
  */
-async function runRetrainCycle(force = false) {
+async function runRetrainCycle(force = false, opts = {}) {
   if (_isRetraining) {
     _logger.warn(`[AutoRetrain] Tiến trình huấn luyện trước đó đang chạy, bỏ qua yêu cầu này.`);
     return { status: 'ALREADY_RUNNING' };
@@ -224,15 +241,14 @@ async function runRetrainCycle(force = false) {
   }
 
   const newSamples = Math.max(0, currentSamples - (state.lastDatasetSampleCount || 0));
+  const now = new Date();
+  const vnHour = (now.getUTCHours() + 7) % 24;
+  const minSamples = opts.minNewSamples || 20;
 
-  // Conditions:
-  // 1. Force is true
-  // 2. newSamples >= 20
-  // 3. Time elapsed >= 24h AND (newSamples >= 5 OR datasetReset)
   const hoursSinceLast = (Date.now() - (state.lastRetrainTimestamp || 0)) / (3600 * 1000);
-  const shouldTrain = force || newSamples >= 20 || (hoursSinceLast >= 24 && (newSamples >= 5 || datasetReset));
+  const trigger = evaluateRetrainTrigger({ newSamples, hoursSinceLast, vnHour, minSamples, datasetReset, force });
 
-  if (!shouldTrain) {
+  if (!trigger.shouldTrain) {
     return {
       status: 'SKIPPED_NOT_ENOUGH_DATA',
       currentSamples,
@@ -332,11 +348,12 @@ function startPeriodicRetrain(options = {}) {
       const newSamples = Math.max(0, currentSamples - (state.lastDatasetSampleCount || 0));
       const hoursSinceLast = (Date.now() - (state.lastRetrainTimestamp || 0)) / (3600 * 1000);
 
-      _logger.info(`[AutoRetrain] 🔄 Kiểm tra chu kỳ tự học: ${newSamples} mẫu mới tích lũy (Real: ${breakdown.realCount}, Shadow: ${breakdown.shadowCount}) | Ngưỡng: ${minSamples} mẫu (hoặc >=5 mẫu lúc 03:00 VN - hiện tại: ${vnHour}h VN)`);
+      _logger.info(`[AutoRetrain] 🔄 Kiểm tra chu kỳ tự học: ${newSamples} mẫu mới tích lũy (Real: ${breakdown.realCount}, Shadow: ${breakdown.shadowCount}) | Ngưỡng: ${minSamples} mẫu (hoặc >=5 mẫu lúc 03:00 VN sau >=6h - hiện tại: ${vnHour}h VN)`);
 
-      if (newSamples >= minSamples || (vnHour === 3 && newSamples >= 5) || (hoursSinceLast >= 24 && (newSamples >= 10 || datasetReset))) {
-        _logger.system(`[AutoRetrain] 🎯 Đạt điều kiện kích hoạt tự học AI (newSamples=${newSamples} >= ${minSamples} hoặc định kỳ 24h). Bắt đầu huấn luyện...`);
-        await runRetrainCycle(false);
+      const trigger = evaluateRetrainTrigger({ newSamples, hoursSinceLast, vnHour, minSamples, datasetReset, force: false });
+      if (trigger.shouldTrain) {
+        _logger.system(`[AutoRetrain] 🎯 Đạt điều kiện kích hoạt tự học AI (${trigger.reason}). Bắt đầu huấn luyện...`);
+        await runRetrainCycle(false, { minNewSamples: minSamples });
       }
     } catch (err) {
       _logger.warn(`[AutoRetrain] Lỗi kiểm tra chu kỳ tự học: ${err.message}`);
@@ -384,5 +401,6 @@ module.exports = {
   stopPeriodicRetrain,
   getRetrainStatus,
   countDatasetSamples,
-  getDatasetBreakdown
+  getDatasetBreakdown,
+  evaluateRetrainTrigger
 };

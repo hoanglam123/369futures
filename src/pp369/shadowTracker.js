@@ -44,7 +44,34 @@ function loadActiveShadowPositions() {
   try {
     if (fs.existsSync(SHADOW_POSITIONS_FILE)) {
       const data = fs.readFileSync(SHADOW_POSITIONS_FILE, 'utf8');
-      activeShadowPositions = JSON.parse(data || '{}');
+      const parsed = JSON.parse(data || '{}');
+      // Tự động gộp/loại bỏ các bản ghi trùng cùng symbol + signal nếu tồn tại từ phiên bản cũ
+      const deduped = {};
+      const seenKey = new Map(); // `${sym}_${side}` -> shadowId
+      let removedDups = 0;
+      for (const [id, pos] of Object.entries(parsed || {})) {
+        if (!pos || !pos.symbol || !pos.signal) continue;
+        const key = `${String(pos.symbol).toUpperCase()}_${String(pos.signal).toUpperCase()}`;
+        const prevId = seenKey.get(key);
+        if (!prevId) {
+          seenKey.set(key, id);
+          deduped[id] = pos;
+        } else {
+          // Ưu tiên giữ lệnh đã khớp (ACTIVE / isFilled) thay vì PENDING_LIMIT trùng lặp
+          const prevPos = deduped[prevId];
+          if (!prevPos.isFilled && pos.isFilled) {
+            delete deduped[prevId];
+            seenKey.set(key, id);
+            deduped[id] = pos;
+          }
+          removedDups++;
+        }
+      }
+      activeShadowPositions = deduped;
+      if (removedDups > 0) {
+        saveActiveShadowPositions();
+        _logger.warn(`[Shadow PnL] 🧹 Đã tự động dọn ${removedDups} vị thế Shadow trùng lặp khi nạp ${SHADOW_POSITIONS_FILE}`);
+      }
       const count = Object.keys(activeShadowPositions).length;
       if (count > 0) {
         _logger.info(`Đã khôi phục ${count} vị thế Shadow PnL đang theo dõi từ ${SHADOW_POSITIONS_FILE}`);
@@ -109,10 +136,13 @@ function registerShadowTrade(sig, evalResult, options = {}) {
     return null;
   }
 
-  // 🛡️ DEDUPLICATION 1: Không tạo vị thế Shadow trùng lặp nếu vị thế trước đó của cùng coin/cùng chiều vẫn đang chạy (hoặc chưa quá 90 phút)
-  const existing = Object.values(activeShadowPositions).find(p => p.symbol === sym && p.signal === side);
-  if (existing && (Date.now() - existing.entryTimestamp) < 90 * 60 * 1000) {
-    return existing; // Don't duplicate active shadow position
+  // 🛡️ DEDUPLICATION 1: Tuyệt đối không tạo vị thế Shadow trùng lặp khi đã có vị thế cùng coin + cùng chiều đang hoạt động
+  // (Tránh lỗi cũ kiểm tra `< 90 phút` với .find() luôn trúng lệnh đầu tiên >90p gây nhân bản liên tục mỗi vòng quét)
+  const existing = Object.values(activeShadowPositions).find(
+    p => p && p.symbol === sym && p.signal === side && (p.status === 'ACTIVE' || p.status === 'PENDING_LIMIT' || !p.status)
+  );
+  if (existing) {
+    return existing; // Giữ nguyên vị thế đang theo dõi, không tạo trùng
   }
 
   // 🛡️ DEDUPLICATION 2: Tránh tạo lại vị thế bóng tối cho cùng coin/chiều vừa kết thúc trong 20 phút (chống lặp ảo)
