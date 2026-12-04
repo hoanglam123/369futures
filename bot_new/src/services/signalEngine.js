@@ -20,7 +20,7 @@ const { isDirectionLocked }       = require('./directionalCircuitBreaker');
 const { isSymbolInCooldown }      = require('./cooldownManager');
 const { isLevelBounceCooldown }   = require('./bounceCancel');
 const { checkBtcFlashStatus }     = require('./btcFlashGuard');
-const { recordOppositeBreadthSignal } = require('./btcWaveHarvest');
+const { recordOppositeBreadthSignal, checkWhipsawEntryFreeze } = require('./btcWaveHarvest');
 const { registerShadowTrade, isShadowPositionActive } = require('./shadowTracker');
 const { getMarkPrice, getPrices } = require('../pp369/stream');
 const { fetchH1Historical, fetchM15Recent } = require('./candleCache');
@@ -155,6 +155,15 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
   if (isSymbolInCooldown(symbol)) {
     log.system(`[AutoTrade] 🛑 [VETO Cooldown] ${symbol} ${direction}: Coin đang trong thời gian hồi chiêu sau SL`);
     if (!isReeval) registerShadowTrade(setup, 'SYMBOL_IN_SL_COOLDOWN');
+    return null;
+  }
+
+  // ─── CHỐT CHẶN 2B: WHIPSAW_STORM (BÃO QUÉT 2 ĐẦU BTC — ĐÓNG BĂNG MỞ LỆNH 2 CHIỀU) ───
+  const whipFreeze = checkWhipsawEntryFreeze(symbol);
+  if (whipFreeze.blocked) {
+    if (_shouldLogSignal(symbol, direction, 'WHIPSAW_FREEZE', 5 * 60_000)) {
+      log.system(`[AutoTrade] 🌪️ [WHIPSAW_STORM FREEZE] ${symbol} ${direction}: Đóng băng mở lệnh 2 chiều còn ${whipFreeze.remainingMin}p (${whipFreeze.reason})`);
+    }
     return null;
   }
 

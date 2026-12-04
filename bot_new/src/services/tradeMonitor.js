@@ -992,6 +992,7 @@ async function checkPendingAutoEntry(prices) {
     if (isDirectionLocked && isDirectionLocked(t.direction)?.isLocked) continue;
     if (isSymbolInCooldown && isSymbolInCooldown(t.symbol)?.inCooldown) continue;
     if (isLevelBounceCooldown && isLevelBounceCooldown(t.symbol, t.targetLevel || t.entryPrice)) continue;
+    if (btcWaveHarvest.checkWhipsawEntryFreeze(t.symbol)?.blocked) continue;
     if (flashStatus?.active) {
       if (isLong && flashStatus.isLongLocked) continue;
       if (!isLong && flashStatus.isShortLocked) continue;
@@ -3172,6 +3173,8 @@ function initBinanceStream() {
       t => t.status === 'active' && t.entryFilled && String(t.binanceTpOrderId) === String(orderId)
     );
     if (!trade) return;
+    // Bỏ qua khi chính bot đang chủ động hủy TP để đóng Market hoặc chốt từng phần (tránh báo giả "TP bị hủy thủ công")
+    if (_manualCloseInFlight.has(trade.symbol) || trade._closingMarket || trade._partialClosing) return;
     log.warn(`WS: TP order #${orderId} bị hủy thủ công (${symbol}) — sẽ thử đặt lại`);
     trade.binanceTpOrderId = null;
     // Xóa recovery cooldown để recovery có thể chạy lại ngay trên poll tiếp theo
@@ -3782,12 +3785,21 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
  */
 async function cancelPendingLimitsForFlash(directionToCancel, reason = 'BTC_FLASH_GUARD', opts = {}) {
   const dir = (directionToCancel || '').toUpperCase();
-  if (dir !== 'LONG' && dir !== 'SHORT') return { cancelled: [] };
+  if (dir !== 'LONG' && dir !== 'SHORT' && dir !== 'BOTH') return { cancelled: [] };
 
+  const exemptSet = opts.exemptSymbols
+    ? new Set(Array.from(opts.exemptSymbols, s => String(s).toUpperCase().replace(/USDT$/i, '')))
+    : null;
   const list = Array.isArray(opts.trades) ? opts.trades : activeTrades;
-  const pendingToCancel = list.filter(t =>
-    t && t.status === 'active' && t.entryFilled === false && t.direction === dir
-  );
+  const pendingToCancel = list.filter(t => {
+    if (!t || t.status !== 'active' || t.entryFilled !== false) return false;
+    if (dir !== 'BOTH' && t.direction !== dir) return false;
+    if (exemptSet) {
+      const cleanSym = String(t.symbol || '').toUpperCase().replace(/USDT$/i, '');
+      if (exemptSet.has(cleanSym)) return false;
+    }
+    return true;
+  });
   if (pendingToCancel.length === 0) return { cancelled: [] };
 
   const client = opts.client || (binanceTrader.isEnabled() ? binanceTrader : null);
@@ -3918,8 +3930,12 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
   const mode = opts.mode || evalResult.mode || btcWaveHarvest.getWaveReversalMode();
   if (mode === 'off') return { executed: false, reason: 'MODE_OFF' };
 
-  const threatenedSide = evalResult.threatenedSide; // 'SHORT' | 'LONG'
-  const isLong = threatenedSide === 'LONG';
+  const threatenedSide = evalResult.threatenedSide; // 'SHORT' | 'LONG' | 'BOTH'
+  const isWhipsaw = Boolean(evalResult.isWhipsawStorm || threatenedSide === 'BOTH');
+  const harvestThreshold = Number(evalResult.harvestProfitThresholdPct) || 45;
+  const minLockRatio = Number(evalResult.lockMinRatio) > 0 ? Number(evalResult.lockMinRatio) : 0.25;
+  const disableWeakCut = Boolean(evalResult.disableWeakCut);
+  const WHIPSAW_EXEMPT = new Set(['PAXG', 'XAU', 'XAG']);
   const list = Array.isArray(opts.tradesList) ? opts.tradesList : activeTrades;
   const trader = opts.trader || binanceTrader;
   const bracket = opts.bracket || bracketManager;
@@ -3928,12 +3944,14 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
   const retryDelayMs = opts.retryDelayMs ?? 1000;
   const notifyFn = typeof opts.sendMessagesFn === 'function' ? opts.sendMessagesFn : sendMessages;
 
-  // Khóa cooldown ngay trước khi await để chống chạy song song
-  btcWaveHarvest.markWaveReversalTriggered(threatenedSide, nowMs);
+  // Khóa cooldown ngay trước khi await để chống chạy song song (tăng attempt, chỉ chốt harvestExecutedAt nếu có hành động thật)
+  btcWaveHarvest.markWaveReversalTriggered(threatenedSide, nowMs, false);
 
   const summary = {
     executed: true,
     mode,
+    isWhipsawStorm: isWhipsaw,
+    disableWeakCut,
     threatenedSide,
     waveType: evalResult.waveType,
     canceledLimits: [],
@@ -3946,20 +3964,28 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
     errors: [],
   };
 
-  // 1. Hủy toàn bộ lệnh LIMIT chờ khớp cùng chiều bị đe dọa
+  // 1. Hủy toàn bộ lệnh LIMIT chờ khớp (cùng chiều bị đe dọa, hoặc CẢ 2 CHIỀU khi WHIPSAW_STORM)
   const cancelRes = await cancelPendingLimitsForFlash(
     threatenedSide,
-    `WAVE_REVERSAL (${evalResult.reversalReason})`,
+    `${isWhipsaw ? 'WHIPSAW_STORM' : 'WAVE_REVERSAL'} (${evalResult.reversalReason})`,
     {
       trades: list,
       client: traderEnabled ? trader : null,
       skipSave: Boolean(opts.skipSave),
       silent: true,
+      exemptSymbols: isWhipsaw ? WHIPSAW_EXEMPT : null,
     }
   );
   summary.canceledLimits = cancelRes?.cancelled || [];
 
-  const filledSide = list.filter(t => t && t.status === 'active' && t.entryFilled !== false && t.direction === threatenedSide);
+  const filledSide = list.filter(t => {
+    if (!t || t.status !== 'active' || t.entryFilled === false) return false;
+    if (threatenedSide === 'BOTH') {
+      const cleanSym = String(t.symbol || '').toUpperCase().replace(/USDT$/i, '');
+      return !WHIPSAW_EXEMPT.has(cleanSym);
+    }
+    return t.direction === threatenedSide;
+  });
 
   // 2. Chế độ close_all: Đóng toàn bộ vị thế chiều bị đe dọa
   if (mode === 'close_all') {
@@ -3967,7 +3993,7 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
       const res = await closeTradeMarket({
         id: trade.id,
         symbol: trade.symbol,
-        source: 'wave_reversal_close_all',
+        source: isWhipsaw ? 'whipsaw_storm_close_all' : 'wave_reversal_close_all',
         silent: true,
         trader,
         bracket,
@@ -3982,6 +4008,7 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
     // 3. Chế độ harvest (mặc định) & alert: Phân loại theo 3 nhóm A / B / C
     for (const trade of filledSide) {
       const sym = trade.symbol;
+      const isLong = trade.direction === 'LONG';
       const curPx = Number(priceMap[sym] || _lastMarkPrices[sym] || trade.lastPrice || 0);
       if (!(curPx > 0) || !(trade.entryPrice > 0) || !(trade.targetPrice > 0)) {
         summary.kept.push(`${sym} (thiếu giá hiện tại)`);
@@ -3996,8 +4023,8 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
       const currentSl = bracket.getTightestCurrentSl(trade, isLong);
       const hasExchangePos = Boolean(traderEnabled && (trade.binanceEntryOrderId || trade.binanceQty || trade.binanceSlOrderId));
 
-      // ── NHÓM A: Đang lãi tốt (>= 45% TP) ──
-      if (progressPct >= 45) {
+      // ── NHÓM A: Đang lãi tốt (>= 45% TP, hoặc >= 35% TP khi WHIPSAW_STORM) ──
+      if (progressPct >= harvestThreshold) {
         let didPartial = false;
         let didFullClose = false;
 
@@ -4049,7 +4076,7 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
             }
           } else {
             // Notional quá nhỏ không tách đôi 50% được theo minNotional:
-            // Kiểm tra có thể khóa SL >= +25% TP an toàn không; nếu giá đã giật quá sát không khóa nổi >= +20% TP thì đóng 100% bảo vệ lãi!
+            // Kiểm tra có thể khóa SL >= +20% TP an toàn không; nếu giá đã giật quá sát không khóa nổi >= +20% TP thì đóng 100% bảo vệ lãi!
             const minLockSl = isLong
               ? trade.entryPrice + totalTpDist * 0.20
               : trade.entryPrice - totalTpDist * 0.20;
@@ -4078,8 +4105,10 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
 
         if (didFullClose) continue;
 
-        // Siết SL cho phần vị thế còn lại (hoặc 100% ở mode alert / notional nhỏ): khóa tối thiểu +25% TP (hoặc +35% nếu đang >= 60% TP)
-        const lockRatio = progressPct >= 60 ? 0.35 : 0.25;
+        // Siết SL cho phần vị thế còn lại: sóng 1 chiều khóa +25%/+35% TP; WHIPSAW_STORM khóa +20%/+30% TP
+        const lockRatio = isWhipsaw
+          ? (progressPct >= 55 ? 0.30 : minLockRatio)
+          : (progressPct >= 60 ? 0.35 : minLockRatio);
         let targetSl = parseFloat((isLong
           ? trade.entryPrice + totalTpDist * lockRatio
           : trade.entryPrice - totalTpDist * lockRatio
@@ -4108,7 +4137,7 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
               sym,
               meta: trade,
               newTrailingSlPrice: targetSl,
-              label: 'WaveHarvest Lock',
+              label: isWhipsaw ? 'WhipsawStorm Lock' : 'WaveHarvest Lock',
               currentPrice: curPx,
               retryDelayMs,
             });
@@ -4136,8 +4165,8 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
         continue;
       }
 
-      // ── NHÓM B: Lãi vừa (15% - 45% TP, chưa chạm BE 50%) → Kéo SL về Breakeven ngay ──
-      if (progressPct >= 15 && progressPct < 45) {
+      // ── NHÓM B: Lãi vừa (15% - harvestThreshold TP) → Kéo SL về Breakeven ngay ──
+      if (progressPct >= 15 && progressPct < harvestThreshold) {
         const beSl = parseFloat((isLong ? trade.entryPrice * 1.0014 : trade.entryPrice * 0.9986).toFixed(decimals));
         const beBetter = currentSl == null ? true : (isLong ? beSl > currentSl : beSl < currentSl);
         const beSafe = isLong ? (curPx > beSl * 1.0015) : (curPx < beSl * 0.9985);
@@ -4169,14 +4198,17 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
       }
 
       // ── NHÓM C: Đang âm (< 0%, vào muộn cuối sóng) ──
-      if (progressPct < 0 && mode === 'harvest') {
+      // 🛡️ WHIPSAW_STORM (disableWeakCut=true): TUYỆT ĐỐI TẮT cắt sớm lệnh âm để không bị chém lỗ 2 đầu!
+      if (progressPct < 0 && mode === 'harvest' && !disableWeakCut) {
         const hasBetaRisk = filledSide.length >= 2 || evalResult.waveSeverity === 'SEVERE';
         const totalSlDist = trade.slPrice ? Math.abs(trade.entryPrice - trade.slPrice) : 0;
         const lossRatioOfSl = totalSlDist > 0 ? (Math.abs(currentGainDist) / totalSlDist) : 0;
+        const rawLossPct = trade.entryPrice > 0 ? (Math.abs(currentGainDist) / trade.entryPrice) * 100 : 0;
+        const minWeakCutLossPct = parseFloat(process.env.WAVE_WEAK_CUT_MIN_LOSS_PCT || '1.2');
 
-        if (hasBetaRisk && lossRatioOfSl < 0.65) {
+        if (hasBetaRisk && rawLossPct >= minWeakCutLossPct && lossRatioOfSl < 0.65) {
           const coinM15 = opts.coinM15Map?.[sym] || await fetchM15Recent(sym, 16).catch(() => []);
-          const struct = btcWaveHarvest.checkCoinM15StructureBroken(coinM15, trade.direction, trade.entryPrice);
+          const struct = btcWaveHarvest.checkCoinM15StructureBroken(coinM15, trade.direction, trade.entryPrice, curPx);
           if (struct.broken) {
             const cutRes = await closeTradeMarket({
               id: trade.id,
@@ -4198,7 +4230,11 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
         }
       }
 
-      summary.kept.push(`${sym} (${progressPct.toFixed(0)}% TP — giữ nguyên SL)`);
+      if (isWhipsaw && progressPct < 0 && disableWeakCut) {
+        summary.kept.push(`${sym} ${trade.direction} (${progressPct.toFixed(0)}% TP — giữ Hard SL, tắt cắt sớm bão 2 đầu)`);
+      } else {
+        summary.kept.push(`${sym} (${progressPct.toFixed(0)}% TP — giữ nguyên SL)`);
+      }
     }
   }
 
@@ -4207,19 +4243,26 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
   const totalActions = summary.canceledLimits.length + summary.harvestedPartial.length +
     summary.closedFull.length + summary.tightenedSl.length + summary.movedToBe.length + summary.cutWeak.length;
 
-  log.trade(`[WaveHarvest] 🌊 Kích hoạt Tầng 2 (${mode}) bảo vệ chiều ${threatenedSide}: ` +
+  if (totalActions > 0 || isWhipsaw) {
+    btcWaveHarvest.markWaveReversalTriggered(threatenedSide, nowMs, true);
+  }
+
+  log.trade(`[WaveHarvest] ${isWhipsaw ? '🌪️ Kích hoạt WHIPSAW_STORM (Bão quét 2 đầu)' : `🌊 Kích hoạt Tầng 2 (${mode}) bảo vệ chiều ${threatenedSide}`}: ` +
     `harvest50=${summary.harvestedPartial.length}, closeFull=${summary.closedFull.length}, ` +
     `tightSL=${summary.tightenedSl.length}, moveBE=${summary.movedToBe.length}, ` +
     `cutWeak=${summary.cutWeak.length}, cancelLim=${summary.canceledLimits.length}, kept=${summary.kept.length}`);
 
-  if (!opts.silent && totalActions > 0) {
-    const dirIcon = threatenedSide === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+  if (!opts.silent && (totalActions > 0 || (isWhipsaw && filledSide.length > 0))) {
+    const dirIcon = isWhipsaw ? '🌪️ CẢ 2 CHIỀU' : (threatenedSide === 'LONG' ? '🟢 LONG' : '🔴 SHORT');
+    const headerTitle = isWhipsaw
+      ? `🌪️🛡️ <b>BÃO QUÉT 2 ĐẦU BTC (WHIPSAW_STORM) — CHẾ ĐỘ TRÚ ẨN</b>`
+      : `🌊⚡ <b>THU HOẠCH SÓNG LỚN BTC (${mode.toUpperCase()}) — BẢO VỆ CHIỀU ${dirIcon}</b>`;
     const lines = [
-      `🌊⚡ <b>THU HOẠCH SÓNG LỚN BTC (${mode.toUpperCase()}) — BẢO VỆ CHIỀU ${dirIcon}</b>`,
+      headerTitle,
       `━━━━━━━━━━━━━━━━`,
       `• <b>Sóng gốc:</b> ${evalResult.waveReason}`,
-      `• <b>Đảo chiều BTC:</b> ${evalResult.reversalReason}`,
-      `• <b>Đồng thuận TT:</b> ${evalResult.breadthReason}`,
+      `• <b>Diễn biến BTC:</b> ${evalResult.reversalReason}`,
+      `• <b>Chế độ:</b> ${evalResult.breadthReason}`,
       `━━━━━━━━━━━━━━━━`,
     ];
     if (summary.harvestedPartial.length) lines.push(`💰 <b>Chốt 50% + Khóa SL:</b> ${summary.harvestedPartial.join(' | ')}`);
@@ -4231,7 +4274,11 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
     if (summary.kept.length)             lines.push(`👁️ <b>Giữ nguyên SL:</b> ${summary.kept.join(', ')}`);
     if (mode === 'alert' || summary.kept.length > 0 || summary.harvestedPartial.length > 0) {
       lines.push(`━━━━━━━━━━━━━━━━`);
-      lines.push(`<i>💡 Muốn đóng sạch toàn bộ chiều ${threatenedSide}: nhắn <code>/closeall ${threatenedSide.toLowerCase()}</code></i>`);
+      if (isWhipsaw) {
+        lines.push(`<i>🛡️ Đã khóa mở lệnh mới 2 chiều 30p (tự mở sớm sau 15p nếu 2 nến M15 hạ nhiệt) &amp; TẮT cắt sớm lệnh âm để tránh bị chém 2 đầu.</i>`);
+      } else {
+        lines.push(`<i>💡 Muốn đóng sạch toàn bộ chiều ${threatenedSide}: nhắn <code>/closeall ${threatenedSide.toLowerCase()}</code></i>`);
+      }
     }
     notifyFn([lines.join('\n')]).catch(() => {});
   }
@@ -4252,7 +4299,9 @@ async function checkAndRunBigBtcWaveHarvest(opts = {}) {
     return { triggered: false, reason: 'IN_FLIGHT' };
   }
   const list = Array.isArray(opts.tradesList) ? opts.tradesList : activeTrades;
-  if (!list.some(t => t && t.status === 'active')) {
+  const hasActiveTrades = list.some(t => t && t.status === 'active');
+  const whipsawActive = btcWaveHarvest.isWhipsawStormActive(opts.nowMs || Date.now()).active;
+  if (!hasActiveTrades && !whipsawActive) {
     return { triggered: false, reason: 'NO_ACTIVE_TRADES' };
   }
 
@@ -4261,7 +4310,13 @@ async function checkAndRunBigBtcWaveHarvest(opts = {}) {
     const nowMs = opts.nowMs || Date.now();
     let btcM15 = opts.btcM15Candles || null;
     if (!btcM15 && !isIpBanned()) {
-      const stale = !_cachedWaveBtcM15 || (nowMs - _lastWaveBtcFetchAt >= WAVE_BTC_FETCH_TTL_MS);
+      const lastLive = Array.isArray(_cachedWaveBtcM15) && _cachedWaveBtcM15.length > 0
+        ? _cachedWaveBtcM15[_cachedWaveBtcM15.length - 1]
+        : null;
+      const lastLiveOpenTime = Number(lastLive?.openTime || lastLive?.t || 0);
+      // Bắt buộc làm mới ngay khi vượt qua ranh giới nến 15 phút (tránh dùng nến đóng cũ từ chu kỳ trước như case 14:31)
+      const crossedBarBoundary = lastLiveOpenTime > 1e12 && nowMs >= (lastLiveOpenTime + 15 * 60_000);
+      const stale = !_cachedWaveBtcM15 || crossedBarBoundary || (nowMs - _lastWaveBtcFetchAt >= WAVE_BTC_FETCH_TTL_MS);
       if (stale || opts.forceBtcFetch) {
         const fetched = await fetchM15Recent('BTC', 25).catch(() => null);
         if (Array.isArray(fetched) && fetched.length >= 10) {

@@ -34,6 +34,9 @@ const REVERSAL_VOL_MULT      = parseFloat(process.env.BTC_REVERSAL_VOL_MULT || '
 const BREADTH_MIN_COINS      = parseInt(process.env.WAVE_BREADTH_MIN_COINS || '3', 10);
 const BREADTH_WINDOW_MS      = parseInt(process.env.WAVE_BREADTH_WINDOW_MIN || '20', 10) * 60_000;
 const REVERSAL_COOLDOWN_MS   = parseInt(process.env.WAVE_REVERSAL_COOLDOWN_MIN || '20', 10) * 60_000;
+const WHIPSAW_PAIR_WINDOW_MS = parseInt(process.env.BTC_WHIPSAW_PAIR_MIN || '45', 10) * 60_000;
+const WHIPSAW_LOCK_MS        = parseInt(process.env.BTC_WHIPSAW_LOCK_MIN || '30', 10) * 60_000;
+const WHIPSAW_EXEMPT_SYMBOLS = new Set(['PAXG', 'XAU', 'XAG']);
 const MIN_NOTIONAL_SAFE_USDT = 5.5;
 
 function getWaveReversalMode() {
@@ -49,6 +52,9 @@ let _bigWaves = {
   BIG_PUMP: null,
 };
 
+// Trạng thái Bão Quét 2 Đầu (WHIPSAW_STORM: BTC vừa Pump vừa Dump mạnh trong <= 45 phút)
+let _whipsawStorm = null; // { triggeredAt, expiresAt, reason, harvestExecutedAt }
+
 // Bộ đếm Market Breadth ngược chiều: direction -> Map(symbol -> { score, rrRatio, ts })
 const _breadthSignals = {
   LONG:  new Map(),
@@ -63,6 +69,7 @@ const _lastReversalTriggeredAt = {
 
 function resetWaveState() {
   _bigWaves = { BIG_DUMP: null, BIG_PUMP: null };
+  _whipsawStorm = null;
   _breadthSignals.LONG.clear();
   _breadthSignals.SHORT.clear();
   _lastReversalTriggeredAt.LONG = 0;
@@ -75,6 +82,69 @@ function _pruneExpiredWaves(nowMs = Date.now()) {
       _bigWaves[key] = null;
     }
   }
+  if (_whipsawStorm && nowMs > _whipsawStorm.expiresAt) {
+    log.system(`[WaveHarvest] 🌤️ Bão quét 2 đầu BTC (WHIPSAW_STORM) đã hết thời gian khóa — Mở khóa mở lệnh mới bình thường.`);
+    _whipsawStorm = null;
+  }
+}
+
+/**
+ * Tự động nhận diện Bão Quét 2 Đầu (WHIPSAW_STORM):
+ * Khi CẢ BIG_PUMP VÀ BIG_DUMP cùng kích hoạt trong vòng <= 45 phút (vd 13:42 BIG_PUMP + 13:49 BIG_DUMP).
+ */
+function _checkAndActivateWhipsawStorm(nowMs = Date.now()) {
+  _pruneExpiredWaves(nowMs);
+  const dump = _bigWaves.BIG_DUMP;
+  const pump = _bigWaves.BIG_PUMP;
+  if (!dump || !pump) return _whipsawStorm;
+
+  const gapMs = Math.abs(dump.triggeredAt - pump.triggeredAt);
+  if (gapMs > WHIPSAW_PAIR_WINDOW_MS) return _whipsawStorm;
+
+  const gapMin = Math.round(gapMs / 60_000);
+  const reason = `BTC quét 2 đầu trong ${gapMin}p (Pump +${pump.movePct || 0}% & Dump -${dump.movePct || 0}%)`;
+  const isNew = !_whipsawStorm;
+
+  if (isNew) {
+    _whipsawStorm = {
+      triggeredAt: nowMs,
+      expiresAt: nowMs + WHIPSAW_LOCK_MS,
+      reason,
+      gapMin,
+      harvestExecutedAt: null,
+    };
+    log.warn(`[WaveHarvest] 🌪️ PHÁT HIỆN BÃO QUÉT 2 ĐẦU (WHIPSAW_STORM): ${reason} — Đóng băng mở lệnh mới CẢ 2 CHIỀU ${Math.round(WHIPSAW_LOCK_MS / 60_000)}p, thu hoạch lãi nhanh & TẮT cắt sớm lệnh âm!`);
+  } else {
+    _whipsawStorm.expiresAt = Math.max(_whipsawStorm.expiresAt, nowMs + WHIPSAW_LOCK_MS);
+    _whipsawStorm.reason = reason;
+  }
+  return _whipsawStorm;
+}
+
+function isWhipsawStormActive(nowMs = Date.now()) {
+  _pruneExpiredWaves(nowMs);
+  if (!_whipsawStorm) return { active: false, remainingMins: 0, reason: '' };
+  return {
+    active: true,
+    triggeredAt: _whipsawStorm.triggeredAt,
+    expiresAt: _whipsawStorm.expiresAt,
+    remainingMins: Math.max(1, Math.ceil((_whipsawStorm.expiresAt - nowMs) / 60_000)),
+    reason: _whipsawStorm.reason,
+    harvestExecutedAt: _whipsawStorm.harvestExecutedAt || null,
+  };
+}
+
+function checkWhipsawEntryFreeze(symbol = null, nowMs = Date.now()) {
+  if (getWaveReversalMode() === 'off') return { blocked: false };
+  const sym = symbol ? String(symbol).toUpperCase().replace(/USDT$/i, '') : '';
+  if (sym && WHIPSAW_EXEMPT_SYMBOLS.has(sym)) return { blocked: false, exempt: true };
+  const st = isWhipsawStormActive(nowMs);
+  if (!st.active) return { blocked: false };
+  return {
+    blocked: true,
+    remainingMins: st.remainingMins,
+    reason: `WHIPSAW_STORM (${st.reason}) — đóng băng mở lệnh mới cả 2 chiều còn ${st.remainingMins}p`,
+  };
 }
 
 function _pruneBreadth(nowMs = Date.now()) {
@@ -105,20 +175,29 @@ function recordBtcFlashEvent(evt, nowMs = Date.now()) {
       _bigWaves.BIG_PUMP.counterFlashReason = reason;
       _bigWaves.BIG_PUMP.counterFlashSeverity = evt.severity || 'MODERATE';
     }
+    const prev = _bigWaves.BIG_DUMP;
+    const newSev = evt.severity || 'MODERATE';
+    const isNew = !prev;
+    const isUpgrade = Boolean(prev && prev.severity !== 'SEVERE' && newSev === 'SEVERE');
     _bigWaves.BIG_DUMP = {
       waveType: 'BIG_DUMP',
-      triggeredAt: nowMs,
+      triggeredAt: prev?.triggeredAt || nowMs,
       expiresAt: nowMs + BIG_WAVE_WINDOW_MS,
-      movePct: Math.max(movePct, _bigWaves.BIG_DUMP?.movePct || 0),
-      volRatio: null,
-      source: `BTC_FLASH_${evt.severity || 'MODERATE'}`,
+      movePct: Math.max(movePct, prev?.movePct || 0),
+      volRatio: prev?.volRatio || null,
+      source: prev?.source || `BTC_FLASH_${newSev}`,
       reason,
-      severity: evt.severity || 'MODERATE',
-      counterFlashAt: null,
-      counterFlashReason: null,
-      counterFlashSeverity: null,
+      severity: isUpgrade ? 'SEVERE' : (prev?.severity === 'SEVERE' ? 'SEVERE' : newSev),
+      counterFlashAt: prev?.counterFlashAt || null,
+      counterFlashReason: prev?.counterFlashReason || null,
+      counterFlashSeverity: prev?.counterFlashSeverity || null,
+      harvestExecutedAt: prev?.harvestExecutedAt || null,
+      harvestAttempts: prev?.harvestAttempts || 0,
     };
-    log.system(`[WaveHarvest] 🌊 Ghi nhận SÓNG LỚN BTC (BIG_DUMP qua ${evt.severity || 'MODERATE'} Flash): kích hoạt lớp bảo vệ 3 tầng cho SHORT trong ${Math.round(BIG_WAVE_WINDOW_MS / 60000)}p`);
+    if (isNew || isUpgrade) {
+      log.system(`[WaveHarvest] 🌊 Ghi nhận SÓNG LỚN BTC (BIG_DUMP qua ${_bigWaves.BIG_DUMP.severity} Flash): kích hoạt lớp bảo vệ 3 tầng cho SHORT trong ${Math.round(BIG_WAVE_WINDOW_MS / 60000)}p`);
+    }
+    _checkAndActivateWhipsawStorm(nowMs);
     return _bigWaves.BIG_DUMP;
   }
 
@@ -129,20 +208,29 @@ function recordBtcFlashEvent(evt, nowMs = Date.now()) {
       _bigWaves.BIG_DUMP.counterFlashReason = reason;
       _bigWaves.BIG_DUMP.counterFlashSeverity = evt.severity || 'MODERATE';
     }
+    const prev = _bigWaves.BIG_PUMP;
+    const newSev = evt.severity || 'MODERATE';
+    const isNew = !prev;
+    const isUpgrade = Boolean(prev && prev.severity !== 'SEVERE' && newSev === 'SEVERE');
     _bigWaves.BIG_PUMP = {
       waveType: 'BIG_PUMP',
-      triggeredAt: nowMs,
+      triggeredAt: prev?.triggeredAt || nowMs,
       expiresAt: nowMs + BIG_WAVE_WINDOW_MS,
-      movePct: Math.max(movePct, _bigWaves.BIG_PUMP?.movePct || 0),
-      volRatio: null,
-      source: `BTC_FLASH_${evt.severity || 'MODERATE'}`,
+      movePct: Math.max(movePct, prev?.movePct || 0),
+      volRatio: prev?.volRatio || null,
+      source: prev?.source || `BTC_FLASH_${newSev}`,
       reason,
-      severity: evt.severity || 'MODERATE',
-      counterFlashAt: null,
-      counterFlashReason: null,
-      counterFlashSeverity: null,
+      severity: isUpgrade ? 'SEVERE' : (prev?.severity === 'SEVERE' ? 'SEVERE' : newSev),
+      counterFlashAt: prev?.counterFlashAt || null,
+      counterFlashReason: prev?.counterFlashReason || null,
+      counterFlashSeverity: prev?.counterFlashSeverity || null,
+      harvestExecutedAt: prev?.harvestExecutedAt || null,
+      harvestAttempts: prev?.harvestAttempts || 0,
     };
-    log.system(`[WaveHarvest] 🌊 Ghi nhận SÓNG LỚN BTC (BIG_PUMP qua ${evt.severity || 'MODERATE'} Flash): kích hoạt lớp bảo vệ 3 tầng cho LONG trong ${Math.round(BIG_WAVE_WINDOW_MS / 60000)}p`);
+    if (isNew || isUpgrade) {
+      log.system(`[WaveHarvest] 🌊 Ghi nhận SÓNG LỚN BTC (BIG_PUMP qua ${_bigWaves.BIG_PUMP.severity} Flash): kích hoạt lớp bảo vệ 3 tầng cho LONG trong ${Math.round(BIG_WAVE_WINDOW_MS / 60000)}p`);
+    }
+    _checkAndActivateWhipsawStorm(nowMs);
     return _bigWaves.BIG_PUMP;
   }
 
@@ -215,6 +303,8 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
         counterFlashAt: prev?.counterFlashAt || null,
         counterFlashReason: prev?.counterFlashReason || null,
         counterFlashSeverity: prev?.counterFlashSeverity || null,
+        harvestExecutedAt: prev?.harvestExecutedAt || null,
+        harvestAttempts: prev?.harvestAttempts || 0,
       };
       if (isNew) {
         log.system(`[WaveHarvest] 🌊 Phát hiện SÓNG LỚN BTC (BIG_DUMP 2H): ${_bigWaves.BIG_DUMP.reason}`);
@@ -237,10 +327,28 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
         counterFlashAt: prev?.counterFlashAt || null,
         counterFlashReason: prev?.counterFlashReason || null,
         counterFlashSeverity: prev?.counterFlashSeverity || null,
+        harvestExecutedAt: prev?.harvestExecutedAt || null,
+        harvestAttempts: prev?.harvestAttempts || 0,
       };
       if (isNew) {
         log.system(`[WaveHarvest] 🌊 Phát hiện SÓNG LỚN BTC (BIG_PUMP 2H): ${_bigWaves.BIG_PUMP.reason}`);
       }
+    }
+  }
+
+  _checkAndActivateWhipsawStorm(nowMs);
+
+  // Tự giải phóng sớm WHIPSAW_STORM nếu đã qua >= 15p và 2 nến M15 đóng gần nhất đều hạ nhiệt ổn định (range < 0.60% & vol < 1.3x)
+  if (_whipsawStorm && (nowMs - _whipsawStorm.triggeredAt) >= 15 * 60_000 && btcM15Candles.length >= 4) {
+    const c1 = btcM15Candles[btcM15Candles.length - 2];
+    const c2 = btcM15Candles[btcM15Candles.length - 3];
+    const r1 = c1?.low > 0 ? ((c1.high - c1.low) / c1.low) * 100 : 99;
+    const r2 = c2?.low > 0 ? ((c2.high - c2.low) / c2.low) * 100 : 99;
+    const v1 = avgVol > 0 ? (Number(c1?.volume || 0) / avgVol) : 99;
+    const v2 = avgVol > 0 ? (Number(c2?.volume || 0) / avgVol) : 99;
+    if (r1 < 0.60 && r2 < 0.60 && v1 < 1.3 && v2 < 1.3) {
+      log.system(`[WaveHarvest] 🌤️ 2 nến M15 BTC đã hạ nhiệt (Range ${r2.toFixed(2)}% / ${r1.toFixed(2)}%, Vol ${v2.toFixed(1)}x / ${v1.toFixed(1)}x) → Mở khóa sớm WHIPSAW_STORM!`);
+      _whipsawStorm = null;
     }
   }
 
@@ -317,9 +425,10 @@ function getOppositeBreadth(direction, nowMs = Date.now()) {
 
 /**
  * Gate 1A: Phân tích nến M15 ĐÃ ĐÓNG CỬA của BTC để xác nhận rút chân / đảo chiều thật.
- * Chống báo động giả do râu 1 phút chưa đóng nến.
+ * - Bắt buộc nến M15 đóng cửa SAU thời điểm waveTriggeredAt (chống lấy nến cũ trước khi sóng xả/bơm nổ ra!)
+ * - Kiểm tra nến M15 đang chạy không được đi ngược lại hướng đảo chiều (chống cắt LONG khi BTC đang hồi xanh, hoặc cắt SHORT khi BTC đang cắm đầu).
  */
-function detectBtcM15Reversal(btcM15Candles, waveType) {
+function detectBtcM15Reversal(btcM15Candles, waveType, opts = {}) {
   if (!Array.isArray(btcM15Candles) || btcM15Candles.length < 10) {
     return { confirmed: false, reason: 'INSUFFICIENT_CANDLES' };
   }
@@ -329,6 +438,18 @@ function detectBtcM15Reversal(btcM15Candles, waveType) {
   const live   = btcM15Candles[btcM15Candles.length - 1]; // Nến M15 đang chạy (lấy giá hiện tại)
   const curPrice = Number(live?.close || closed?.close || 0);
   if (!(curPrice > 0) || !closed || !prev) return { confirmed: false, reason: 'INVALID_CANDLE' };
+
+  // 🛡️ CHỐNG LẤY NẾN CŨ TRƯỚC SÓNG (Case 13:49:41 JTO SHORT):
+  // Nếu sóng lớn bắt nguồn từ BTC Flash (có mốc triggeredAt mới), nến M15 xác nhận đảo chiều BẮT BUỘC phải đóng cửa SAU waveTriggeredAt!
+  const waveTriggeredAt = Number(opts.waveTriggeredAt || 0);
+  const waveSource = String(opts.waveSource || '');
+  const closedOpenTime = Number(closed.openTime || closed.t || 0);
+  if (waveTriggeredAt > 0 && closedOpenTime > 1e12 && waveSource.startsWith('BTC_FLASH')) {
+    const closedCloseTime = closedOpenTime + 15 * 60_000;
+    if (closedCloseTime <= waveTriggeredAt) {
+      return { confirmed: false, reason: 'CLOSED_CANDLE_PRE_WAVE' };
+    }
+  }
 
   const volSample = btcM15Candles.slice(-Math.min(22, btcM15Candles.length), -2);
   const avgVol = volSample.reduce((s, c) => s + (Number(c.volume) || 0), 0) / Math.max(1, volSample.length);
@@ -345,10 +466,17 @@ function detectBtcM15Reversal(btcM15Candles, waveType) {
   const high  = Number(closed.high);
   const low   = Number(closed.low);
   const bodyPct = open > 0 ? (Math.abs(close - open) / open) * 100 : 0;
+  const liveOpen = Number(live?.open || 0);
+  const liveBodyPct = liveOpen > 0 ? ((curPrice - liveOpen) / liveOpen) * 100 : 0;
 
   const recent2h = btcM15Candles.slice(-9);
 
   if (waveType === 'BIG_DUMP') {
+    // Chặn đảo chiều tăng giả khi nến M15 đang chạy thực tế ĐANG RƠI mạnh hoặc đục thủng đáy nến đóng cửa
+    if (liveBodyPct <= -0.35 || curPrice < low) {
+      return { confirmed: false, reason: `LIVE_STILL_DUMPING (${liveBodyPct.toFixed(2)}%)` };
+    }
+
     const localLow = Math.min(...recent2h.map(c => Number(c.low || Infinity)));
     const bounceFromLowPct = localLow > 0 && isFinite(localLow)
       ? ((curPrice - localLow) / localLow) * 100
@@ -386,6 +514,11 @@ function detectBtcM15Reversal(btcM15Candles, waveType) {
   }
 
   if (waveType === 'BIG_PUMP') {
+    // Chặn đảo chiều giảm giả khi nến M15 đang chạy ĐANG HỒI XANH mạnh hoặc vượt lại đỉnh nến đóng cửa (case 14:31)
+    if (liveBodyPct >= 0.35 || curPrice > high) {
+      return { confirmed: false, reason: `LIVE_RECOVERING_UP (+${liveBodyPct.toFixed(2)}%)` };
+    }
+
     const localHigh = Math.max(...recent2h.map(c => Number(c.high || 0)));
     const pullbackFromHighPct = localHigh > 0
       ? ((localHigh - curPrice) / localHigh) * 100
@@ -427,15 +560,17 @@ function detectBtcM15Reversal(btcM15Candles, waveType) {
 
 /**
  * Kiểm tra cấu trúc nến M15 của riêng 1 mã Altcoin (dùng cho Nhóm C — lệnh đang âm).
- * Chỉ trả true nếu nến M15 ĐÃ ĐÓNG CỬA phá qua Entry ngược chiều vị thế VÀ phá qua EMA7 M15.
+ * Chỉ trả true nếu nến M15 ĐÃ ĐÓNG CỬA phá qua Entry & EMA7 M15 VÀ giá hiện tại vẫn nằm phía bất lợi (chưa hồi ngược lại).
  */
-function checkCoinM15StructureBroken(coinM15Candles, tradeDirection, entryPrice) {
+function checkCoinM15StructureBroken(coinM15Candles, tradeDirection, entryPrice, currentPrice = null) {
   if (!Array.isArray(coinM15Candles) || coinM15Candles.length < 8 || !(entryPrice > 0)) {
     return { broken: false, reason: 'NO_DATA' };
   }
   const closed = coinM15Candles[coinM15Candles.length - 2];
+  const live   = coinM15Candles[coinM15Candles.length - 1];
   if (!closed) return { broken: false, reason: 'NO_CLOSED_CANDLE' };
   const closePx = Number(closed.close || 0);
+  const curPx = Number(currentPrice || live?.close || closePx);
   if (!(closePx > 0)) return { broken: false, reason: 'INVALID_CLOSE' };
 
   const closes = coinM15Candles.slice(-15, -1).map(c => Number(c.close || 0)).filter(v => v > 0);
@@ -444,12 +579,12 @@ function checkCoinM15StructureBroken(coinM15Candles, tradeDirection, entryPrice)
 
   const isLong = String(tradeDirection || '').toUpperCase() === 'LONG';
   if (!isLong) {
-    // SHORT bị gãy cấu trúc khi nến M15 đóng cửa trên cả Entry lẫn EMA7 M15
-    const broken = closePx > entryPrice && closePx > ema7;
+    // SHORT bị gãy cấu trúc khi nến M15 đóng trên cả Entry lẫn EMA7 VÀ giá hiện tại chưa tụt lại dưới mức đóng đó
+    const broken = closePx > entryPrice && closePx > ema7 && curPx >= closePx * 0.998;
     return { broken, closePx, ema7, reason: broken ? `M15 đóng $${closePx} > Entry & EMA7 ($${ema7.toFixed(4)})` : 'INTACT' };
   }
-  // LONG bị gãy cấu trúc khi nến M15 đóng cửa dưới cả Entry lẫn EMA7 M15
-  const broken = closePx < entryPrice && closePx < ema7;
+  // LONG bị gãy cấu trúc khi nến M15 đóng dưới cả Entry lẫn EMA7 VÀ giá hiện tại chưa hồi vượt lại trên mức đóng đó
+  const broken = closePx < entryPrice && closePx < ema7 && curPx <= closePx * 1.002;
   return { broken, closePx, ema7, reason: broken ? `M15 đóng $${closePx} < Entry & EMA7 ($${ema7.toFixed(4)})` : 'INTACT' };
 }
 
@@ -505,16 +640,60 @@ function evaluateWaveReversal({ activeTrades = [], priceMap = {}, btcM15Candles 
   _pruneExpiredWaves(nowMs);
   _pruneBreadth(nowMs);
 
+  // 🌪️ ƯU TIÊN CAO NHẤT: CHẾ ĐỘ BÃO QUÉT 2 ĐẦU (WHIPSAW_STORM — BTC vừa Pump vừa Dump <= 45p)
+  // - Đóng băng mở lệnh mới cả 2 chiều (qua checkWhipsawEntryFreeze)
+  // - Hủy hết Entry LIMIT chờ cả 2 chiều, thu hoạch nhanh lệnh đang lãi >= 35% TP, kéo BE lệnh >= 15% TP
+  // - TUYỆT ĐỐI TẮT cắt sớm lệnh âm (disableWeakCut = true) để không bị chém lỗ 2 đầu!
+  if (_whipsawStorm) {
+    if (_whipsawStorm.harvestExecutedAt) {
+      return { triggered: false, reason: 'WHIPSAW_STORM_ALREADY_HARVESTED' };
+    }
+    const anyActive = (activeTrades || []).filter(t => t && t.status === 'active');
+    if (anyActive.length === 0) {
+      return { triggered: false, reason: 'WHIPSAW_NO_ACTIVE_TRADES' };
+    }
+    return {
+      triggered: true,
+      isWhipsawStorm: true,
+      disableWeakCut: true,
+      harvestProfitThresholdPct: 35,
+      lockMinRatio: 0.20,
+      mode,
+      waveType: 'WHIPSAW_STORM',
+      threatenedSide: 'BOTH',
+      oppositeSide: 'BOTH',
+      waveReason: _whipsawStorm.reason,
+      waveSeverity: 'SEVERE',
+      reversalReason: `BTC quét thanh khoản 2 đầu trong <= ${Math.round(WHIPSAW_PAIR_WINDOW_MS / 60_000)} phút`,
+      breadthReason: `Đóng băng mở lệnh mới 2 chiều ${Math.round(WHIPSAW_LOCK_MS / 60_000)}p | Hút lãi nhanh >= 35% TP | TẮT cắt sớm lệnh âm`,
+      breadthCount: 0,
+      breadthSymbols: [],
+      mfePulledBack: 0,
+      mfeProfitable: 0,
+    };
+  }
+
   const candidates = [
     { waveType: 'BIG_DUMP', threatenedSide: 'SHORT', oppositeSide: 'LONG',  wave: _bigWaves.BIG_DUMP },
     { waveType: 'BIG_PUMP', threatenedSide: 'LONG',  oppositeSide: 'SHORT', wave: _bigWaves.BIG_PUMP },
-  ];
+  ].sort((a, b) => {
+    // Ưu tiên xét sóng CŨ đang bị counterFlash bẻ gãy trước (vd BIG_PUMP vừa bị FLASH_DUMP phá!)
+    const aHasCf = Boolean(a.wave?.counterFlashAt && (nowMs - a.wave.counterFlashAt) <= 18 * 60_000) ? 1 : 0;
+    const bHasCf = Boolean(b.wave?.counterFlashAt && (nowMs - b.wave.counterFlashAt) <= 18 * 60_000) ? 1 : 0;
+    return bHasCf - aHasCf;
+  });
 
   let lastSkipReason = 'NO_BIG_BTC_WAVE';
 
   for (const c of candidates) {
     // Gate 0A: BẮT BUỘC có Sóng Lớn BTC đang hiệu lực (<= 2h)
     if (!c.wave) continue;
+
+    // Gate 0A-2 (Single-Shot): 1 Sóng Lớn BTC chỉ chạy WaveHarvest thành công ĐÚNG 1 LẦN (hoặc tối đa 2 lần thử nếu lần 1 chưa có hành động nào)
+    if (c.wave.harvestExecutedAt || (c.wave.harvestAttempts || 0) >= 2) {
+      lastSkipReason = `ALREADY_HARVESTED_${c.threatenedSide}`;
+      continue;
+    }
 
     // Gate 0B: Cooldown 20 phút cho cùng chiều
     if (nowMs - (_lastReversalTriggeredAt[c.threatenedSide] || 0) < REVERSAL_COOLDOWN_MS) {
@@ -529,15 +708,16 @@ function evaluateWaveReversal({ activeTrades = [], priceMap = {}, btcM15Candles 
       continue;
     }
 
-    // Gate 1: Xác nhận BTC rút chân / hồi mạnh (1A: M15 Rejection Candle HOẶC 1B: Counter-Flash sau sóng lớn)
+    // Gate 1: Xác nhận BTC rút chân / hồi mạnh (1A: M15 Rejection Candle SAU waveTriggeredAt HOẶC 1B: Counter-Flash <= 18p)
     const hasCounterFlash = Boolean(
       c.wave.counterFlashAt &&
       c.wave.counterFlashAt >= c.wave.triggeredAt &&
-      (nowMs - c.wave.counterFlashAt) <= 30 * 60_000
+      (nowMs - c.wave.counterFlashAt) <= 18 * 60_000
     );
-    const m15Rev = Array.isArray(btcM15Candles)
-      ? detectBtcM15Reversal(btcM15Candles, c.waveType)
-      : { confirmed: false, reason: 'NO_BTC_M15_DATA' };
+    const isFreshFlashWave = String(c.wave.source || '').startsWith('BTC_FLASH') && (nowMs - c.wave.triggeredAt) < 3 * 60_000;
+    const m15Rev = (Array.isArray(btcM15Candles) && !isFreshFlashWave)
+      ? detectBtcM15Reversal(btcM15Candles, c.waveType, { waveTriggeredAt: c.wave.triggeredAt, waveSource: c.wave.source })
+      : { confirmed: false, reason: isFreshFlashWave ? 'FRESH_WAVE_WAIT_M15' : 'NO_BTC_M15_DATA' };
 
     if (!hasCounterFlash && !m15Rev.confirmed) {
       lastSkipReason = `NO_BTC_REVERSAL (${m15Rev.reason})`;
@@ -604,10 +784,25 @@ function evaluateWaveReversal({ activeTrades = [], priceMap = {}, btcM15Candles 
   return { triggered: false, reason: lastSkipReason };
 }
 
-function markWaveReversalTriggered(threatenedSide, nowMs = Date.now()) {
+function markWaveReversalTriggered(threatenedSide, nowMs = Date.now(), didTakeAction = true) {
   const side = String(threatenedSide || '').toUpperCase();
+  if (side === 'BOTH') {
+    _lastReversalTriggeredAt.LONG = nowMs;
+    _lastReversalTriggeredAt.SHORT = nowMs;
+    if (_whipsawStorm) {
+      _whipsawStorm.harvestExecutedAt = nowMs;
+    }
+    return;
+  }
   if (side === 'LONG' || side === 'SHORT') {
     _lastReversalTriggeredAt[side] = nowMs;
+    const waveKey = side === 'SHORT' ? 'BIG_DUMP' : 'BIG_PUMP';
+    if (_bigWaves[waveKey]) {
+      _bigWaves[waveKey].harvestAttempts = (_bigWaves[waveKey].harvestAttempts || 0) + 1;
+      if (didTakeAction) {
+        _bigWaves[waveKey].harvestExecutedAt = nowMs;
+      }
+    }
   }
 }
 
@@ -616,6 +811,7 @@ function getWaveHarvestStatus(nowMs = Date.now()) {
   _pruneBreadth(nowMs);
   return {
     mode: getWaveReversalMode(),
+    whipsawStorm: isWhipsawStormActive(nowMs),
     bigWaves: getActiveBigWaves(nowMs),
     breadth: {
       LONG:  getOppositeBreadth('LONG', nowMs),
@@ -635,6 +831,8 @@ module.exports = {
   getActiveBigWaves,
   isBigBtcWaveActive,
   isTradeRidingBigBtcWave,
+  isWhipsawStormActive,
+  checkWhipsawEntryFreeze,
   recordOppositeBreadthSignal,
   getOppositeBreadth,
   detectBtcM15Reversal,
@@ -648,4 +846,6 @@ module.exports = {
   BIG_WAVE_VOL_MULT,
   BIG_WAVE_WINDOW_MS,
   BREADTH_MIN_COINS,
+  WHIPSAW_PAIR_WINDOW_MS,
+  WHIPSAW_LOCK_MS,
 };

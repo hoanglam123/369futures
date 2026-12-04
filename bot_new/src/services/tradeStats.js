@@ -175,26 +175,34 @@ function recordTradeResult({ trade, exitReason, result, closePrice, pnlPct }) {
 
   // ─── Tích hợp Phase 4: Directional Circuit Breaker & Cooldown Manager ───
   try {
+    // Lệnh cắt phòng thủ chủ động (WaveHarvest weak cut) hoặc người dùng tự đóng tay từ Dashboard/Telegram
+    // vẫn ghi đủ PnL/Winrate vào stats & history nhưng KHÔNG đếm thành Full SL làm nổ Circuit Breaker khóa cả chiều!
+    const isDefensiveManualCut =
+      exitReason === 'manual_close' &&
+      /^manual_market_(wave_reversal|dashboard|telegram)/i.test(String(trade?.closeReason || ''));
+
     // Lệnh đóng hòa vốn / có lãi sau khi dời SL về BE (như XRP +1.00% net) KHÔNG tính là lệnh thua SL
     const isRealLoss = result === 'loss' && (pnlPct == null || pnlPct < 0);
     const isProfitOrBE = result === 'win' || result === 'breakeven' || (pnlPct != null && pnlPct >= 0);
 
-    const dirCB = require('./directionalCircuitBreaker');
-    if (dirCB && typeof dirCB.recordDirectionalTradeExit === 'function') {
-      dirCB.recordDirectionalTradeExit({
-        symbol: trade.symbol,
-        side: trade.direction,
-        isWin: isProfitOrBE,
-        exitType: isRealLoss ? 'SL' : (exitReason === 'tp' ? 'TP' : 'BE'),
-        pnlPercent: pnlPct ?? 0,
-        pnlUsd: (pnlPct ?? 0) * 0.5
-      });
-    }
+    if (!isDefensiveManualCut) {
+      const dirCB = require('./directionalCircuitBreaker');
+      if (dirCB && typeof dirCB.recordDirectionalTradeExit === 'function') {
+        dirCB.recordDirectionalTradeExit({
+          symbol: trade.symbol,
+          side: trade.direction,
+          isWin: isProfitOrBE,
+          exitType: isRealLoss ? 'SL' : (exitReason === 'tp' ? 'TP' : 'BE'),
+          pnlPercent: pnlPct ?? 0,
+          pnlUsd: (pnlPct ?? 0) * 0.5
+        });
+      }
 
-    if (isRealLoss) {
-      const cdMgr = require('./cooldownManager');
-      if (cdMgr && typeof cdMgr.addSymbolToCooldown === 'function') {
-        cdMgr.addSymbolToCooldown(trade.symbol, 6.0, `SL_EXIT: ${exitReason}`);
+      if (isRealLoss) {
+        const cdMgr = require('./cooldownManager');
+        if (cdMgr && typeof cdMgr.addSymbolToCooldown === 'function') {
+          cdMgr.addSymbolToCooldown(trade.symbol, 6.0, `SL_EXIT: ${exitReason}`);
+        }
       }
     }
   } catch (err) {
