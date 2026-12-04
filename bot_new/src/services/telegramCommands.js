@@ -18,7 +18,7 @@
 
 const axios = require('axios');
 const { sendMessage, sendMessages } = require('./telegram');
-const { getActiveTrades, checkActiveTrades, sendActiveTradesSummary, runBacktest, syncManualPositions, forceSyncBrakeOverride, closeTradeMarket } = require('./tradeMonitor');
+const { getActiveTrades, checkActiveTrades, sendActiveTradesSummary, runBacktest, syncManualPositions, forceSyncBrakeOverride, closeTradeMarket, closeTradesByDirection } = require('./tradeMonitor');
 const { buildDetailedReport } = require('./tradeStats');
 const { getFundingRates, getNextFundingInfo } = require('../collectors/fundingRates');
 const { buildFundingSection } = require('../formatters/message');
@@ -236,11 +236,52 @@ async function handleClose(args, chatId) {
   return res || { ok: false, error: 'UNKNOWN_ERROR' };
 }
 
+async function handleCloseAll(args, chatId) {
+  const allowedChatId = String(process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (!allowedChatId || String(chatId || '').trim() !== allowedChatId) {
+    log.warn(`[TelegramCommands] 🚫 Từ chối lệnh /closeall từ chat_id không hợp lệ: ${chatId || 'unknown'}`);
+    return { ok: false, error: 'UNAUTHORIZED_CHAT' };
+  }
+
+  const rawDir = String(args || '').trim().split(/\s+/)[0] || '';
+  const dir = rawDir.toUpperCase();
+  if (dir !== 'LONG' && dir !== 'SHORT') {
+    await sendMessage(
+      `⚠️ <b>Vui lòng chỉ định rõ chiều cần đóng</b>\n` +
+      `Cú pháp: <code>/closeall short</code> hoặc <code>/closeall long</code>\n` +
+      `<i>(Sẽ hủy hết lệnh LIMIT chờ và đóng Market toàn bộ vị thế mở của chiều đó)</i>`,
+      {},
+      chatId
+    );
+    return { ok: false, error: 'INVALID_DIRECTION' };
+  }
+
+  await sendMessage(`⏳ <b>Đang đóng Market toàn bộ chiều ${dir} &amp; hủy Limit chờ...</b>`, {}, chatId);
+  const res = await closeTradesByDirection(dir, { source: 'telegram' });
+  const dirIcon = dir === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+  const lines = [
+    `${res.ok ? '✅' : '⚠️'} <b>ĐÓNG TOÀN BỘ CHIỀU ${dirIcon} (BOT-NEW)</b>`,
+    DIVIDER,
+    `• Vị thế đã đóng Market: <b>${res.closedCount}</b>`,
+    `• Lệnh Limit chờ đã hủy: <b>${res.canceledLimitsCount}</b>`,
+  ];
+  if (res.closed?.length) {
+    lines.push(`• Chi tiết: ${res.closed.map(c => `<b>${c.symbol}</b> (${c.rawPct >= 0 ? '+' : ''}${c.rawPct}%)`).join(', ')}`);
+  }
+  if (res.errors?.length) {
+    lines.push(`• Lỗi: <code>${res.errors.join('; ').slice(0, 300)}</code>`);
+  }
+  lines.push(DIVIDER);
+  await sendMessage(lines.join('\n'), {}, chatId);
+  return res;
+}
+
 async function handleHelp(args, chatId) {
   let msg = `🤖 <b>Crypto Bot — Danh sách lệnh</b>\n${DIVIDER}\n`;
   msg += `/status   — Trạng thái bot &amp; giờ bản tin tiếp theo\n`;
   msg += `/trades   — Danh sách lệnh đang theo dõi\n`;
   msg += `/close &lt;COIN&gt; — Đóng ngay 1 vị thế đang mở bằng lệnh MARKET (hủy TP/SL)\n`;
+  msg += `/closeall &lt;LONG|SHORT&gt; — Đóng Market toàn bộ vị thế + hủy Limit theo 1 chiều\n`;
   msg += `/stats    — Thống kê thắng/thua tích lũy\n`;
   msg += `/runnow   — Chạy phân tích thị trường ngay\n`;
   msg += `/report   — Kiểm tra TP/SL + báo cáo lịch sử lệnh\n`;
@@ -284,6 +325,7 @@ const COMMANDS = {
   '/status':    handleStatus,
   '/trades':    handleTrades,
   '/close':     handleClose,
+  '/closeall':  handleCloseAll,
   '/stats':     handleStats,
   '/runnow':    handleRunNow,
   '/report':    handleReport,
@@ -340,4 +382,4 @@ function stopPolling() {
   if (pollTimer) clearTimeout(pollTimer);
 }
 
-module.exports = { startPolling, stopPolling, setRunJob, handleClose, COMMANDS };
+module.exports = { startPolling, stopPolling, setRunJob, handleClose, handleCloseAll, COMMANDS };

@@ -1295,6 +1295,7 @@ function createDashboardServer() {
         '/api/funding/trades': apiFundingTrades,
         '/api/funding/history': apiFundingHistory,
         '/api/cooldown': apiCooldown,
+        '/api/wave-harvest': () => { try { return require('../trader/btcWaveHarvest').getWaveHarvestStatus(); } catch (e) { return { error: e.message }; } },
         '/api/log-dates': apiLogDates,
         '/api/logs': () => apiLogs(req.url),
       };

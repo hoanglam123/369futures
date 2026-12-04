@@ -633,6 +633,46 @@ async function placeMarketClose(trade, opts = {}) {
 }
 
 /**
+ * Chốt từng phần (Partial Market Close, reduceOnly=true) với khối lượng closeQty cụ thể.
+ * Dùng cho Tầng 2 Wave Harvest (thu hoạch 50% vị thế đang lãi khi Sóng Lớn BTC đảo chiều).
+ */
+async function placePartialMarketClose(trade, closeQty) {
+  if (!isEnabled()) return { ok: false, error: 'Binance trading chưa bật' };
+  const symbol = trade?.symbol;
+  const direction = trade?.direction;
+  const qty = Number(closeQty || 0);
+  if (!symbol || !(qty > 0)) {
+    return { ok: false, error: `Tham số partial close không hợp lệ (${symbol}, qty=${qty})` };
+  }
+  const side = direction === 'LONG' ? 'SELL' : 'BUY';
+  try {
+    const order = await api('POST', '/fapi/v1/order', {
+      symbol:     `${symbol}USDT`,
+      side,
+      type:       'MARKET',
+      quantity:   qty,
+      reduceOnly: 'true',
+    });
+    log.trade(`BINANCE: PARTIAL MARKET close OK ${symbol}`, { orderId: order.orderId, qty });
+    return {
+      ok: true,
+      orderId: order.orderId ? String(order.orderId) : null,
+      avgPrice: parseFloat(order.avgPrice || '0') || 0,
+      executedQty: parseFloat(order.executedQty || '0') || qty,
+      alreadyClosed: false,
+    };
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (msg.includes('-2022') || msg.includes('ReduceOnly') || msg.includes('no position')) {
+      log.trade(`BINANCE: vị thế ${symbol} đã đóng trước đó khi partial close (-2022)`);
+      return { ok: true, alreadyClosed: true, orderId: null, avgPrice: 0, executedQty: 0 };
+    }
+    log.error(`BINANCE: lỗi PARTIAL MARKET close ${symbol}`, { error: msg, qty });
+    return { ok: false, error: msg };
+  }
+}
+
+/**
  * Vào lệnh MARKET ngay lập tức (không chờ LIMIT fill).
  * Flow: Leverage → MARKET entry → LIMIT TP + Algo SL (cả hai server-side)
  */
@@ -1040,6 +1080,7 @@ module.exports = {
   placeSLAfterFill,
   placeTPAfterEntry,
   placeMarketClose,
+  placePartialMarketClose,
   moveSLToBreakeven,
   replaceTPOrder,
   placeStopOrder,

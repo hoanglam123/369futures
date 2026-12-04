@@ -20,6 +20,7 @@ const { isDirectionLocked }       = require('./directionalCircuitBreaker');
 const { isSymbolInCooldown }      = require('./cooldownManager');
 const { isLevelBounceCooldown }   = require('./bounceCancel');
 const { checkBtcFlashStatus }     = require('./btcFlashGuard');
+const { recordOppositeBreadthSignal } = require('./btcWaveHarvest');
 const { registerShadowTrade, isShadowPositionActive } = require('./shadowTracker');
 const { getMarkPrice, getPrices } = require('../pp369/stream');
 const { fetchH1Historical, fetchM15Recent } = require('./candleCache');
@@ -315,6 +316,15 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
       log.system(`[ShadowReEval] ⏭️ ${symbol} ${direction}: VETO Toán học (${vetoReason})`);
     }
     return null;
+  }
+
+  // Ghi nhận vào bộ đo Độ rộng Thị trường (Market Breadth) cho cơ chế Big-BTC-Wave Harvest:
+  // Chỉ ghi khi mã đã vượt cả Confluence Score lẫn R:R toán học (>= 1.48)
+  if (!isReeval) {
+    const validRr = typeof tierSetup.rrRatio === 'number' && tierSetup.rrRatio > 0
+      ? tierSetup.rrRatio
+      : (tierSetup.slPct > 0 ? tierSetup.tpPct / tierSetup.slPct : 0);
+    recordOppositeBreadthSignal({ symbol, direction, score, rrRatio: validRr });
   }
 
   // 3. Thẩm định vi cấu trúc nến H1/M15 + Realtime Volume + Spread + Orderbook Wall qua Risk Gatekeeper (0 Token)

@@ -192,6 +192,19 @@ function getSymbolStepSizeSync(symbol) {
   return _stepSizesCache[symUsdt] || null;
 }
 
+function getSymbolTradeLimitsSync(symbol) {
+  const symUsdt = symbol.toUpperCase().endsWith('USDT') ? symbol.toUpperCase() : `${symbol.toUpperCase()}USDT`;
+  if (!_stepSizesCache[symUsdt] && !_minNotionalsCache[symUsdt]) {
+    _loadFiltersFromDiskSync();
+  }
+  return {
+    stepSize: _stepSizesCache[symUsdt] || null,
+    tickSize: _tickSizesCache[symUsdt] || null,
+    minQty: _minQtysCache[symUsdt] || null,
+    minNotional: _minNotionalsCache[symUsdt] || null,
+  };
+}
+
 async function loadStepSizes(forceRefresh = false) {
   if (isIpBanned()) return;
   if (!forceRefresh && fs.existsSync(FILE_PATH)) {
@@ -686,4 +699,5 @@ module.exports = {
   syncTimeOffset,
   getSymbolTickSizeSync,
   getSymbolStepSizeSync,
+  getSymbolTradeLimitsSync,
 };

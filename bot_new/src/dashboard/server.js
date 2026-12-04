@@ -666,6 +666,7 @@ const ROUTES = {
   '/api/log-dates':       () => apiLogDates(),
   '/api/circuit-breaker':    () => { try { return require('../services/directionalCircuitBreaker').getDirectionalStatus(); } catch (e) { return { error: e.message }; } },
   '/api/btc-flash-guard':    () => { try { const g = require('../services/btcFlashGuard'); return { ...g.checkBtcFlashStatus(), velocityPct: g.getBtcVelocity() }; } catch (e) { return { error: e.message }; } },
+  '/api/wave-harvest':       () => { try { return require('../services/btcWaveHarvest').getWaveHarvestStatus(); } catch (e) { return { error: e.message }; } },
   '/api/cooldowns':          () => { try { return require('../services/cooldownManager').getAllCooldowns(); } catch (e) { return { error: e.message }; } },
   '/api/shadow-trades':      () => {
     try {

@@ -1687,7 +1687,7 @@ async function run() {
     assert.ok(newServerSrc.includes("urlPath === '/api/trades/close-market'"), 'bot-new server phải có endpoint POST /api/trades/close-market');
     assert.ok(h4HtmlSrc.includes('⚡ Đóng Market') && h4HtmlSrc.includes("post('/api/trades/close-market'"), 'bot-h4 Dashboard HTML phải có nút Đóng Market gọi /api/trades/close-market');
     assert.ok(newHtmlSrc.includes('⚡ Đóng Market') && newHtmlSrc.includes("post('/api/trades/close-market'"), 'bot-new Dashboard HTML phải có nút Đóng Market gọi /api/trades/close-market');
-    assert.ok(h4AutoSrc.includes('setClosePositionHandler(closePositionMarketHandler)') && h4AutoSrc.includes('setTradeProviders({ closePosition: closePositionMarketHandler })'), 'bot-h4 autoTrade.js phải đăng ký handler đóng Market cho cả Dashboard lẫn Telegram');
+    assert.ok(h4AutoSrc.includes('setClosePositionHandler(closePositionMarketHandler)') && h4AutoSrc.includes('closePosition: closePositionMarketHandler'), 'bot-h4 autoTrade.js phải đăng ký handler đóng Market cho cả Dashboard lẫn Telegram');
     assert.ok(
       h4AutoSrc.includes('clearAllTrackingForSymbol(sym)') &&
       h4AutoSrc.includes('activePositionsMap.delete(sym)') &&
@@ -1698,7 +1698,7 @@ async function run() {
     );
     const tmSrcClose = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'tradeMonitor.js'), 'utf8');
     assert.ok(
-      tmSrcClose.includes('if (_manualCloseInFlight.has(t.symbol) || t._closingMarket) return false;') &&
+      tmSrcClose.includes('_manualCloseInFlight.has(t.symbol) || t._closingMarket') &&
       tmSrcClose.includes('_combinedMpSymbols.delete(targetSym)') &&
       tmSrcClose.includes('_fillCheckMs.delete(trade.id)') &&
       tmSrcClose.includes('delete _lastMarkPrices[targetSym]'),
@@ -1771,6 +1771,363 @@ async function run() {
       assert.strictEqual(allTestZec.length, 1, `Chỉ được phép tồn tại duy nhất 1 vị thế TESTZEC LONG, thực tế=${allTestZec.length}`);
     } finally {
       shH4.removeShadowBySymbolDirection('TESTZEC', 'LONG');
+    }
+  });
+
+  await test('bot-new Big-BTC-Wave 3-Tier Harvest: Tắt hoàn toàn khi BTC sóng bình thường, chỉ bật 3 tầng (Harvest 50% + BE + Cắt yếu + Khóa sàn 55% TP) khi có Sóng Lớn BTC', async () => {
+    const waveMod = require('../src/services/btcWaveHarvest');
+    waveMod.resetWaveState();
+    const nowMs = Date.now();
+
+    try {
+      // 1. BTC SÓNG BÌNH THƯỜNG (biên độ chỉ ~0.8%, Vol 1.0x MA20) + dù đã có 4 mã LONG R:R đẹp
+      const normalBtcM15 = [];
+      for (let i = 0; i < 24; i++) {
+        const base = 90000 + Math.sin(i * 0.5) * 320; // ~0.7% biên độ bình thường
+        normalBtcM15.push({ openTime: nowMs - (24 - i) * 900_000, open: base, high: base + 120, low: base - 120, close: base + 20, volume: 1000 });
+      }
+      waveMod.updateBigWaveFromBtcKlines(normalBtcM15, nowMs);
+      assert.strictEqual(waveMod.isBigBtcWaveActive(null, nowMs), false, 'BTC sóng bình thường (~0.7%) tuyệt đối KHÔNG được kích hoạt Sóng Lớn BTC');
+      assert.strictEqual(waveMod.isTradeRidingBigBtcWave('SHORT', nowMs).active, false, 'SHORT trên sóng BTC bình thường phải trả active=false');
+
+      waveMod.recordOppositeBreadthSignal({ symbol: 'TRUMP', direction: 'LONG', score: 8.5, rrRatio: 1.8, nowMs });
+      waveMod.recordOppositeBreadthSignal({ symbol: 'BAND',  direction: 'LONG', score: 8.0, rrRatio: 2.0, nowMs });
+      waveMod.recordOppositeBreadthSignal({ symbol: 'CKB',   direction: 'LONG', score: 9.0, rrRatio: 1.9, nowMs });
+      waveMod.recordOppositeBreadthSignal({ symbol: 'ADA',   direction: 'LONG', score: 7.5, rrRatio: 1.6, nowMs });
+
+      const normalShortTrade = {
+        id: 'norm_s1', symbol: 'CFG', direction: 'SHORT', status: 'active', entryFilled: true,
+        entryPrice: 1.000, targetPrice: 0.900, slPrice: 1.050, leverage: 4, binanceQty: 100,
+      };
+      const evalNormal = waveMod.evaluateWaveReversal({
+        activeTrades: [normalShortTrade],
+        priceMap: { CFG: 0.942 },
+        btcM15Candles: normalBtcM15,
+        nowMs,
+      });
+      assert.strictEqual(evalNormal.triggered, false, 'Sóng BTC bình thường TUYỆT ĐỐI không được kích hoạt Wave Reversal dù có 4 mã LONG');
+      assert.strictEqual(evalNormal.reason, 'NO_BIG_BTC_WAVE');
+
+      // Kiểm tra Tầng 3 trên sóng BTC bình thường tại 58% TP (0.942): chỉ về BE (0.9986), KHÔNG bật sàn +20% TP (0.980)
+      const normalSlMoves = [];
+      const mockSlClient = {
+        isEnabled: () => true,
+        getOpenAlgoOrders: async () => [],
+        cancelAlgoOrder: async () => {},
+        placeStopOrder: async (sym, side, type, price) => {
+          normalSlMoves.push({ sym, price });
+          return { algoId: `sl_${normalSlMoves.length}` };
+        },
+      };
+      const rTrailNormal = await tradeMonitorNew.checkAndApplyFractalTrailingSL(normalShortTrade, 0.942, {
+        forceEnable: true, forceCheck: true, skipSave: true, silent: true,
+        client: mockSlClient, h1Candles: [], m15Candles: [], retryDelayMs: 1, nowMs,
+      });
+      assert.strictEqual(rTrailNormal.stage, 'BREAKEVEN', 'Sóng BTC bình thường ở 58% TP chỉ được dời về BE chuẩn (không bật sàn khóa lãi Sóng Lớn)');
+      assert.ok(Math.abs(normalShortTrade.slPrice - 0.9986) < 0.0005, `SL phải ở BE ~0.9986, thực tế=${normalShortTrade.slPrice}`);
+
+      // 2. BTC SÓNG LỚN (BIG_DUMP: giảm -2.8% trong 2h kèm Vol 2.2x MA20 + nến M15 đóng cửa rút chân Hammer mạnh hồi +1.1%)
+      waveMod.resetWaveState();
+      const bigDumpBtcM15 = [];
+      for (let i = 0; i < 15; i++) {
+        bigDumpBtcM15.push({ openTime: nowMs - (24 - i) * 900_000, open: 92000, high: 92150, low: 91850, close: 92000, volume: 1000 });
+      }
+      // 7 nến M15 xả mạnh từ 92000 xuống 89400 (-2.83%) với Vol đỉnh 2.2x MA20
+      bigDumpBtcM15.push({ openTime: nowMs - 8 * 900_000, open: 92000, high: 92050, low: 91300, close: 91400, volume: 1800 });
+      bigDumpBtcM15.push({ openTime: nowMs - 7 * 900_000, open: 91400, high: 91450, low: 90700, close: 90800, volume: 2200 });
+      bigDumpBtcM15.push({ openTime: nowMs - 6 * 900_000, open: 90800, high: 90900, low: 90200, close: 90300, volume: 1900 });
+      bigDumpBtcM15.push({ openTime: nowMs - 5 * 900_000, open: 90300, high: 90350, low: 89800, close: 89900, volume: 2100 });
+      bigDumpBtcM15.push({ openTime: nowMs - 4 * 900_000, open: 89900, high: 89950, low: 89500, close: 89600, volume: 2000 });
+      bigDumpBtcM15.push({ openTime: nowMs - 3 * 900_000, open: 89600, high: 89700, low: 89400, close: 89550, volume: 1700 });
+      // Nến M15 vừa đóng cửa (len - 2): Hammer rút chân cực mạnh (low 89400 -> close 90380, râu dưới ~65%, Vol 2.3x MA20)
+      bigDumpBtcM15.push({ openTime: nowMs - 2 * 900_000, open: 90100, high: 90450, low: 89400, close: 90380, volume: 2300 });
+      // Nến M15 đang chạy (len - 1): tiếp tục hồi +1.15% từ đáy 89400 (curPrice = 90430)
+      bigDumpBtcM15.push({ openTime: nowMs - 1 * 900_000, open: 90380, high: 90500, low: 90300, close: 90430, volume: 1200 });
+
+      waveMod.updateBigWaveFromBtcKlines(bigDumpBtcM15, nowMs);
+      assert.strictEqual(waveMod.isBigBtcWaveActive('BIG_DUMP', nowMs), true, 'Sóng giảm BTC -2.83% Vol 2.2x phải kích hoạt BIG_DUMP');
+      assert.strictEqual(waveMod.isTradeRidingBigBtcWave('SHORT', nowMs).active, true, 'SHORT phải nhận đang cưỡi Sóng Lớn BIG_DUMP');
+      assert.strictEqual(waveMod.isTradeRidingBigBtcWave('LONG', nowMs).active, false, 'LONG KHÔNG cưỡi BIG_DUMP');
+
+      // Kiểm tra Tầng 3 KÍCH HOẠT cho SHORT khi có BIG_DUMP: ở 58% TP khóa ngay sàn +20% TP (0.980)
+      const bigWaveShort = {
+        id: 'bw_s1', symbol: 'CFG', direction: 'SHORT', status: 'active', entryFilled: true,
+        entryPrice: 1.000, targetPrice: 0.900, slPrice: 1.050, leverage: 4, binanceQty: 100,
+      };
+      const rTrailBig = await tradeMonitorNew.checkAndApplyFractalTrailingSL(bigWaveShort, 0.942, {
+        forceEnable: true, forceCheck: true, skipSave: true, silent: true,
+        client: mockSlClient, h1Candles: [], m15Candles: [], retryDelayMs: 1, nowMs,
+      });
+      assert.strictEqual(rTrailBig.stage, 'WAVE_FLOOR', `Tầng 3 khi có BIG_DUMP ở 58% TP phải khóa sàn +20% TP, thực tế=${JSON.stringify(rTrailBig)}`);
+      assert.ok(Math.abs(bigWaveShort.slPrice - 0.980) < 0.001, `Sàn khóa +20% TP của SHORT 1.0->0.9 phải là 0.980, thực tế=${bigWaveShort.slPrice}`);
+
+      // 3. Kiểm tra Tầng 1 (3-Gate AND): mới có 2 mã LONG (< 3) → chưa kích hoạt
+      waveMod.recordOppositeBreadthSignal({ symbol: 'TRUMP', direction: 'LONG', score: 8.5, rrRatio: 1.8, nowMs });
+      waveMod.recordOppositeBreadthSignal({ symbol: 'BAND',  direction: 'LONG', score: 8.0, rrRatio: 2.1, nowMs });
+
+      const portfolio = [
+        // Nhóm A1: lãi 58% TP, notional lớn ($50) → chia đôi 50% được + cập nhật TP + khóa SL chặt
+        { id: 't_a1', symbol: 'CFG', direction: 'SHORT', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 0.90, slPrice: 1.05, leverage: 4, binanceQty: 50, binanceEntryOrderId: 'e1', binanceSlOrderId: 's1', binanceTpOrderId: 'tp1' },
+        // Nhóm A2: lãi 55% TP, notional nhỏ ($8) → không tách 50% được -> siết SL khóa lãi chặt
+        { id: 't_a2', symbol: 'MINI', direction: 'SHORT', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 0.90, slPrice: 1.05, leverage: 3, binanceQty: 8, binanceEntryOrderId: 'e2', binanceSlOrderId: 's2', binanceTpOrderId: 'tp2' },
+        // Nhóm B: lãi vừa 28% TP (< 45%) → kéo SL về Breakeven ngay
+        { id: 't_b1', symbol: 'TST', direction: 'SHORT', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 0.90, slPrice: 1.05, leverage: 3, binanceQty: 30, binanceEntryOrderId: 'e3', binanceSlOrderId: 's3', binanceTpOrderId: 'tp3' },
+        // Nhóm C1: đang âm -20% SL, nến M15 đóng cửa phá lên trên Entry & EMA7 → cắt sớm Market
+        { id: 't_c1', symbol: 'SNX', direction: 'SHORT', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 0.90, slPrice: 1.05, leverage: 3, binanceQty: 30, binanceEntryOrderId: 'e4', binanceSlOrderId: 's4', binanceTpOrderId: 'tp4' },
+        // Nhóm C2: đang âm -15% SL, nến M15 vẫn đóng dưới Entry → giữ nguyên SL gốc
+        { id: 't_c2', symbol: 'H', direction: 'SHORT', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 0.90, slPrice: 1.05, leverage: 3, binanceQty: 30, binanceEntryOrderId: 'e5', binanceSlOrderId: 's5', binanceTpOrderId: 'tp5' },
+        // Pending LIMIT SHORT → hủy ngay
+        { id: 't_p1', symbol: 'GALA', direction: 'SHORT', status: 'active', entryFilled: false, entryPrice: 1.00, targetPrice: 0.90, slPrice: 1.05, leverage: 3, binanceEntryOrderId: 'e6' },
+      ];
+      const pMap = { CFG: 0.942, MINI: 0.945, TST: 0.972, SNX: 1.010, H: 1.0075, GALA: 0.980 };
+
+      const evalNotYet = waveMod.evaluateWaveReversal({ activeTrades: portfolio, priceMap: pMap, btcM15Candles: bigDumpBtcM15, nowMs });
+      assert.strictEqual(evalNotYet.triggered, false, 'Mới có 2/3 mã LONG breadth (chưa có MFE pullback) thì CHƯA được kích hoạt');
+
+      // Thêm mã LONG thứ 3 đạt R:R >= 1.48 → Đủ cả 3 Cổng!
+      waveMod.recordOppositeBreadthSignal({ symbol: 'CKB', direction: 'LONG', score: 9.0, rrRatio: 1.9, nowMs });
+      const evalPass = waveMod.evaluateWaveReversal({ activeTrades: portfolio, priceMap: pMap, btcM15Candles: bigDumpBtcM15, nowMs });
+      assert.strictEqual(evalPass.triggered, true, `Đủ cả 3 cổng phải kích hoạt Wave Reversal: ${JSON.stringify(evalPass)}`);
+      assert.strictEqual(evalPass.threatenedSide, 'SHORT');
+      assert.strictEqual(evalPass.oppositeSide, 'LONG');
+      assert.strictEqual(evalPass.breadthCount, 3);
+
+      // 4. Thực thi Tầng 2 (mode = 'harvest') trên toàn bộ danh mục hỗn hợp
+      const partialCalls = [];
+      const tpReplaceCalls = [];
+      const fullCloseCalls = [];
+      const canceledOrderCalls = [];
+      const mockHarvestTrader = {
+        isEnabled: () => true,
+        getPositionInfo: async (sym) => {
+          const found = portfolio.find(t => t.symbol === sym && t.entryFilled);
+          return found ? { positionAmt: -found.binanceQty, entryPrice: found.entryPrice } : { positionAmt: 0, entryPrice: 0 };
+        },
+        getSymbolInfo: async () => ({ stepSize: 1, quantityPrecision: 0, minQty: 1, minNotional: 5 }),
+        getOpenOrders: async () => [],
+        getOpenAlgoOrders: async () => [],
+        cancelOrderById: async (sym, oid) => { canceledOrderCalls.push(`${sym}:${oid}`); },
+        cancelAlgoOrder: async () => {},
+        placeStopOrder: async (sym, side, type, price) => ({ algoId: `sl_${sym}_${price}` }),
+        placePartialMarketClose: async (tr, qty) => {
+          partialCalls.push({ sym: tr.symbol, qty });
+          return { ok: true, orderId: `part_${tr.symbol}`, avgPrice: pMap[tr.symbol], executedQty: qty, alreadyClosed: false };
+        },
+        replaceTPOrder: async (tr, tp) => {
+          tpReplaceCalls.push({ sym: tr.symbol, qty: tr.binanceQty, tp });
+          return `new_tp_${tr.symbol}`;
+        },
+        placeMarketClose: async (tr) => {
+          fullCloseCalls.push({ sym: tr.symbol, qty: tr.binanceQty });
+          return { ok: true, orderId: `full_${tr.symbol}`, avgPrice: pMap[tr.symbol], executedQty: tr.binanceQty, alreadyClosed: false };
+        },
+        getRecentClosingTrades: async () => null,
+      };
+      const coinM15Map = {
+        // SNX: nến M15 vừa đóng (len - 2) đóng cửa ở 1.012 > Entry (1.00) & > EMA7 (~0.996) → GÃY cấu trúc!
+        SNX: [
+          ...Array.from({ length: 13 }, (_, i) => ({ open: 0.995, high: 0.998, low: 0.992, close: 0.995, volume: 100 })),
+          { open: 0.995, high: 1.015, low: 0.994, close: 1.012, volume: 220 },
+          { open: 1.012, high: 1.014, low: 1.008, close: 1.010, volume: 120 },
+        ],
+        // H: nến M15 vừa đóng vẫn nằm dưới Entry (0.992 < 1.00) → CHƯA gãy cấu trúc!
+        H: [
+          ...Array.from({ length: 13 }, (_, i) => ({ open: 0.995, high: 0.998, low: 0.990, close: 0.994, volume: 100 })),
+          { open: 0.994, high: 0.999, low: 0.990, close: 0.992, volume: 110 },
+          { open: 0.992, high: 1.008, low: 0.991, close: 1.0075, volume: 90 },
+        ],
+        CFG: [], MINI: [],
+      };
+
+      const execRes = await tradeMonitorNew.executeWaveReversalHarvest(evalPass, {
+        mode: 'harvest', tradesList: portfolio, priceMap: pMap, coinM15Map,
+        trader: mockHarvestTrader, skipSave: true, skipRecord: true, silent: true, retryDelayMs: 1, nowMs,
+      });
+
+      assert.strictEqual(execRes.executed, true);
+      // Nhóm A1 (CFG): chốt 50% (25/50) + cập nhật TP cho 25 còn lại + khóa SL <= 0.975
+      assert.strictEqual(partialCalls.length, 1, `Chỉ CFG (notional $50) được partial close 50%, thực tế=${JSON.stringify(partialCalls)}`);
+      assert.strictEqual(partialCalls[0].sym, 'CFG');
+      assert.strictEqual(partialCalls[0].qty, 25);
+      assert.strictEqual(portfolio[0].binanceQty, 25);
+      assert.strictEqual(portfolio[0].waveHarvested, true);
+      assert.strictEqual(tpReplaceCalls.length, 1);
+      assert.strictEqual(tpReplaceCalls[0].qty, 25);
+      assert.ok(portfolio[0].slPrice <= 0.975, `CFG phải khóa SL <= 0.975 (+25% TP), thực tế=${portfolio[0].slPrice}`);
+      // Nhóm A2 (MINI, notional $8): không tách 50%, siết SL khóa lãi <= 0.975
+      assert.ok(portfolio[1].slPrice <= 0.975, `MINI notional nhỏ phải được siết SL khóa lãi <= 0.975, thực tế=${portfolio[1].slPrice}`);
+      assert.strictEqual(portfolio[1].status, 'active');
+      // Nhóm B (TST, 28% TP): kéo SL về Breakeven (~0.9986)
+      assert.strictEqual(portfolio[2].slMovedToBreakeven, true);
+      assert.ok(portfolio[2].slPrice <= 0.999 && portfolio[2].slPrice >= 0.998, `TST phải về BE ~0.9986, thực tế=${portfolio[2].slPrice}`);
+      // Nhóm C1 (SNX, M15 gãy cấu trúc): cắt sớm Market
+      assert.strictEqual(portfolio[3].status, 'manual_close', 'SNX gãy cấu trúc M15 trong cụm SHORT phải được cắt sớm Market');
+      assert.strictEqual(fullCloseCalls.length, 1);
+      assert.strictEqual(fullCloseCalls[0].sym, 'SNX');
+      // Nhóm C2 (H, M15 chưa gãy): giữ nguyên SL gốc
+      assert.strictEqual(portfolio[4].status, 'active', 'H chưa gãy cấu trúc M15 phải giữ nguyên SL gốc');
+      // Pending LIMIT (GALA): hủy ngay
+      assert.strictEqual(portfolio[5].status, 'canceled', 'Lệnh LIMIT SHORT chờ khớp GALA phải bị hủy ngay');
+
+      // 5. Cooldown 20p chống bắn trùng
+      const evalAgain = waveMod.evaluateWaveReversal({ activeTrades: portfolio, priceMap: pMap, btcM15Candles: bigDumpBtcM15, nowMs: nowMs + 60_000 });
+      assert.strictEqual(evalAgain.triggered, false);
+      assert.strictEqual(evalAgain.reason, 'COOLDOWN_SHORT');
+
+      // 6. Telegram /closeall guard
+      const tgNew = require('../src/services/telegramCommands');
+      assert.strictEqual(typeof tgNew.COMMANDS['/closeall'], 'function', 'bot-new Telegram phải đăng ký lệnh /closeall');
+      const prevChat = process.env.TELEGRAM_CHAT_ID;
+      try {
+        process.env.TELEGRAM_CHAT_ID = '999888777';
+        const unauth = await tgNew.handleCloseAll('short', '111222333');
+        assert.strictEqual(unauth.ok, false);
+        assert.strictEqual(unauth.error, 'UNAUTHORIZED_CHAT');
+      } finally {
+        if (prevChat === undefined) delete process.env.TELEGRAM_CHAT_ID;
+        else process.env.TELEGRAM_CHAT_ID = prevChat;
+      }
+    } finally {
+      waveMod.resetWaveState();
+    }
+  });
+
+  await test('bot-h4 Big-BTC-Wave 3-Tier Harvest: Đồng bộ 100% bot-new (Tắt ở sóng thường, bật 3 tầng Harvest khi có Sóng Lớn BTC + Telegram /closeall)', async () => {
+    const waveH4 = require('../../src/trader/btcWaveHarvest');
+    const autoH4 = require('../../src/trader/autoTrade');
+    const tgH4 = require('../../src/services/telegramCommands');
+    waveH4.resetWaveState();
+    const nowMs = Date.now();
+
+    try {
+      // 1. Sóng BTC bình thường (~0.6%) → tắt hoàn toàn
+      const normalM15 = Array.from({ length: 24 }, (_, i) => {
+        const b = 90000 + Math.sin(i * 0.4) * 280;
+        return { openTime: nowMs - (24 - i) * 900_000, open: b, high: b + 100, low: b - 100, close: b + 15, volume: 1000 };
+      });
+      waveH4.updateBigWaveFromBtcKlines(normalM15, nowMs);
+      assert.strictEqual(waveH4.isBigBtcWaveActive(null, nowMs), false, 'bot-h4 sóng BTC thường không được kích hoạt Sóng Lớn');
+      assert.strictEqual(waveH4.isTradeRidingBigBtcWave('SHORT', nowMs).active, false);
+
+      // 2. Sóng Lớn BTC (BIG_DUMP -2.9% trong 2h + Vol 2.2x + M15 Hammer rút chân + 3 mã LONG R:R >= 1.48)
+      const dumpM15 = [
+        ...Array.from({ length: 15 }, (_, i) => ({ openTime: nowMs - (24 - i) * 900_000, open: 92000, high: 92100, low: 91900, close: 92000, volume: 1000 })),
+        { openTime: nowMs - 8 * 900_000, open: 92000, high: 92050, low: 91200, close: 91300, volume: 1900 },
+        { openTime: nowMs - 7 * 900_000, open: 91300, high: 91350, low: 90600, close: 90700, volume: 2200 },
+        { openTime: nowMs - 6 * 900_000, open: 90700, high: 90800, low: 90100, close: 90200, volume: 1950 },
+        { openTime: nowMs - 5 * 900_000, open: 90200, high: 90250, low: 89700, close: 89800, volume: 2100 },
+        { openTime: nowMs - 4 * 900_000, open: 89800, high: 89850, low: 89450, close: 89550, volume: 2000 },
+        { openTime: nowMs - 3 * 900_000, open: 89550, high: 89650, low: 89400, close: 89500, volume: 1700 },
+        { openTime: nowMs - 2 * 900_000, open: 90050, high: 90450, low: 89400, close: 90380, volume: 2300 },
+        { openTime: nowMs - 1 * 900_000, open: 90380, high: 90500, low: 90300, close: 90440, volume: 1200 },
+      ];
+      waveH4.updateBigWaveFromBtcKlines(dumpM15, nowMs);
+      assert.strictEqual(waveH4.isBigBtcWaveActive('BIG_DUMP', nowMs), true);
+      assert.strictEqual(waveH4.isTradeRidingBigBtcWave('SHORT', nowMs).active, true);
+      assert.strictEqual(waveH4.isTradeRidingBigBtcWave('LONG', nowMs).active, false);
+
+      waveH4.recordOppositeBreadthSignal({ symbol: 'TRUMP', direction: 'LONG', score: 8.5, rrRatio: 1.9, nowMs });
+      waveH4.recordOppositeBreadthSignal({ symbol: 'BAND',  direction: 'LONG', score: 8.0, rrRatio: 2.0, nowMs });
+      waveH4.recordOppositeBreadthSignal({ symbol: 'CKB',   direction: 'LONG', score: 9.0, rrRatio: 1.8, nowMs });
+
+      const positions = [
+        { symbol: 'CFG',  direction: 'SHORT', isFilled: true,  qty: 50, entryPrice: 1.00, markPrice: 0.942, mfePct: 6.0 },
+        { symbol: 'MINI', direction: 'SHORT', isFilled: true,  qty: 8,  entryPrice: 1.00, markPrice: 0.945, mfePct: 5.8 },
+        { symbol: 'TST',  direction: 'SHORT', isFilled: true,  qty: 30, entryPrice: 1.00, markPrice: 0.972, mfePct: 3.0 },
+        { symbol: 'SNX',  direction: 'SHORT', isFilled: true,  qty: 30, entryPrice: 1.00, markPrice: 1.010, mfePct: 0.2 },
+        { symbol: 'H',    direction: 'SHORT', isFilled: true,  qty: 30, entryPrice: 1.00, markPrice: 1.007, mfePct: 0.1 },
+        { symbol: 'PAXG', direction: 'SHORT', isFilled: true,  qty: 1,  entryPrice: 3000, markPrice: 2950,  mfePct: 1.6 }, // Miễn trừ vàng
+        { symbol: 'GALA', direction: 'SHORT', isFilled: false, qty: 0,  entryPrice: 1.00, markPrice: 0.980 },
+      ];
+      const evalH4 = waveH4.evaluateWaveReversal({ positions, btcM15Candles: dumpM15, nowMs });
+      assert.strictEqual(evalH4.triggered, true, `bot-h4 đủ 3 cổng phải kích hoạt: ${JSON.stringify(evalH4)}`);
+      assert.strictEqual(evalH4.threatenedSide, 'SHORT');
+
+      const metaMap = {
+        CFG:  { symbol: 'CFG',  side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 50 },
+        MINI: { symbol: 'MINI', side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 8  },
+        TST:  { symbol: 'TST',  side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 30 },
+        SNX:  { symbol: 'SNX',  side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 30 },
+        H:    { symbol: 'H',    side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 30 },
+        PAXG: { symbol: 'PAXG', side: 'SELL', entryPrice: 3000, tierTpPrice: 2800, tierSlPrice: 3100, qty: 1  },
+      };
+      const openOrders = [
+        { symbol: 'CFGUSDT',  orderId: 'tp_cfg_old',  type: 'LIMIT', side: 'BUY',  reduceOnly: true,  price: '0.90' },
+        { symbol: 'GALAUSDT', orderId: 'lim_gala_1',  type: 'LIMIT', side: 'SELL', reduceOnly: false, price: '1.00' },
+      ];
+      const mktCalls = [], limCalls = [], cancelCalls = [], closedFullSyms = [];
+      const mockClientH4 = {
+        placeMarket: async (sym, side, qty, ro) => { mktCalls.push({ sym, side, qty, ro }); return { orderId: `m_${sym}` }; },
+        placeLimit: async (sym, side, qty, px, dec, ro) => { limCalls.push({ sym, side, qty, px, ro }); return { orderId: `tp_new_${sym}` }; },
+        cancelOrder: async (sym, oid) => { cancelCalls.push(`${sym}:${oid}`); },
+        getOpenAlgoOrders: async () => [],
+        cancelAlgoOrder: async () => {},
+        placeStopOrder: async (sym, side, type, stopPx) => ({ algoId: `sl_${sym}_${stopPx}` }),
+      };
+      const coinM15Map = {
+        SNX: [
+          ...Array.from({ length: 13 }, () => ({ open: 0.995, high: 0.998, low: 0.992, close: 0.995, volume: 100 })),
+          { open: 0.995, high: 1.015, low: 0.994, close: 1.012, volume: 220 },
+          { open: 1.012, high: 1.014, low: 1.008, close: 1.010, volume: 120 },
+        ],
+        H: [
+          ...Array.from({ length: 13 }, () => ({ open: 0.995, high: 0.998, low: 0.990, close: 0.994, volume: 100 })),
+          { open: 0.994, high: 0.999, low: 0.990, close: 0.992, volume: 110 },
+          { open: 0.992, high: 1.008, low: 0.991, close: 1.007, volume: 90 },
+        ],
+        CFG: [], MINI: [],
+      };
+
+      const resH4 = await autoH4.executeWaveReversalHarvestH4(evalH4, {
+        mode: 'harvest',
+        client: mockClientH4,
+        positions,
+        openOrders,
+        metadataMap: metaMap,
+        coinM15Map,
+        getLimitsFn: () => ({ stepSize: 1, tickSize: 0.001, minQty: 1, minNotional: 5 }),
+        onClosePosition: async (sym) => { closedFullSyms.push(sym); return { ok: true, symbol: sym, rawPct: -1.0 }; },
+        skipSave: true,
+        silent: true,
+        nowMs,
+      });
+
+      assert.strictEqual(resH4.executed, true);
+      assert.strictEqual(mktCalls.length, 1, 'Chỉ CFG notional $50 được chốt 50% Market');
+      assert.deepStrictEqual(mktCalls[0], { sym: 'CFG', side: 'BUY', qty: 25, ro: true });
+      assert.strictEqual(limCalls.length, 1, 'Phải đặt lại TP LIMIT cho 25 CFG còn lại');
+      assert.strictEqual(limCalls[0].qty, 25);
+      assert.strictEqual(metaMap.CFG.waveHarvested, true);
+      assert.ok(metaMap.CFG.fractalSlPrice <= 0.975, `CFG phải khóa SL <= 0.975, thực tế=${metaMap.CFG.fractalSlPrice}`);
+      assert.ok(metaMap.MINI.fractalSlPrice <= 0.975, `MINI notional nhỏ phải siết SL <= 0.975, thực tế=${metaMap.MINI.fractalSlPrice}`);
+      assert.strictEqual(metaMap.TST.isBreakeven, true, 'TST lãi 28% TP phải kéo về Breakeven');
+      assert.deepStrictEqual(closedFullSyms, ['SNX'], 'Chỉ SNX (gãy M15) bị cắt sớm, H (chưa gãy) & PAXG (vàng miễn trừ) phải giữ nguyên');
+      assert.ok(cancelCalls.includes('GALA:lim_gala_1'), 'Lệnh LIMIT SHORT GALA phải bị hủy');
+      assert.strictEqual(metaMap.PAXG.waveHarvested, undefined, 'PAXG miễn trừ khỏi BTC Wave Harvest');
+
+      // 3. Kiểm tra Tầng 3 + Dashboard API + Telegram /closeall trên bot-h4
+      const h4AutoSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+      const h4SrvSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'dashboard', 'server.js'), 'utf8');
+      assert.ok(h4AutoSrc.includes('const m15ThresholdPct = bigWaveRide.active ? 55 : 70;') && h4AutoSrc.includes('WAVE_LOCK_'), 'bot-h4 checkTrailingSL phải có Tầng 3 Big-BTC-Wave');
+      assert.ok(h4SrvSrc.includes("'/api/wave-harvest'"), 'bot-h4 Dashboard phải có GET /api/wave-harvest');
+      assert.strictEqual(typeof tgH4.COMMANDS['/closeall'], 'function', 'bot-h4 Telegram phải đăng ký /closeall');
+
+      const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+      try {
+        delete process.env.TELEGRAM_BOT_TOKEN;
+        let closeAllReq = null;
+        tgH4.setTradeProviders({
+          closeByDirection: async (p) => { closeAllReq = p; return { ok: true, closedCount: 2, canceledLimitsCount: 1, closed: [], errors: [] }; },
+        });
+        const okCmd = await tgH4.executeCommand('/closeall short');
+        assert.strictEqual(okCmd, true);
+        assert.deepStrictEqual(closeAllReq, { direction: 'SHORT', source: 'telegram' });
+      } finally {
+        if (prevToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+        else process.env.TELEGRAM_BOT_TOKEN = prevToken;
+      }
+    } finally {
+      waveH4.resetWaveState();
     }
   });
 

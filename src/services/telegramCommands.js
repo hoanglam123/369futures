@@ -32,11 +32,13 @@ let _isPolling = false;
 let _activeTradesProvider = null;
 let _radarCoinsProvider = null;
 let _closePositionProvider = null;
+let _closeByDirectionProvider = null;
 
-function setTradeProviders({ getActiveTrades, getNearbyCoins, closePosition } = {}) {
+function setTradeProviders({ getActiveTrades, getNearbyCoins, closePosition, closeByDirection } = {}) {
   if (getActiveTrades) _activeTradesProvider = getActiveTrades;
   if (getNearbyCoins) _radarCoinsProvider = getNearbyCoins;
   if (closePosition) _closePositionProvider = closePosition;
+  if (closeByDirection) _closeByDirectionProvider = closeByDirection;
 }
 
 function getTelegramApiUrl() {
@@ -273,11 +275,48 @@ async function handleClose(args = '') {
   return res || { ok: false, error: 'UNKNOWN_ERROR' };
 }
 
+async function handleCloseAll(args = '') {
+  const rawDir = String(args || '').trim().split(/\s+/)[0] || '';
+  const dir = rawDir.toUpperCase();
+  if (dir !== 'LONG' && dir !== 'SHORT') {
+    await sendTelegram(
+      `⚠️ <b>Vui lòng chỉ định rõ chiều cần đóng</b>\n` +
+      `Cú pháp: <code>/closeall short</code> hoặc <code>/closeall long</code>\n` +
+      `<i>(Sẽ hủy hết lệnh LIMIT chờ và đóng Market toàn bộ vị thế mở của chiều đó)</i>`
+    );
+    return { ok: false, error: 'INVALID_DIRECTION' };
+  }
+  if (!_closeByDirectionProvider) {
+    await sendTelegram(`❌ <b>Chưa kết nối bộ xử lý đóng lệnh theo chiều</b> — vui lòng kiểm tra trạng thái AutoTrade.`);
+    return { ok: false, error: 'NO_HANDLER' };
+  }
+
+  await sendTelegram(`⏳ <b>Đang đóng Market toàn bộ chiều ${dir} &amp; hủy Limit chờ...</b>`);
+  const res = await _closeByDirectionProvider({ direction: dir, source: 'telegram' });
+  const dirIcon = dir === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+  const lines = [
+    `${res?.ok ? '✅' : '⚠️'} <b>ĐÓNG TOÀN BỘ CHIỀU ${dirIcon} (BOT-H4)</b>`,
+    DIVIDER,
+    `• Vị thế đã đóng Market: <b>${res?.closedCount || 0}</b>`,
+    `• Lệnh Limit chờ đã hủy: <b>${res?.canceledLimitsCount || 0}</b>`,
+  ];
+  if (res?.closed?.length) {
+    lines.push(`• Chi tiết: ${res.closed.map(c => `<b>${c.symbol}</b> (${c.rawPct >= 0 ? '+' : ''}${c.rawPct}%)`).join(', ')}`);
+  }
+  if (res?.errors?.length) {
+    lines.push(`• Lỗi: <code>${res.errors.join('; ').slice(0, 300)}</code>`);
+  }
+  lines.push(DIVIDER);
+  await sendTelegram(lines.join('\n'));
+  return res;
+}
+
 async function handleHelp() {
   let msg = `📖 <b>BỘ LỆNH ĐIỀU KHIỂN TELEGRAM PP369</b>\n${DIVIDER}\n`;
   msg += `<code>/status</code>   — Kiểm tra tình trạng bot, RAM, WebSocket, Safety Brake\n`;
   msg += `<code>/trades</code>   — Danh sách các vị thế đang chạy & PnL thời gian thực\n`;
   msg += `<code>/close &lt;COIN&gt;</code> — Đóng ngay 1 vị thế đang mở bằng lệnh MARKET (hủy TP/SL)\n`;
+  msg += `<code>/closeall &lt;LONG|SHORT&gt;</code> — Đóng Market toàn bộ vị thế + hủy Limit theo 1 chiều\n`;
   msg += `<code>/scan369</code>  — Xem các tín hiệu áp sát lưới PP369\n`;
   msg += `<code>/forcesync</code>— Mở khóa phanh Safety Brake & đồng bộ lại với sàn Binance\n`;
   msg += `<code>/report</code>   — Xem tổng kết PnL, Winrate, Profit Factor\n`;
@@ -295,6 +334,7 @@ const COMMANDS = {
   '/trades': handleTrades,
   '/positions': handleTrades,
   '/close': handleClose,
+  '/closeall': handleCloseAll,
   '/scan369': handleScan369,
   '/radar': handleScan369,
   '/forcesync': handleForceSync,
@@ -405,6 +445,7 @@ module.exports = {
   handleStatus,
   handleTrades,
   handleClose,
+  handleCloseAll,
   handleScan369,
   handleForceSync,
   handleReport,
