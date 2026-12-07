@@ -993,6 +993,7 @@ async function checkPendingAutoEntry(prices) {
     if (isSymbolInCooldown && isSymbolInCooldown(t.symbol)?.inCooldown) continue;
     if (isLevelBounceCooldown && isLevelBounceCooldown(t.symbol, t.targetLevel || t.entryPrice)) continue;
     if (btcWaveHarvest.checkWhipsawEntryFreeze(t.symbol)?.blocked) continue;
+    try { if (require('./btcMajorLevelGuard').getMajorLevelTradePolicy(t.symbol, t.direction)?.blockToShadow) continue; } catch (_) {}
     if (flashStatus?.active) {
       if (isLong && flashStatus.isLongLocked) continue;
       if (!isLong && flashStatus.isShortLocked) continue;

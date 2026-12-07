@@ -311,12 +311,54 @@ async function handleCloseAll(args = '') {
   return res;
 }
 
+async function handleBias(args = '') {
+  let guard;
+  try { guard = require('../trader/btcMajorLevelGuard'); } catch (e) {
+    await sendTelegram(`❌ Không nạp được module BtcMajorLevelGuard: ${e.message}`);
+    return { ok: false, error: e.message };
+  }
+  const tokens = String(args || '').trim().split(/\s+/).filter(Boolean);
+  const sub = (tokens[0] || 'status').toLowerCase();
+
+  if (sub === 'long' || sub === 'short' || sub === 'auto' || sub === 'off' || sub === 'clear') {
+    const hoursRaw = (tokens[1] || '24').replace(/h$/i, '');
+    const res = guard.setManualBias(sub, parseFloat(hoursRaw) || 24);
+    if (!res.ok) {
+      await sendTelegram(`⚠️ ${res.error}\nCú pháp: <code>/bias long 24h</code> | <code>/bias short 24h</code> | <code>/bias auto</code>`);
+      return res;
+    }
+  }
+
+  const st = guard.getMajorLevelStatus();
+  const s = st.state || {};
+  const anc = st.anchor;
+  const mb = st.manualBias;
+  const phaseEmoji = mb ? '🧭' : (s.phase === 'BREAKOUT_CONFIRMED' ? '🚀' : (s.phase === 'RECLAIM_EARLY' ? '🔄' : (s.phase === 'APPROACH' ? '📍' : '🌤️')));
+  const lines = [
+    `${phaseEmoji} <b>TRẠNG THÁI MỐC TO BTC 369 [BOT-H4]</b>`,
+    DIVIDER,
+    `• <b>Nến H4 đầu năm:</b> ${anc ? `$${anc.lowerPrice} – $${anc.upperPrice} (Bước nhỏ $${anc.step} | Mốc to ±$${anc.majorStep})` : 'Chưa nạp'}`,
+    `• <b>Pha tự động:</b> <b>${s.phase}</b>${s.biasDirection ? ` (Ưu tiên ${s.biasDirection})` : ''}`,
+    `• <b>Chi tiết:</b> <i>${s.reason || 'Bình thường'}</i>`,
+  ];
+  if (mb) {
+    lines.push(`• <b>Ghi đè thủ công:</b> <b>${mb.direction}</b> (còn <b>${mb.remainingHours}h</b>)`);
+  } else {
+    lines.push(`• <b>Ghi đè thủ công:</b> Không (đang chạy Tự động)`);
+  }
+  lines.push(DIVIDER);
+  lines.push(`<i>💡 Lệnh: <code>/bias long 24h</code> · <code>/bias short 24h</code> · <code>/bias auto</code></i>`);
+  await sendTelegram(lines.join('\n'));
+  return { ok: true, status: st };
+}
+
 async function handleHelp() {
   let msg = `📖 <b>BỘ LỆNH ĐIỀU KHIỂN TELEGRAM PP369</b>\n${DIVIDER}\n`;
   msg += `<code>/status</code>   — Kiểm tra tình trạng bot, RAM, WebSocket, Safety Brake\n`;
   msg += `<code>/trades</code>   — Danh sách các vị thế đang chạy & PnL thời gian thực\n`;
   msg += `<code>/close &lt;COIN&gt;</code> — Đóng ngay 1 vị thế đang mở bằng lệnh MARKET (hủy TP/SL)\n`;
   msg += `<code>/closeall &lt;LONG|SHORT&gt;</code> — Đóng Market toàn bộ vị thế + hủy Limit theo 1 chiều\n`;
+  msg += `<code>/bias [long|short|auto] [24h]</code> — Xem/ghi đè chế độ đảo chiều Mốc To BTC\n`;
   msg += `<code>/scan369</code>  — Xem các tín hiệu áp sát lưới PP369\n`;
   msg += `<code>/forcesync</code>— Mở khóa phanh Safety Brake & đồng bộ lại với sàn Binance\n`;
   msg += `<code>/report</code>   — Xem tổng kết PnL, Winrate, Profit Factor\n`;
@@ -335,6 +377,7 @@ const COMMANDS = {
   '/positions': handleTrades,
   '/close': handleClose,
   '/closeall': handleCloseAll,
+  '/bias': handleBias,
   '/scan369': handleScan369,
   '/radar': handleScan369,
   '/forcesync': handleForceSync,
@@ -446,6 +489,7 @@ module.exports = {
   handleTrades,
   handleClose,
   handleCloseAll,
+  handleBias,
   handleScan369,
   handleForceSync,
   handleReport,

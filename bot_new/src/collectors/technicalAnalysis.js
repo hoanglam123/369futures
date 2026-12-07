@@ -680,6 +680,13 @@ async function getFullTA(symbol) {
   const ta = calcTAFromKlines(cleanSym, k1h, k4h, k1d, k1w);
   if (!ta) return null;
 
+  // Cập nhật trạng thái Mốc To BTC 369 từ chính nến H4 BTC vừa nạp (0 call API thêm)
+  if (cleanSym === 'BTC' && Array.isArray(k4h) && k4h.length >= 20) {
+    try {
+      require('../services/btcMajorLevelGuard').updateFromBtcH4Candles(k4h, { btcTA: ta });
+    } catch (_) {}
+  }
+
   // OKX/Binance supplementary data (cached 5p, fail gracefully)
   const [oi, ls] = await Promise.all([
     getOI(cleanSym).catch(() => null),

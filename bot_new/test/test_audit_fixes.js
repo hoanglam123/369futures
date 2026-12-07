@@ -2529,6 +2529,154 @@ async function run() {
     assert.ok(h4Src.includes('whipFreeze.remainingMins') && h4Src.includes('whipFreezeRetest.remainingMins'), 'autoTrade phải dùng remainingMins');
   });
 
+  await test('BTC Major Level Guard 369 (Nến H4 đầu năm đọc JSON 0 API + 3 Bậc APPROACH→RECLAIM_EARLY→BREAKOUT_CONFIRMED→STABILIZED/BROKEN + /bias) trên CẢ 2 bot', async () => {
+    const guardH4 = require('../../src/trader/btcMajorLevelGuard');
+    const guardNew = require('../src/services/btcMajorLevelGuard');
+    const scorerH4 = require('../../src/pp369/confluenceScorer');
+    const scorerNew = require('../src/services/confluenceScorer');
+    const tgH4 = require('../../src/services/telegramCommands');
+    const tgNew = require('../src/services/telegramCommands');
+
+    // 1. Cả 2 bot đọc trực tiếp h4Cache.BTC từ data/step_sizes.json (0 call API)
+    const ancH4 = guardH4.loadBtcYearlyAnchor(true);
+    const ancNew = guardNew.loadBtcYearlyAnchor(true);
+    assert.ok(ancH4 && ancH4.lowerPrice > 0 && ancH4.step === 3000, `bot-h4 phải đọc được nến H4 đầu năm BTC từ step_sizes.json: ${JSON.stringify(ancH4)}`);
+    assert.ok(ancNew && ancNew.lowerPrice === ancH4.lowerPrice && ancNew.upperPrice === ancH4.upperPrice, 'bot-new phải đồng bộ 100% nến H4 đầu năm BTC từ JSON của bot-h4');
+
+    const anchor2026 = { openPrice: 87608.3, closePrice: 87824.6, lowerPrice: 87608.3, upperPrice: 87824.6, step: 3000 };
+    const lvl426 = guardH4.findNearestMajorLevel(42650, anchor2026);
+    assert.strictEqual(lvl426.tier, -15, 'Vùng ~42600 phải khớp đúng tier -15 (-45,000)');
+    assert.strictEqual(lvl426.lower, 42608.3);
+    assert.strictEqual(lvl426.upper, 42824.6);
+
+    // 2. Tái hiện chuẩn từng cây nến H4 thật 04/12 -> 07/12 (dịch tương đối theo Date.now() để test bền vững mọi thời điểm)
+    const H4 = 4 * 3600_000;
+    const rawSeq = [
+      { open: 52825, high: 53615, low: 51728, close: 52028, volume: 62890,  expect: 'NORMAL' },
+      { open: 52028, high: 52663, low: 50144, close: 50590, volume: 103386, expect: 'NORMAL' },
+      { open: 50589, high: 51882, low: 50078, close: 51101, volume: 109900, expect: 'NORMAL' },
+      { open: 51100, high: 52775, low: 50714, close: 51120, volume: 118448, expect: 'NORMAL' },
+      { open: 51120, high: 51434, low: 48555, close: 48766, volume: 136868, expect: 'NORMAL' },
+      { open: 48766, high: 48974, low: 41690, close: 45474, volume: 311113, expect: 'APPROACH' },
+      { open: 45475, high: 45904, low: 43047, close: 44104, volume: 172135, expect: 'APPROACH' },
+      { open: 44104, high: 45300, low: 43966, close: 44826, volume: 78001,  expect: 'APPROACH' }, // Nến hồi yếu giữa không trung: KHÔNG được bật sớm!
+      { open: 44826, high: 45400, low: 41714, close: 43448, volume: 181996, expect: 'APPROACH' },
+      { open: 43448, high: 43912, low: 40797, close: 42246, volume: 223406, expect: 'APPROACH' }, // Spring râu $40,797
+      { open: 42246, high: 44999, low: 41973, close: 43182, volume: 140179, expect: 'RECLAIM_EARLY' }, // Đóng H4 xanh Reclaim trên $42,824.6!
+      { open: 43182, high: 43999, low: 42519, close: 43061, volume: 45389,  expect: 'RECLAIM_EARLY' }, // Retest $42,519
+      { open: 43062, high: 44603, low: 42925, close: 44132, volume: 47912,  expect: 'BREAKOUT_CONFIRMED' }, // +3.05% rời mốc!
+      { open: 44132, high: 44477, low: 43400, close: 43992, volume: 41674,  expect: 'BREAKOUT_CONFIRMED' },
+      { open: 43992, high: 45370, low: 43639, close: 44957, volume: 68805,  expect: 'BREAKOUT_CONFIRMED' },
+      { open: 44957, high: 47289, low: 44821, close: 46392, volume: 148063, expect: 'BREAKOUT_CONFIRMED' }, // Vượt mốc bé $45,825 -> $47,289
+      { open: 46392, high: 47000, low: 45918, close: 46674, volume: 54167,  expect: 'BREAKOUT_CONFIRMED' }, // Hạ nhiệt #1
+      { open: 46674, high: 46966, low: 45501, close: 46404, volume: 43086,  expect: 'NORMAL' }, // Hạ nhiệt #2 -> Ổn định NORMAL!
+    ];
+    // Căn sao cho cây index 12 (BREAKOUT_CONFIRMED) vừa đóng gần Date.now() để test live HardFilter & scoreSetup không bị lệch đồng hồ hệ thống
+    const anchorNow = Date.now();
+    const realSeq = rawSeq.map((b, idx) => ({ ...b, openTime: anchorNow - (13 - idx) * H4 }));
+    const warmBars = Array.from({ length: 12 }, (_, i) => ({
+      openTime: realSeq[0].openTime - (12 - i) * H4, open: 54000 - i * 100, high: 54500 - i * 100, low: 53500 - i * 100, close: 53900 - i * 100, volume: 65000,
+    }));
+
+    const btcBearTA = { aboveEMA200: false, regime: 'TRENDING_DOWN', rsi: { '1d': 42 } };
+    const cleanAltTA = { price: 100, bb: { bandwidth: 5 }, rsi: { '4h': 35, '1d': 40 }, regime: 'SIDEWAYS', atrPct: 2.0 };
+
+    for (const [label, g, scorer, useShortKeys] of [
+      ['bot-h4', guardH4, scorerH4, false],
+      ['bot-new', guardNew, scorerNew, true],
+    ]) {
+      g.resetMajorLevelState({ skipSave: true });
+      g.setBtcYearlyAnchorForTest(anchor2026);
+      try {
+        const toFmt = (arr) => useShortKeys
+          ? arr.map(b => ({ t: b.openTime, o: b.open, h: b.high, l: b.low, c: b.close, v: b.volume }))
+          : arr;
+
+        for (let i = 0; i < realSeq.length; i++) {
+          const bar = realSeq[i];
+          const closeMs = bar.openTime + H4;
+          const slice = [...warmBars, ...realSeq.slice(0, i + 1)];
+          const st = g.updateFromBtcH4Candles(toFmt(slice), { nowMs: closeMs, skipSave: true });
+          assert.strictEqual(st.state.phase, bar.expect, `${label} @ ${new Date(closeMs).toISOString()}: kỳ vọng ${bar.expect}, thực tế ${st.state.phase}`);
+
+          if (bar.expect === 'APPROACH') {
+            const pLong = g.getMajorLevelTradePolicy('SOL', 'LONG', closeMs);
+            const pShort = g.getMajorLevelTradePolicy('SOL', 'SHORT', closeMs);
+            assert.strictEqual(pLong.active, false, `${label}: APPROACH chưa được mở khóa LONG sớm`);
+            assert.strictEqual(pShort.blockToShadow, false, `${label}: APPROACH vẫn cho SHORT chạy bình thường`);
+          }
+          if (bar.expect === 'RECLAIM_EARLY' && i === 10) {
+            const pLong = g.getMajorLevelTradePolicy('SOL', 'LONG', closeMs);
+            const pShort = g.getMajorLevelTradePolicy('SOL', 'SHORT', closeMs);
+            const pGold = g.getMajorLevelTradePolicy('PAXG', 'SHORT', closeMs);
+            assert.strictEqual(pLong.exemptBtcHeadwindVeto, true);
+            assert.strictEqual(pLong.marginMult, 0.75);
+            assert.strictEqual(pLong.btcWaveOverride, 'BTC_NEUTRAL');
+            assert.strictEqual(pLong.scoreBonus, 0);
+            assert.strictEqual(pShort.blockToShadow, false);
+            assert.strictEqual(pShort.minScoreDelta, 1.5);
+            assert.strictEqual(pShort.winProbDeltaPct, 6);
+            assert.strictEqual(pShort.marginMult, 0.5);
+            assert.strictEqual(pGold.active, false, `${label}: PAXG phải miễn trừ khỏi BTC Major Level`);
+            // Kiểm tra Hard Filter miễn trừ EMA200D + bỏ phạt -1 BTC cho SOL LONG khi RECLAIM_EARLY
+            const scRec = scorer.scoreSetup('SOL', 'LONG', cleanAltTA, {}, {}, {}, null, null, btcBearTA, null);
+            assert.strictEqual(scRec.disqualified, false, `${label}: Khi BTC ở RECLAIM_EARLY, Hard Filter phải miễn Veto EMA200D cho SOL LONG, thực tế=${scRec.disqualifyReason}`);
+            assert.strictEqual(scRec.breakdown.btcPenalty, 0, `${label}: Khi BTC ở RECLAIM_EARLY, không phạt -1 BTC cho SOL LONG (cũng chưa thưởng +1)`);
+          }
+          if (bar.expect === 'BREAKOUT_CONFIRMED' && i === 12) {
+            const pLong = g.getMajorLevelTradePolicy('SOL', 'LONG', closeMs);
+            const pShort = g.getMajorLevelTradePolicy('SOL', 'SHORT', closeMs);
+            const pBtcShort = g.getMajorLevelTradePolicy('BTC', 'SHORT', closeMs);
+            assert.strictEqual(pLong.scoreBonus, 1.0);
+            assert.strictEqual(pLong.marginMult, 1.0);
+            assert.strictEqual(pLong.btcWaveOverride, 'BTC_ALIGNED');
+            assert.strictEqual(pShort.blockToShadow, true, `${label}: BREAKOUT_CONFIRMED phải khóa Altcoin SHORT sang Shadow`);
+            assert.strictEqual(pBtcShort.blockToShadow, false, `${label}: BTC/ETH không bị khóa cứng, chỉ siết`);
+            assert.strictEqual(pBtcShort.minScoreDelta, 1.5);
+            const scBreak = scorer.scoreSetup('SOL', 'LONG', cleanAltTA, {}, {}, {}, null, null, btcBearTA, null);
+            assert.strictEqual(scBreak.disqualified, false, `${label}: BREAKOUT_CONFIRMED không được DISQUALIFIED SOL LONG`);
+            assert.strictEqual(scBreak.breakdown.btcPenalty, 1, `${label}: BREAKOUT_CONFIRMED phải gỡ phạt -1 và cộng +1.0đ cho SOL LONG, thực tế=${scBreak.breakdown.btcPenalty}`);
+          }
+        }
+
+        // 3. Kiểm tra tự hủy BROKEN khi 2 nến H4 liên tiếp đóng thủng dưới Mốc To > 1.5%
+        g.resetMajorLevelState({ skipSave: true, keepAnchor: true });
+        const brokenSeq = [
+          ...warmBars,
+          realSeq[5], // APPROACH
+          realSeq[10], // RECLAIM_EARLY
+          { openTime: realSeq[10].openTime + H4,     open: 43100, high: 43200, low: 41600, close: 41800, volume: 150000 }, // -1.9% dưới 42608
+          { openTime: realSeq[10].openTime + 2 * H4, open: 41800, high: 42000, low: 41200, close: 41500, volume: 160000 }, // -2.6% -> BROKEN!
+        ];
+        g.updateFromBtcH4Candles(toFmt(brokenSeq.slice(0, -3)), { nowMs: brokenSeq[brokenSeq.length - 4].openTime + H4, skipSave: true });
+        g.updateFromBtcH4Candles(toFmt(brokenSeq.slice(0, -2)), { nowMs: brokenSeq[brokenSeq.length - 3].openTime + H4, skipSave: true });
+        assert.strictEqual(g.getMajorLevelStatus(brokenSeq[brokenSeq.length - 3].openTime + H4).state.phase, 'RECLAIM_EARLY');
+        g.updateFromBtcH4Candles(toFmt(brokenSeq.slice(0, -1)), { nowMs: brokenSeq[brokenSeq.length - 2].openTime + H4, skipSave: true });
+        const stBroken = g.updateFromBtcH4Candles(toFmt(brokenSeq), { nowMs: brokenSeq[brokenSeq.length - 1].openTime + H4, skipSave: true });
+        assert.strictEqual(stBroken.state.phase, 'NORMAL', `${label}: 2 cây H4 đóng thủng > 1.5% phải tự hủy về NORMAL`);
+
+        // 4. Kiểm tra ghi đè thủ công /bias
+        const tNow = Date.now();
+        const setRes = g.setManualBias('short', 12, tNow, { skipSave: true });
+        assert.strictEqual(setRes.ok, true);
+        assert.strictEqual(g.getMajorLevelTradePolicy('SOL', 'SHORT', tNow).scoreBonus, 1.0);
+        assert.strictEqual(g.getMajorLevelTradePolicy('SOL', 'LONG', tNow).blockToShadow, true);
+        g.setManualBias('auto', 24, tNow, { skipSave: true });
+        assert.strictEqual(g.getMajorLevelTradePolicy('SOL', 'LONG', tNow).active, false);
+      } finally {
+        g.resetMajorLevelState({ skipSave: true });
+      }
+    }
+
+    // 5. Kiểm tra lệnh Telegram /bias & Dashboard API /api/btc-major-level trên cả 2 bot
+    assert.strictEqual(typeof tgH4.COMMANDS['/bias'], 'function', 'bot-h4 Telegram phải đăng ký /bias');
+    assert.strictEqual(typeof tgNew.COMMANDS['/bias'], 'function', 'bot-new Telegram phải đăng ký /bias');
+    const h4Srv = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'dashboard', 'server.js'), 'utf8');
+    const newSrv = fs.readFileSync(path.join(__dirname, '..', 'src', 'dashboard', 'server.js'), 'utf8');
+    assert.ok(h4Srv.includes("'/api/btc-major-level'"), 'bot-h4 Dashboard phải có /api/btc-major-level');
+    assert.ok(newSrv.includes("'/api/btc-major-level'"), 'bot-new Dashboard phải có /api/btc-major-level');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

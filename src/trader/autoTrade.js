@@ -15,6 +15,7 @@ const fs = require('fs');
 const axios = require('axios');
 const { createClient, loadStepSizes, loadLeverageBrackets, calcQuantity, getSymbolTickSizeSync, getSymbolTradeLimitsSync } = require('./binance');
 const btcWaveHarvest = require('./btcWaveHarvest');
+const btcMajorLevelGuard = require('./btcMajorLevelGuard');
 const { isIpBanned } = require('./circuitBreaker');
 const { notifySignals, sendTelegram } = require('../pp369/telegram');
 const { getOnDemandMarketData, getRamCacheStats } = require('../collectors');
@@ -776,6 +777,7 @@ async function getBtcTA() {
     if (k4h && k4h.length >= 20) {
       _lastBtcTA = calcTAFromKlines('BTC', k1h, k4h, k1d, null);
       _lastBtcTATime = now;
+      try { btcMajorLevelGuard.updateFromBtcH4Candles(k4h, { btcTA: _lastBtcTA }); } catch (_) {}
       return _lastBtcTA;
     }
   } catch (err) {
@@ -2695,6 +2697,25 @@ async function startAutoTrade(coins) {
     }
   };
 
+  // ── Đăng ký thông báo Telegram khi BTC chuyển pha Mốc To 369 ──
+  btcMajorLevelGuard.setTransitionHook(({ prevPhase, state }) => {
+    const icon = state.phase === 'BREAKOUT_CONFIRMED' ? '🚀' : (state.phase === 'RECLAIM_EARLY' ? '🔄' : (state.phase === 'APPROACH' ? '📍' : '🌤️'));
+    const effectNote = state.phase === 'BREAKOUT_CONFIRMED'
+      ? `Ưu tiên <b>${state.biasDirection}</b> (+1.0đ, Full Margin) · Tạm khóa chiều ngược sang Shadow`
+      : (state.phase === 'RECLAIM_EARLY'
+        ? `Mở khóa <b>${state.biasDirection}</b> (Margin x0.75) · Siết chiều ngược (+1.5đ, +6% AI, x0.50)`
+        : (state.phase === 'APPROACH'
+          ? `Giữ nguyên bộ lọc gốc — chờ nến H4 đóng Reclaim rõ ràng`
+          : `Mở lại giao dịch 2 chiều bình thường`));
+    sendTelegram(
+      `${icon} <b>MỐC TO BTC 369 [BOT-H4]: ${prevPhase} → ${state.phase}</b>\n` +
+      `━━━━━━━━━━━━━━━━\n` +
+      `• <b>Diễn biến:</b> ${state.reason}\n` +
+      `• <b>Chính sách Altcoin:</b> ${effectNote}\n` +
+      `<i>💡 Ghi đè nhanh: <code>/bias long 24h</code> | <code>/bias short 24h</code> | <code>/bias auto</code></i>`
+    ).catch(() => {});
+  });
+
   // ── Khởi động Web Dashboard Express/Canvas Port 3369 (Phase 5) ──
   // Mặc định port 3369 để tránh xung đột với bot_new (port 3000) trên VPS
   const dashboardPort = parseInt(process.env.DASHBOARD_PORT || (process.env.PORT && process.env.PORT !== '3000' ? process.env.PORT : '3369'), 10);
@@ -4096,11 +4117,13 @@ async function startAutoTrade(coins) {
       }
 
       // ── CHỐT CHẶN ĐIỂM CỨNG (HARD SCORE GATE): VETO NGAY LẬP TỨC NẾU KHÔNG ĐẠT ──
-      if (sig.score < minRequiredScore) {
+      const majorPolicy = btcMajorLevelGuard.getMajorLevelTradePolicy(sym, sig.signal);
+      const effMinRequiredScore = minRequiredScore + (majorPolicy.minScoreDelta || 0);
+      if (sig.score < effMinRequiredScore) {
         scanWindowStats.rejectScore++;
         if (_shouldLogSignal(sym, sig.signal, sig.targetLevel, 'hard_score_gate', 10 * 60 * 1000)) {
           log.system(
-            `[AutoTrade] 🛑 [Confluence Filter] ${sym} (${sig.signal}): Score ${sig.score.toFixed(1)}đ < ${minRequiredScore}đ [${rankTierLabel}] — Bỏ qua (Chưa đủ điểm)`
+            `[AutoTrade] 🛑 [Confluence Filter] ${sym} (${sig.signal}): Score ${sig.score.toFixed(1)}đ < ${effMinRequiredScore}đ [${rankTierLabel}${majorPolicy.minScoreDelta ? ` + Mốc To BTC +${majorPolicy.minScoreDelta}đ` : ''}] — Bỏ qua (Chưa đủ điểm)`
           );
           recordSkippedSignal({
             symbol: sym,
@@ -4113,6 +4136,35 @@ async function startAutoTrade(coins) {
             marketCapRank: rank,
           });
         }
+        return;
+      }
+
+      // ── BTC MỐC TO 369: Chuyển chiều ngược sóng hồi sang Shadow khi BTC đã BREAKOUT_CONFIRMED / Manual /bias ──
+      if (majorPolicy.blockToShadow) {
+        if (_shouldLogSignal(sym, sig.signal, sig.targetLevel, 'btc_major_block', 10 * 60 * 1000)) {
+          log.system(`[AutoTrade] 🧭 [BTC Major Level Block] ${sym} (${sig.signal}): ${majorPolicy.reason} — Chuyển sang Shadow`);
+        }
+        let prelimMajor = null;
+        try {
+          const h4RefM = await fetchH4Reference(sym);
+          const tickM = getEffectiveTickSize(sym, sig.targetLevel);
+          const maxLevM = leverageInfo[sym] ?? leverage;
+          const baseLossM = parseFloat(process.env.MAX_LOSS_PER_TRADE_USD || '3.0');
+          prelimMajor = await calculateTierSLTP(sym, sig.signal, sig.targetLevel, h4RefM, tickM, maxLevM, baseLossM, 1.5, rank, sig.gridWidthPct);
+        } catch (_) {}
+        registerShadowTrade(sig, { winProbability: 0, vetoCategory: 'BTC_MAJOR_LEVEL_OPPOSED', reason: majorPolicy.reason }, {
+          markPrice,
+          marketCapRank: rank,
+          gridWidthPct: sig.gridWidthPct || gridStepPct,
+          leverage: prelimMajor?.leverage,
+          margin: prelimMajor?.margin,
+          tierSlPrice: prelimMajor?.slPrice,
+          tierTpPrice: prelimMajor?.tpPrice,
+          beTriggerPrice: prelimMajor?.beTriggerPrice,
+          slPct: prelimMajor?.slPct,
+          signalMetrics: sig.signalMetrics || null,
+          excludeFromRetrain: true,
+        });
         return;
       }
 
@@ -4476,6 +4528,10 @@ async function startAutoTrade(coins) {
           if ((isLongDir && btcBull) || (!isLongDir && btcBear)) derivedBtcWave = 'BTC_ALIGNED';
           else if ((isLongDir && btcBear) || (!isLongDir && btcBull)) derivedBtcWave = 'BTC_COUNTER';
         }
+        // Bù trễ pha EMA tại Mốc To BTC 369: chuyển BTC_COUNTER -> BTC_NEUTRAL / BTC_ALIGNED khi đã Reclaim/Breakout
+        if (majorPolicy?.btcWaveOverride) {
+          derivedBtcWave = majorPolicy.btcWaveOverride;
+        }
         let derivedTrend = 'TREND_NEUTRAL';
         if (taSymbol) {
           const symBull = taSymbol.trend === 'TĂNG MẠNH' || taSymbol.trend === 'TĂNG';
@@ -4634,6 +4690,20 @@ async function startAutoTrade(coins) {
 
       const aiEval = evaluateSignalWithAI(sig, rawMarketData);
 
+      // Nếu đang ở pha RECLAIM_EARLY và kèo thuộc chiều ngược sóng hồi → nâng ngưỡng AI WinProb thêm +winProbDeltaPct (+6%)
+      if (aiEval.isApproved && majorPolicy?.winProbDeltaPct > 0) {
+        const baseTh = typeof aiEval.threshold === 'number' ? aiEval.threshold : 48;
+        const tightenedTh = baseTh + majorPolicy.winProbDeltaPct;
+        const wpVal = typeof aiEval.winProbability === 'number'
+          ? (aiEval.winProbability <= 1 ? aiEval.winProbability * 100 : aiEval.winProbability)
+          : 0;
+        if (wpVal < tightenedTh) {
+          aiEval.isApproved = false;
+          aiEval.vetoCategory = 'BTC_MAJOR_LEVEL_OPPOSED_TIGHTEN';
+          aiEval.reason = `[BTC Mốc To Siết Ngược Sóng] WinProb ${wpVal.toFixed(1)}% < ${tightenedTh.toFixed(1)}% (${majorPolicy.reason})`;
+        }
+      }
+
       // ── TIÊU CHÍ DUY NHẤT: Đánh giá Rủi ro Toàn diện từ Lõi AI (AI Reviewer Core) ──
       // Toàn bộ các tiêu chí (Trend, S/R, Flow, Volume, BTC Flash, Turnover, M15 Spike, EV R:R) được AI tự học và ra quyết định
       if (!aiEval.isApproved) {
@@ -4772,7 +4842,10 @@ async function startAutoTrade(coins) {
       const targetLossUSD = riskProfile.targetLossUSD;
       const tpRatio = aiEval.isBorderlineApproved ? (aiEval.recommendedTpRatio || 1.50) : riskProfile.tpRatio;
 
-      let tierSetup = await calculateTierSLTP(sym, sig.signal, sig.targetLevel, h4Ref, tickSize, maxAllowed, targetLossUSD, tpRatio, rank, sig.gridWidthPct, null, tradeAmount);
+      const effTradeAmount = (majorPolicy?.marginMult && majorPolicy.marginMult !== 1.0)
+        ? Math.max(5, parseFloat((tradeAmount * majorPolicy.marginMult).toFixed(2)))
+        : tradeAmount;
+      let tierSetup = await calculateTierSLTP(sym, sig.signal, sig.targetLevel, h4Ref, tickSize, maxAllowed, targetLossUSD, tpRatio, rank, sig.gridWidthPct, null, effTradeAmount);
       if (!tierSetup.valid) {
         log.system(`[AutoTrade] ⏭️ ${sym} (${sig.signal}) bỏ qua: ${tierSetup.reason}`);
         return;
@@ -5674,10 +5747,15 @@ async function checkH1RetestSignals(client, activeSymbols, leverageInfo = {}, ac
         continue;
       }
 
-      // ── WHIPSAW_STORM GUARD CHO H1 RETEST ──
+      // ── WHIPSAW_STORM & BTC MỐC TO 369 GUARD CHO H1 RETEST ──
       const whipFreezeRetest = btcWaveHarvest.checkWhipsawEntryFreeze(sym);
       if (whipFreezeRetest.blocked) {
         log.system(`[AutoTrade (Retest H1)] 🌪️ [WHIPSAW_STORM FREEZE] Đóng băng mở lệnh 2 chiều còn ${whipFreezeRetest.remainingMins}p — Tạm hoãn ${sym}`);
+        continue;
+      }
+      const majorPolicyRetest = btcMajorLevelGuard.getMajorLevelTradePolicy(sym, signal);
+      if (majorPolicyRetest.blockToShadow) {
+        log.system(`[AutoTrade (Retest H1)] 🧭 [BTC Major Level Block] ${sym} (${signal}): ${majorPolicyRetest.reason} — Tạm hoãn`);
         continue;
       }
 
@@ -6246,7 +6324,13 @@ async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, ac
         const derivatives = onDemand?.derivatives || null;
         const fearGreed = onDemand?.fearGreed || null;
 
-        // 2. Tầng Hard Filters (fail fast)
+        // 2. Tầng Hard Filters (fail fast) & BTC Mốc To 369
+        const majorPolicyReeval = btcMajorLevelGuard.getMajorLevelTradePolicy(sym, direction);
+        if (majorPolicyReeval.blockToShadow) {
+          log.system(`[ShadowReEval] ⏭️ ${sym} (${direction}, ${elig.ageMinutes}p): Khóa ngược sóng hồi Mốc To BTC (${majorPolicyReeval.phase})`);
+          await new Promise(r => setTimeout(r, 400));
+          continue;
+        }
         const hardFilterReason = checkHardFilters(sym, direction, taSymbol, fundingRate, whaleData, btcTA);
         if (hardFilterReason) {
           log.system(`[ShadowReEval] ⏭️ ${sym} (${direction}, ${elig.ageMinutes}p): Loại bởi Hard Filter (${hardFilterReason})`);
@@ -6294,14 +6378,18 @@ async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, ac
           marketCapRank: rank,
         };
         const scoreRes = scoreSetup(sym, direction, taSymbol, whaleData, derivatives, fundingRate, fearGreed, null, btcTA, freshSigObj);
-        if (!scoreRes || scoreRes.disqualified || typeof scoreRes.total !== 'number' || scoreRes.total < minRequiredScore) {
-          log.system(`[ShadowReEval] ⏭️ ${sym} (${direction}, ${elig.ageMinutes}p): Chưa đủ Confluence (${scoreRes?.total?.toFixed?.(1) ?? 0}đ < ${minRequiredScore}đ${scoreRes?.disqualifyReason ? ` | ${scoreRes.disqualifyReason}` : ''})`);
+        const effMinReeval = minRequiredScore + (majorPolicyReeval.minScoreDelta || 0);
+        if (!scoreRes || scoreRes.disqualified || typeof scoreRes.total !== 'number' || scoreRes.total < effMinReeval) {
+          log.system(`[ShadowReEval] ⏭️ ${sym} (${direction}, ${elig.ageMinutes}p): Chưa đủ Confluence (${scoreRes?.total?.toFixed?.(1) ?? 0}đ < ${effMinReeval}đ${scoreRes?.disqualifyReason ? ` | ${scoreRes.disqualifyReason}` : ''})`);
           await new Promise(r => setTimeout(r, 600));
           continue;
         }
 
         // 5. Tính toán sơ bộ Tier SL/TP & margin động từ NAV hiện tại
-        const tradeAmount = await getDynamicMargin(isTier1, client);
+        const baseTradeAmount = await getDynamicMargin(isTier1, client);
+        const tradeAmount = (majorPolicyReeval.marginMult && majorPolicyReeval.marginMult !== 1.0)
+          ? Math.max(5, parseFloat((baseTradeAmount * majorPolicyReeval.marginMult).toFixed(2)))
+          : baseTradeAmount;
         const maxAllowedLev = (leverageInfo && leverageInfo[sym]) ?? getLeverageCached(sym) ?? 20;
         const baseLoss = parseFloat(process.env.MAX_LOSS_PER_TRADE_USD || '3.0');
         const prelimSetup = await calculateTierSLTP(sym, direction, limitEntry, h4Ref, tickSize, maxAllowedLev, baseLoss, 1.5, rank, gridStepPct, null, tradeAmount);

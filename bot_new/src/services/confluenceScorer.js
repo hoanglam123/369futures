@@ -13,6 +13,8 @@
  */
 
 const { score369Method } = require('../pp369');
+let _btcMajorGuard = null;
+try { _btcMajorGuard = require('./btcMajorLevelGuard'); } catch (_) {}
 
 // ─── Leverage calculator ──────────────────────────────────────────────────────
 
@@ -103,7 +105,9 @@ function checkHardFilters(symbol, direction, ta, fundingRates, whaleData, btcTA)
   }
 
   // ⑤ BTC Trend Headwind Veto đối xứng (Downtrend cấm LONG altcoin, Uptrend cấm SHORT altcoin)
-  if (symbol !== 'BTC' && symbol !== 'ETH' && btcTA) {
+  // Miễn trừ khi BTC vừa xác nhận Reclaim / Breakout đảo chiều tại Mốc To 369 (`exemptBtcHeadwindVeto`)
+  const majorPolicy = _btcMajorGuard ? _btcMajorGuard.getMajorLevelTradePolicy(symbol, direction) : null;
+  if (symbol !== 'BTC' && symbol !== 'ETH' && btcTA && !majorPolicy?.exemptBtcHeadwindVeto) {
     const btcRsi1d = btcTA.rsi?.['1d'] ?? 50;
     if (isLong && btcTA.aboveEMA200 === false && btcTA.regime === 'TRENDING_DOWN' && btcRsi1d > 35) {
       return `BTC dưới EMA200D + TRENDING_DOWN (RSI1D=${btcRsi1d.toFixed(0)}) — không LONG altcoin`;
@@ -434,15 +438,20 @@ function scoreSetup(symbol, direction, ta, whaleData, derivatives, fundingRates,
   const timePenalty = 0;
   const timeReasons = [];
 
-  // BTC headwind: LONG altcoin khi BTC đang TRENDING_DOWN → -1 (áp dụng cả ETH)
+  // BTC headwind & Mốc To BTC 369:
+  const majorPolicy = _btcMajorGuard ? _btcMajorGuard.getMajorLevelTradePolicy(symbol, direction) : null;
   let btcPenalty = 0;
   const btcReasons = [];
-  if (direction === 'LONG' && symbol !== 'BTC' && btcTA) {
+  if (direction === 'LONG' && symbol !== 'BTC' && btcTA && !majorPolicy?.exemptBtcHeadwindVeto) {
     const btcRsi1d = btcTA.rsi?.['1d'] ?? 50;
     if (btcTA.regime === 'TRENDING_DOWN' && btcRsi1d > 35) {
       btcPenalty = -1;
       btcReasons.push(`BTC TRENDING_DOWN (RSI1D=${btcRsi1d.toFixed(0)}) — headwind LONG altcoin (-1)`);
     }
+  }
+  if (majorPolicy?.scoreBonus > 0) {
+    btcPenalty += majorPolicy.scoreBonus;
+    btcReasons.push(`BTC Mốc To (${majorPolicy.phase}) ủng hộ đảo chiều ${direction} (+${majorPolicy.scoreBonus})`);
   }
 
   const total = Math.max(0,

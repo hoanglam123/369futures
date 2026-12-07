@@ -185,7 +185,7 @@ function roundPrice(price, info) {
 // - Ưu tiên TRADE_SIZE_PCT % Wallet Balance (NAV) để mọi lệnh đều cỡ nhau, vẫn chặn trần theo availableBalance
 // - Capped trong [TRADE_MIN_USDT, TRADE_MAX_USDT] hoặc targetMargin
 // - Bảo vệ giá thanh lý: khi có slPct, TUYỆT ĐỐI không đẩy đòn bẩy vượt quá ngưỡng cháy trước SL
-async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, overrideBalance = null, slPct = null) {
+async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, overrideBalance = null, slPct = null, marginMult = 1.0) {
   let balance;
   let navBalance;
   if (overrideBalance !== null && overrideBalance !== undefined) {
@@ -210,6 +210,9 @@ async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, 
     sizeUsdt = Math.min(targetMargin, balance);
   } else {
     sizeUsdt = Math.min(FLAT_TRADE_USDT, balance);
+  }
+  if (typeof marginMult === 'number' && marginMult > 0 && marginMult < 1.0) {
+    sizeUsdt = Math.min(balance, Math.max(Math.min(5, sizeUsdt), parseFloat((sizeUsdt * marginMult).toFixed(2))));
   }
 
   const step = info?.stepSize || Math.pow(10, -(info?.quantityPrecision || 3));
@@ -293,7 +296,7 @@ async function placeNewTrade(trade) {
 
     // 1. Tính qty (truyền trade.slPct để KHÓA TRẦN đòn bẩy an toàn, không bao giờ cháy trước SL)
     const slPctEst = trade.slPct || (slPrice && entryPrice ? Math.abs(entryPrice - slPrice) / entryPrice * 100 : null);
-    const { qty, sizeUsdt, balance, effectiveLeverage } = await calcQty(symbol, entryPrice, leverage, info, trade.margin, null, slPctEst);
+    const { qty, sizeUsdt, balance, effectiveLeverage } = await calcQty(symbol, entryPrice, leverage, info, trade.margin, null, slPctEst, trade.marginMult || 1.0);
     if (qty <= 0) {
       const minStep = info?.minQty || info?.stepSize || 0.001;
       const minLotCost = ((minStep * entryPrice) / leverage).toFixed(2);
@@ -690,7 +693,7 @@ async function placeMarketTrade(trade, currentPrice) {
 
     // 1. Tính qty (truyền slPctEst để KHÓA TRẦN đòn bẩy an toàn, không cháy trước SL)
     const slPctEst = trade.slPct || (slPrice && currentPrice ? Math.abs(currentPrice - slPrice) / currentPrice * 100 : null);
-    const { qty, sizeUsdt, balance, effectiveLeverage } = await calcQty(symbol, currentPrice, leverage, info, trade?.margin, null, slPctEst);
+    const { qty, sizeUsdt, balance, effectiveLeverage } = await calcQty(symbol, currentPrice, leverage, info, trade?.margin, null, slPctEst, trade?.marginMult || 1.0);
     if (qty <= 0) {
       const minStep = info?.minQty || info?.stepSize || 0.001;
       const minLotCost = ((minStep * currentPrice) / leverage).toFixed(2);

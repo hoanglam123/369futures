@@ -11,6 +11,8 @@
  */
 
 const BTC_ETH = new Set(['BTC', 'ETH']);
+let _btcMajorGuard = null;
+try { _btcMajorGuard = require('../trader/btcMajorLevelGuard'); } catch (_) {}
 
 const CORE_TOP50_SYMBOLS = new Set([
   'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LINK',
@@ -140,7 +142,9 @@ function checkHardFilters(symbol, direction, ta, fundingRates, whaleData, btcTA)
   // ④ Áp lực BTC Trend đối xứng (BTC Headwind Veto — cả Downtrend lẫn Uptrend)
   // - BTC dưới EMA200D + TRENDING_DOWN (RSI1D > 35) → CẤM LONG ALTCOIN
   // - BTC trên EMA200D + TRENDING_UP (RSI1D < 65)   → CẤM SHORT ALTCOIN
-  if (cleanSym !== 'BTC' && cleanSym !== 'ETH' && btcTA) {
+  // - Miễn trừ khi BTC đã xác nhận Reclaim / Breakout đảo chiều tại Mốc To 369 (`exemptBtcHeadwindVeto`)
+  const majorPolicy = _btcMajorGuard ? _btcMajorGuard.getMajorLevelTradePolicy(cleanSym, direction) : null;
+  if (cleanSym !== 'BTC' && cleanSym !== 'ETH' && btcTA && !majorPolicy?.exemptBtcHeadwindVeto) {
     const btcRsi1d = btcTA.rsi?.['1d'] ?? 50;
     if (isLong && btcTA.aboveEMA200 === false && btcTA.regime === 'TRENDING_DOWN' && btcRsi1d > 35) {
       return `BTC dưới EMA200D + TRENDING_DOWN (RSI1D=${btcRsi1d.toFixed(0)}) — CẤM LONG ALTCOIN`;
@@ -784,15 +788,22 @@ function scoreSetup(symbol, direction, ta, whaleData, derivatives, fundingRates,
   const timePenalty = 0;
   const timeReasons = [];
 
-  // 4. BTC headwind: LONG altcoin khi BTC đang TRENDING_DOWN → -1 (áp dụng cả ETH)
+  // 4. BTC headwind & Mốc To BTC 369:
+  // - LONG altcoin khi BTC đang TRENDING_DOWN → -1 (miễn trừ khi BTC vừa Reclaim/Breakout tại Mốc To 369)
+  // - Cộng +1.0đ cho chiều đảo chiều khi BTC đã xác nhận BREAKOUT_CONFIRMED / MANUAL_BIAS tại Mốc To
+  const majorPolicy = _btcMajorGuard ? _btcMajorGuard.getMajorLevelTradePolicy(cleanSym, direction) : null;
   let btcPenalty = 0;
   const btcReasons = [];
-  if (direction === 'LONG' && cleanSym !== 'BTC' && btcTA) {
+  if (direction === 'LONG' && cleanSym !== 'BTC' && btcTA && !majorPolicy?.exemptBtcHeadwindVeto) {
     const btcRsi1d = btcTA.rsi?.['1d'] ?? 50;
     if (btcTA.regime === 'TRENDING_DOWN' && btcRsi1d > 35) {
       btcPenalty = -1;
       btcReasons.push(`BTC TRENDING_DOWN (RSI1D=${btcRsi1d.toFixed(0)}) — headwind LONG altcoin (-1)`);
     }
+  }
+  if (majorPolicy?.scoreBonus > 0) {
+    btcPenalty += majorPolicy.scoreBonus;
+    btcReasons.push(`BTC Mốc To (${majorPolicy.phase}) ủng hộ đảo chiều ${direction} (+${majorPolicy.scoreBonus})`);
   }
 
   // Tổng điểm (chuẩn bot-new: Math.max(0, sum), không kẹp trần 10.0, số nguyên)

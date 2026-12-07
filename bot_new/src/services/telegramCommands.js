@@ -276,12 +276,59 @@ async function handleCloseAll(args, chatId) {
   return res;
 }
 
+async function handleBias(args, chatId) {
+  const allowedChat = String(process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (allowedChat && String(chatId || '').trim() !== allowedChat) {
+    log.warn(`[TelegramCommands] 🚫 Từ chối lệnh /bias từ chat_id không hợp lệ: ${chatId || 'unknown'}`);
+    return { ok: false, error: 'UNAUTHORIZED_CHAT' };
+  }
+  let guard;
+  try { guard = require('./btcMajorLevelGuard'); } catch (e) {
+    await sendMessage(`❌ Không nạp được module BtcMajorLevelGuard: ${e.message}`, {}, chatId);
+    return { ok: false, error: e.message };
+  }
+  const tokens = String(args || '').trim().split(/\s+/).filter(Boolean);
+  const sub = (tokens[0] || 'status').toLowerCase();
+
+  if (sub === 'long' || sub === 'short' || sub === 'auto' || sub === 'off' || sub === 'clear') {
+    const hoursRaw = (tokens[1] || '24').replace(/h$/i, '');
+    const res = guard.setManualBias(sub, parseFloat(hoursRaw) || 24);
+    if (!res.ok) {
+      await sendMessage(`⚠️ ${res.error}\nCú pháp: <code>/bias long 24h</code> | <code>/bias short 24h</code> | <code>/bias auto</code>`, {}, chatId);
+      return res;
+    }
+  }
+
+  const st = guard.getMajorLevelStatus();
+  const s = st.state || {};
+  const anc = st.anchor;
+  const mb = st.manualBias;
+  const phaseEmoji = mb ? '🧭' : (s.phase === 'BREAKOUT_CONFIRMED' ? '🚀' : (s.phase === 'RECLAIM_EARLY' ? '🔄' : (s.phase === 'APPROACH' ? '📍' : '🌤️')));
+  const lines = [
+    `${phaseEmoji} <b>TRẠNG THÁI MỐC TO BTC 369 [BOT-NEW]</b>`,
+    DIVIDER,
+    `• <b>Nến H4 đầu năm (từ bot-h4 JSON):</b> ${anc ? `$${anc.lowerPrice} – $${anc.upperPrice} (Bước nhỏ $${anc.step} | Mốc to ±$${anc.majorStep})` : 'Chưa nạp'}`,
+    `• <b>Pha tự động:</b> <b>${s.phase}</b>${s.biasDirection ? ` (Ưu tiên ${s.biasDirection})` : ''}`,
+    `• <b>Chi tiết:</b> <i>${s.reason || 'Bình thường'}</i>`,
+  ];
+  if (mb) {
+    lines.push(`• <b>Ghi đè thủ công:</b> <b>${mb.direction}</b> (còn <b>${mb.remainingHours}h</b>)`);
+  } else {
+    lines.push(`• <b>Ghi đè thủ công:</b> Không (đang chạy Tự động)`);
+  }
+  lines.push(DIVIDER);
+  lines.push(`<i>💡 Lệnh: <code>/bias long 24h</code> · <code>/bias short 24h</code> · <code>/bias auto</code></i>`);
+  await sendMessage(lines.join('\n'), {}, chatId);
+  return { ok: true, status: st };
+}
+
 async function handleHelp(args, chatId) {
   let msg = `🤖 <b>Crypto Bot — Danh sách lệnh</b>\n${DIVIDER}\n`;
   msg += `/status   — Trạng thái bot &amp; giờ bản tin tiếp theo\n`;
   msg += `/trades   — Danh sách lệnh đang theo dõi\n`;
   msg += `/close &lt;COIN&gt; — Đóng ngay 1 vị thế đang mở bằng lệnh MARKET (hủy TP/SL)\n`;
   msg += `/closeall &lt;LONG|SHORT&gt; — Đóng Market toàn bộ vị thế + hủy Limit theo 1 chiều\n`;
+  msg += `/bias [long|short|auto] [24h] — Xem/ghi đè chế độ đảo chiều Mốc To BTC\n`;
   msg += `/stats    — Thống kê thắng/thua tích lũy\n`;
   msg += `/runnow   — Chạy phân tích thị trường ngay\n`;
   msg += `/report   — Kiểm tra TP/SL + báo cáo lịch sử lệnh\n`;
@@ -326,6 +373,7 @@ const COMMANDS = {
   '/trades':    handleTrades,
   '/close':     handleClose,
   '/closeall':  handleCloseAll,
+  '/bias':      handleBias,
   '/stats':     handleStats,
   '/runnow':    handleRunNow,
   '/report':    handleReport,
@@ -382,4 +430,4 @@ function stopPolling() {
   if (pollTimer) clearTimeout(pollTimer);
 }
 
-module.exports = { startPolling, stopPolling, setRunJob, handleClose, handleCloseAll, COMMANDS };
+module.exports = { startPolling, stopPolling, setRunJob, handleClose, handleCloseAll, handleBias, COMMANDS };

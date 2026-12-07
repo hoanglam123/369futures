@@ -46,6 +46,26 @@ const { isIpBanned } = require('./services/rateLimitGuard');
 const binanceTrader = require('./services/binanceTrader');
 const { isDirectionLocked } = require('./services/directionalCircuitBreaker');
 const { isSymbolInCooldown } = require('./services/cooldownManager');
+const btcMajorLevelGuard = require('./services/btcMajorLevelGuard');
+
+// Thông báo Telegram tự động khi BTC chuyển pha tại Mốc To 369 (đồng bộ bot-h4)
+btcMajorLevelGuard.setTransitionHook(({ prevPhase, state }) => {
+  const icon = state.phase === 'BREAKOUT_CONFIRMED' ? '🚀' : (state.phase === 'RECLAIM_EARLY' ? '🔄' : (state.phase === 'APPROACH' ? '📍' : '🌤️'));
+  const effectNote = state.phase === 'BREAKOUT_CONFIRMED'
+    ? `Ưu tiên <b>${state.biasDirection}</b> (+1.0đ, Full Margin) · Tạm khóa chiều ngược sang Shadow`
+    : (state.phase === 'RECLAIM_EARLY'
+      ? `Mở khóa <b>${state.biasDirection}</b> (Margin x0.75) · Siết chiều ngược (+1.5đ, +6% AI, x0.50)`
+      : (state.phase === 'APPROACH'
+        ? `Giữ nguyên bộ lọc gốc — chờ nến H4 đóng Reclaim rõ ràng`
+        : `Mở lại giao dịch 2 chiều bình thường`));
+  sendMessages([
+    `${icon} <b>MỐC TO BTC 369 [BOT-NEW]: ${prevPhase} → ${state.phase}</b>\n` +
+    `━━━━━━━━━━━━━━━━\n` +
+    `• <b>Diễn biến:</b> ${state.reason}\n` +
+    `• <b>Chính sách Altcoin:</b> ${effectNote}\n` +
+    `<i>💡 Ghi đè nhanh: <code>/bias long 24h</code> | <code>/bias short 24h</code> | <code>/bias auto</code></i>`
+  ]).catch(() => {});
+});
 
 const POLL_ROTATION_TTL_MS = parseInt(process.env.POLL_ROTATION_TTL_MS || String(2 * 60 * 1000), 10); // 2 phút xoay vòng sang 8 coin tiếp theo
 const _recentPollingScan = new Map(); // sym -> { level, ts }

@@ -21,6 +21,7 @@ const { isSymbolInCooldown }      = require('./cooldownManager');
 const { isLevelBounceCooldown }   = require('./bounceCancel');
 const { checkBtcFlashStatus }     = require('./btcFlashGuard');
 const { recordOppositeBreadthSignal, checkWhipsawEntryFreeze } = require('./btcWaveHarvest');
+const { getMajorLevelTradePolicy } = require('./btcMajorLevelGuard');
 const { registerShadowTrade, isShadowPositionActive } = require('./shadowTracker');
 const { getMarkPrice, getPrices } = require('../pp369/stream');
 const { fetchH1Historical, fetchM15Recent } = require('./candleCache');
@@ -138,8 +139,20 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
   const isTier1 = FIXED_COINS.includes(symbol);
   const rankTierLabel = isTier1 ? 'Tier 1 Top 50' : 'Tier 2 Altcoin';
 
-  const minRequired = isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2;
+  const majorPolicy = getMajorLevelTradePolicy(symbol, direction);
+  const minRequired = (isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2) + (majorPolicy.minScoreDelta || 0);
   if (score < minRequired) {
+    return null;
+  }
+
+  // ─── CHỐT CHẶN 0B: BTC MỐC TO 369 (KHÓA CHIỀU NGƯỢC SÓNG HỒI SANG SHADOW KHI BREAKOUT_CONFIRMED / /bias) ───
+  if (majorPolicy.blockToShadow) {
+    if (_shouldLogSignal(symbol, direction, 'BTC_MAJOR_BLOCK', 10 * 60_000)) {
+      log.system(`[AutoTrade] 🧭 [BTC Major Level Block] ${symbol} ${direction}: ${majorPolicy.reason} — Chuyển sang Shadow`);
+    }
+    if (!isReeval) {
+      registerShadowTrade({ ...setup, excludeFromRetrain: true }, `BTC_MAJOR_LEVEL_OPPOSED: ${majorPolicy.reason}`);
+    }
     return null;
   }
 
@@ -432,6 +445,17 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
     scoreReasons: setup.reasons || []
   }, marketContext);
 
+  // Siết thêm ngưỡng AI WinProb (+6%) cho chiều ngược sóng hồi ở pha RECLAIM_EARLY tại Mốc To BTC
+  if (gateResult.isApproved && majorPolicy?.winProbDeltaPct > 0) {
+    const baseThPct = typeof gateResult.approvalThresholdPct === 'number' ? gateResult.approvalThresholdPct : 48.0;
+    const tightenedThPct = baseThPct + majorPolicy.winProbDeltaPct;
+    const actualWpPct = parseFloat(((gateResult.winProbability || 0) * 100).toFixed(1));
+    if (actualWpPct < tightenedThPct) {
+      gateResult.isApproved = false;
+      gateResult.reason = `[BTC Mốc To Siết Ngược Sóng] WinProb ${actualWpPct.toFixed(1)}% < ${tightenedThPct.toFixed(1)}% (${majorPolicy.reason})`;
+    }
+  }
+
   if (!gateResult.isApproved) {
     _engineScanStats.rejectGatekeeper++;
     if (!isReeval) {
@@ -498,6 +522,10 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
     : (isReeval ? 'ShadowReEval AI APPROVED' : 'AI APPROVED');
   log.system(`[AutoTrade] 🟢 [${approveTag}] ${symbol} (${direction}) — Xác suất thắng ${(gateResult.winProbability * 100).toFixed(1)}% (ngưỡng ${thPctLabel}%) | NetEV +${gateResult.expectedValueRoi}% ROI | TP ${tierSetup.rrRatio}R [Risk Gatekeeper]`);
 
+  const finalMargin = (majorPolicy?.marginMult && majorPolicy.marginMult !== 1.0 && Number(tierSetup.margin) > 0)
+    ? Math.max(5, parseFloat((tierSetup.margin * majorPolicy.marginMult).toFixed(2)))
+    : tierSetup.margin;
+
   // 4. Sinh đối tượng trade chuẩn cho bot_new
   const trade = {
     id: `${symbol}_${direction}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -511,7 +539,8 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
     beTriggerPrice: tierSetup.beTriggerPrice,
     beSlPrice: tierSetup.beSlPrice,
     leverage: tierSetup.leverage,
-    margin: tierSetup.margin,
+    margin: finalMargin,
+    marginMult: majorPolicy?.marginMult || 1.0,
     confluenceScore: score,
     confidence: setup.confidence || 75,
     rrRatio: tierSetup.rrRatio,

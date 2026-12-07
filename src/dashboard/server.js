@@ -1296,6 +1296,7 @@ function createDashboardServer() {
         '/api/funding/history': apiFundingHistory,
         '/api/cooldown': apiCooldown,
         '/api/wave-harvest': () => { try { return require('../trader/btcWaveHarvest').getWaveHarvestStatus(); } catch (e) { return { error: e.message }; } },
+        '/api/btc-major-level': () => { try { return require('../trader/btcMajorLevelGuard').getMajorLevelStatus(); } catch (e) { return { error: e.message }; } },
         '/api/log-dates': apiLogDates,
         '/api/logs': () => apiLogs(req.url),
       };
