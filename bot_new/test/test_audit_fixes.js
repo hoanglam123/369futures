@@ -2429,6 +2429,106 @@ async function run() {
     }
   });
 
+  await test('Hotfix WHIPSAW_STORM 07/12 (Case thật 04/12, 05/12, 06/12): Đếm ngược đúng 30p (không kẹt 3h), không bật lại sau mở khóa sớm, bắt đúng bão lastImpulseAt & fix undefinedp', async () => {
+    const waveNew = require('../src/services/btcWaveHarvest');
+    const waveH4 = require('../../src/trader/btcWaveHarvest');
+
+    for (const [label, mod] of [['bot-new', waveNew], ['bot-h4', waveH4]]) {
+      mod.resetWaveState();
+      try {
+        // ─── CASE 1 (04/12 15:22 BIG_DUMP + 15:33 FLASH_PUMP): Không tự kéo dài khóa 3 tiếng & format sạch ───
+        const t1522 = Date.UTC(2026, 11, 4, 8, 22, 0);
+        const t1533 = Date.UTC(2026, 11, 4, 8, 33, 11);
+        const dumpKlines = [
+          ...Array.from({ length: 14 }, (_, i) => ({ openTime: t1522 - (16 - i) * 900_000, open: 52600, high: 52663, low: 52400, close: 52500, volume: 3000 })),
+          { openTime: t1522 - 2 * 900_000, open: 52500, high: 52550, low: 50500, close: 50600, volume: 11000 },
+          { openTime: t1522 - 1 * 900_000, open: 50600, high: 50700, low: 50144, close: 50300, volume: 9000 },
+        ];
+        mod.updateBigWaveFromBtcKlines(dumpKlines, t1522);
+        mod.recordBtcFlashEvent({ activeFlash: 'FLASH_PUMP', severity: 'MODERATE', velocityPct: 1.0185116974768946, reason: 'BTC tăng +1.02%' }, t1533);
+
+        const fr0 = mod.checkWhipsawEntryFreeze('APE', t1533);
+        assert.strictEqual(fr0.blocked, true, `${label}: Phải bật WHIPSAW_STORM lúc 15:33`);
+        assert.strictEqual(fr0.remainingMins, 30, `${label}: Ban đầu phải còn 30p`);
+        assert.strictEqual(fr0.remainingMin, 30, `${label}: Alias remainingMin phải = 30 (không undefined)`);
+        assert.ok(fr0.reason.includes('+1.02%') && !fr0.reason.includes('1.0185116'), `${label}: movePct phải làm tròn 2 chữ số thập phân, thực tế=${fr0.reason}`);
+
+        // Quét nến M15 lặp lại sau 10p và 25p: remainingMins PHẢI giảm dần (20p -> 5p), KHÔNG bao giờ reset về 30p!
+        mod.updateBigWaveFromBtcKlines(dumpKlines, t1533 + 10 * 60_000);
+        assert.strictEqual(mod.isWhipsawStormActive(t1533 + 10 * 60_000).remainingMins, 20, `${label}: Sau 10p phải còn 20p (không tự gia hạn về 30p)`);
+        mod.updateBigWaveFromBtcKlines(dumpKlines, t1533 + 25 * 60_000);
+        assert.strictEqual(mod.isWhipsawStormActive(t1533 + 25 * 60_000).remainingMins, 5, `${label}: Sau 25p phải còn 5p`);
+
+        // Sau 31p (16:04): phải tự mở khóa và quét nến tiếp lúc +32p / +60p TUYỆT ĐỐI KHÔNG tự bật lại!
+        mod.updateBigWaveFromBtcKlines(dumpKlines, t1533 + 31 * 60_000);
+        assert.strictEqual(mod.isWhipsawStormActive(t1533 + 31 * 60_000).active, false, `${label}: Sau 31p phải hết khóa WHIPSAW_STORM`);
+        mod.updateBigWaveFromBtcKlines(dumpKlines, t1533 + 32 * 60_000);
+        assert.strictEqual(mod.isWhipsawStormActive(t1533 + 32 * 60_000).active, false, `${label}: Không được bật lại WHIPSAW_STORM trên cặp sóng cũ lúc +32p`);
+
+        // ─── CASE 2 (06/12 07:45 BIG_DUMP + 08:00 BIG_PUMP → mở khóa sớm → 15s sau quét lại): KHÔNG bật lại! ───
+        mod.resetWaveState();
+        const t0745 = Date.UTC(2026, 11, 6, 0, 45, 0);
+        const t0800 = Date.UTC(2026, 11, 6, 1, 0, 0);
+        const t0816 = Date.UTC(2026, 11, 6, 1, 16, 0);
+        const dump0745 = [
+          ...Array.from({ length: 14 }, (_, i) => ({ openTime: t0745 - (16 - i) * 900_000, open: 43400, high: 43459, low: 43200, close: 43300, volume: 3000 })),
+          { openTime: t0745 - 2 * 900_000, open: 43300, high: 43350, low: 42600, close: 42700, volume: 6000 },
+          { openTime: t0745 - 1 * 900_000, open: 42700, high: 42750, low: 42519, close: 42600, volume: 5500 },
+        ];
+        const pump0800 = [
+          ...Array.from({ length: 14 }, (_, i) => ({ openTime: t0800 - (16 - i) * 900_000, open: 42600, high: 42700, low: 42519, close: 42650, volume: 3000 })),
+          { openTime: t0800 - 2 * 900_000, open: 42650, high: 43393, low: 42620, close: 43350, volume: 6200 },
+          { openTime: t0800 - 1 * 900_000, open: 43350, high: 43450, low: 43200, close: 43380, volume: 4000 },
+        ];
+        const calm0816 = [
+          ...Array.from({ length: 18 }, (_, i) => ({ openTime: t0816 - (21 - i) * 900_000, open: 43300, high: 43450, low: 43150, close: 43300, volume: 3500 })),
+          { openTime: t0816 - 3 * 900_000, open: 43300, high: 43400, low: 43220, close: 43320, volume: 2400 },
+          { openTime: t0816 - 2 * 900_000, open: 43320, high: 43420, low: 43240, close: 43340, volume: 2300 },
+          { openTime: t0816 - 1 * 900_000, open: 43340, high: 43380, low: 43300, close: 43350, volume: 1200 },
+        ];
+        mod.updateBigWaveFromBtcKlines(dump0745, t0745);
+        mod.updateBigWaveFromBtcKlines(pump0800, t0800);
+        assert.strictEqual(mod.isWhipsawStormActive(t0800).active, true, `${label}: 07:45 dump + 08:00 pump phải bật WHIPSAW_STORM`);
+        // Mở khóa sớm lúc 08:16 nhờ 2 nến M15 hạ nhiệt
+        mod.updateBigWaveFromBtcKlines(calm0816, t0816);
+        assert.strictEqual(mod.isWhipsawStormActive(t0816).active, false, `${label}: Phải mở khóa sớm lúc 08:16`);
+        // 15 giây sau quét lại nến pump0800 (vẫn còn 2h wave cũ trong RAM) → TUYỆT ĐỐI KHÔNG tự bật lại!
+        mod.updateBigWaveFromBtcKlines(pump0800, t0816 + 15_000);
+        assert.strictEqual(mod.isWhipsawStormActive(t0816 + 15_000).active, false, `${label}: 15s sau mở khóa sớm KHÔNG được tự kích hoạt lại WHIPSAW_STORM!`);
+        // 4 phút sau (08:20) có 1 cú Flash Pump đơn lẻ → KHÔNG được ghép với dump cũ 07:45 trước khi mở khóa!
+        mod.recordBtcFlashEvent({ activeFlash: 'FLASH_PUMP', severity: 'MODERATE', velocityPct: 1.4, reason: 'Breakout +1.4%' }, t0816 + 4 * 60_000);
+        assert.strictEqual(mod.isWhipsawStormActive(t0816 + 4 * 60_000).active, false, `${label}: 1 cú breakout đơn lẻ sau khi hết bão không được ghép với sóng cũ trước bão`);
+
+        // ─── CASE 3 (05/12 16:23 BIG_DUMP cũ → 17:38 FLASH_PUMP +3.94% → 17:49 FLASH_DUMP -1.57% → 18:00 FLASH_PUMP +1.51%): PHẢI BẮT ĐÚNG BÃO 2 ĐẦU! ───
+        mod.resetWaveState();
+        const t1623 = Date.UTC(2026, 11, 5, 9, 23, 0);
+        const t1738 = Date.UTC(2026, 11, 5, 10, 38, 38);
+        const t1749 = Date.UTC(2026, 11, 5, 10, 49, 53);
+        const t1800 = Date.UTC(2026, 11, 5, 11, 0, 14);
+        mod.updateBigWaveFromBtcKlines(dump0745, t1623); // BIG_DUMP cũ lúc 16:23
+        mod.recordBtcFlashEvent({ activeFlash: 'FLASH_PUMP', severity: 'SEVERE', velocityPct: 3.94, reason: 'BTC tăng +3.94%' }, t1738);
+        assert.strictEqual(mod.isWhipsawStormActive(t1738).active, false, `${label}: 16:23 -> 17:38 cách 75p (> 45p) chưa phải bão 2 đầu`);
+        // 11 phút sau (17:49): FLASH_DUMP mới cập nhật lastImpulseAt = 17:49 → |17:49 - 17:38| = 11p <= 45p → PHẢI KÍCH HOẠT WHIPSAW_STORM!
+        mod.recordBtcFlashEvent({ activeFlash: 'FLASH_DUMP', severity: 'MODERATE', velocityPct: -1.57, reason: 'BTC xả -1.57%' }, t1749);
+        assert.strictEqual(mod.isWhipsawStormActive(t1749).active, true, `${label}: 17:38 PUMP +3.94% rồi 17:49 DUMP -1.57% (11p) PHẢI kích hoạt WHIPSAW_STORM dù có BIG_DUMP cũ lúc 16:23!`);
+        // 10 phút sau (18:00): FLASH_PUMP mới trong bão → gia hạn nhưng KHÔNG vượt trần 45p tính từ 17:49 (<= 18:34:53)
+        mod.recordBtcFlashEvent({ activeFlash: 'FLASH_PUMP', severity: 'MODERATE', velocityPct: 1.51, reason: 'BTC tăng +1.51%' }, t1800);
+        const st1800 = mod.isWhipsawStormActive(t1800);
+        assert.strictEqual(st1800.active, true);
+        assert.ok(st1800.expiresAt <= t1749 + 45 * 60_000, `${label}: Trần khóa WHIPSAW_STORM không được vượt 45p từ lúc bật bão`);
+        assert.strictEqual(mod.isWhipsawStormActive(t1749 + 46 * 60_000).active, false, `${label}: Sau 46p phải chắc chắn hết khóa WHIPSAW_STORM`);
+      } finally {
+        mod.resetWaveState();
+      }
+    }
+
+    // Xác nhận signalEngine & autoTrade không còn đọc nhầm remainingMin
+    const seSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'signalEngine.js'), 'utf8');
+    const h4Src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    assert.ok(seSrc.includes('whipFreeze.remainingMins') && !seSrc.includes('whipFreeze.remainingMin}'), 'signalEngine phải dùng whipFreeze.remainingMins');
+    assert.ok(h4Src.includes('whipFreeze.remainingMins') && h4Src.includes('whipFreezeRetest.remainingMins'), 'autoTrade phải dùng remainingMins');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

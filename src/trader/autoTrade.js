@@ -4253,7 +4253,7 @@ async function startAutoTrade(coins) {
       const whipFreeze = btcWaveHarvest.checkWhipsawEntryFreeze(sym);
       if (whipFreeze.blocked) {
         if (_shouldLogSignal(sym, sig.signal, sig.targetLevel, 'whipsaw_storm_freeze', 5 * 60 * 1000)) {
-          log.system(`[AutoTrade] 🌪️ [WHIPSAW_STORM FREEZE] ${sym} ${sig.signal}: Đóng băng mở lệnh 2 chiều còn ${whipFreeze.remainingMin}p (${whipFreeze.reason})`);
+          log.system(`[AutoTrade] 🌪️ [WHIPSAW_STORM FREEZE] ${sym} ${sig.signal}: Đóng băng mở lệnh 2 chiều còn ${whipFreeze.remainingMins}p (${whipFreeze.reason})`);
         }
         return;
       }
@@ -5677,7 +5677,7 @@ async function checkH1RetestSignals(client, activeSymbols, leverageInfo = {}, ac
       // ── WHIPSAW_STORM GUARD CHO H1 RETEST ──
       const whipFreezeRetest = btcWaveHarvest.checkWhipsawEntryFreeze(sym);
       if (whipFreezeRetest.blocked) {
-        log.system(`[AutoTrade (Retest H1)] 🌪️ [WHIPSAW_STORM FREEZE] Đóng băng mở lệnh 2 chiều còn ${whipFreezeRetest.remainingMin}p — Tạm hoãn ${sym}`);
+        log.system(`[AutoTrade (Retest H1)] 🌪️ [WHIPSAW_STORM FREEZE] Đóng băng mở lệnh 2 chiều còn ${whipFreezeRetest.remainingMins}p — Tạm hoãn ${sym}`);
         continue;
       }
 

@@ -32,6 +32,7 @@ const BREADTH_WINDOW_MS      = parseInt(process.env.WAVE_BREADTH_WINDOW_MIN || '
 const REVERSAL_COOLDOWN_MS   = parseInt(process.env.WAVE_REVERSAL_COOLDOWN_MIN || '20', 10) * 60_000;
 const WHIPSAW_PAIR_WINDOW_MS = parseInt(process.env.BTC_WHIPSAW_PAIR_MIN || '45', 10) * 60_000;
 const WHIPSAW_LOCK_MS        = parseInt(process.env.BTC_WHIPSAW_LOCK_MIN || '30', 10) * 60_000;
+const WHIPSAW_MAX_LOCK_MS    = parseInt(process.env.BTC_WHIPSAW_MAX_LOCK_MIN || '45', 10) * 60_000;
 const WHIPSAW_EXEMPT_SYMBOLS = new Set(['PAXG', 'XAU', 'XAG']);
 const MIN_NOTIONAL_SAFE_USDT = 5.5;
 
@@ -48,6 +49,8 @@ let _bigWaves = {
 };
 
 let _whipsawStorm = null;
+let _lastWhipsawPairKey = null;
+let _lastWhipsawEndedAt = 0;
 
 const _breadthSignals = {
   LONG:  new Map(),
@@ -62,6 +65,8 @@ const _lastReversalTriggeredAt = {
 function resetWaveState() {
   _bigWaves = { BIG_DUMP: null, BIG_PUMP: null };
   _whipsawStorm = null;
+  _lastWhipsawPairKey = null;
+  _lastWhipsawEndedAt = 0;
   _breadthSignals.LONG.clear();
   _breadthSignals.SHORT.clear();
   _lastReversalTriggeredAt.LONG = 0;
@@ -76,6 +81,7 @@ function _pruneExpiredWaves(nowMs = Date.now()) {
   }
   if (_whipsawStorm && nowMs > _whipsawStorm.expiresAt) {
     log.system(`[WaveHarvest] 🌤️ Bão quét 2 đầu BTC (WHIPSAW_STORM) đã hết thời gian khóa — Mở khóa mở lệnh mới bình thường.`);
+    _lastWhipsawEndedAt = nowMs;
     _whipsawStorm = null;
   }
 }
@@ -86,37 +92,55 @@ function _checkAndActivateWhipsawStorm(nowMs = Date.now()) {
   const pump = _bigWaves.BIG_PUMP;
   if (!dump || !pump) return _whipsawStorm;
 
-  const gapMs = Math.abs(dump.triggeredAt - pump.triggeredAt);
+  const dumpTs = dump.lastImpulseAt || dump.triggeredAt;
+  const pumpTs = pump.lastImpulseAt || pump.triggeredAt;
+  const gapMs = Math.abs(dumpTs - pumpTs);
   if (gapMs > WHIPSAW_PAIR_WINDOW_MS) return _whipsawStorm;
 
+  const latestTs = Math.max(dumpTs, pumpTs);
+  const earliestTs = Math.min(dumpTs, pumpTs);
+  const pairKey = `${dumpTs}_${pumpTs}`;
   const gapMin = Math.round(gapMs / 60_000);
-  const reason = `BTC quét 2 đầu trong ${gapMin}p (Pump +${pump.movePct || 0}% & Dump -${dump.movePct || 0}%)`;
-  const isNew = !_whipsawStorm;
+  const pumpPctStr = Number(pump.movePct || 0).toFixed(2);
+  const dumpPctStr = Number(dump.movePct || 0).toFixed(2);
+  const reason = `BTC quét 2 đầu trong ${gapMin}p (Pump +${pumpPctStr}% & Dump -${dumpPctStr}%)`;
 
-  if (isNew) {
+  if (!_whipsawStorm) {
+    if (pairKey === _lastWhipsawPairKey) return null;
+    if ((nowMs - latestTs) > WHIPSAW_LOCK_MS) return null;
+    if (_lastWhipsawEndedAt > 0 && earliestTs < _lastWhipsawEndedAt) return null;
+
     _whipsawStorm = {
       triggeredAt: nowMs,
       expiresAt: nowMs + WHIPSAW_LOCK_MS,
       reason,
       gapMin,
+      pairKey,
       harvestExecutedAt: null,
     };
+    _lastWhipsawPairKey = pairKey;
     log.warn(`[WaveHarvest] 🌪️ PHÁT HIỆN BÃO QUÉT 2 ĐẦU (WHIPSAW_STORM): ${reason} — Đóng băng mở lệnh mới CẢ 2 CHIỀU ${Math.round(WHIPSAW_LOCK_MS / 60_000)}p, thu hoạch lãi nhanh & TẮT cắt sớm lệnh âm!`);
-  } else {
-    _whipsawStorm.expiresAt = Math.max(_whipsawStorm.expiresAt, nowMs + WHIPSAW_LOCK_MS);
+  } else if (pairKey !== _whipsawStorm.pairKey) {
+    const maxAllowedExpiry = _whipsawStorm.triggeredAt + WHIPSAW_MAX_LOCK_MS;
+    _whipsawStorm.expiresAt = Math.min(maxAllowedExpiry, Math.max(_whipsawStorm.expiresAt, nowMs + WHIPSAW_LOCK_MS));
+    _whipsawStorm.pairKey = pairKey;
     _whipsawStorm.reason = reason;
+    _whipsawStorm.gapMin = gapMin;
+    _lastWhipsawPairKey = pairKey;
   }
   return _whipsawStorm;
 }
 
 function isWhipsawStormActive(nowMs = Date.now()) {
   _pruneExpiredWaves(nowMs);
-  if (!_whipsawStorm) return { active: false, remainingMins: 0, reason: '' };
+  if (!_whipsawStorm) return { active: false, remainingMins: 0, remainingMin: 0, reason: '' };
+  const rem = Math.max(1, Math.ceil((_whipsawStorm.expiresAt - nowMs) / 60_000));
   return {
     active: true,
     triggeredAt: _whipsawStorm.triggeredAt,
     expiresAt: _whipsawStorm.expiresAt,
-    remainingMins: Math.max(1, Math.ceil((_whipsawStorm.expiresAt - nowMs) / 60_000)),
+    remainingMins: rem,
+    remainingMin: rem,
     reason: _whipsawStorm.reason,
     harvestExecutedAt: _whipsawStorm.harvestExecutedAt || null,
   };
@@ -131,6 +155,7 @@ function checkWhipsawEntryFreeze(symbol = null, nowMs = Date.now()) {
   return {
     blocked: true,
     remainingMins: st.remainingMins,
+    remainingMin: st.remainingMins,
     reason: `WHIPSAW_STORM (${st.reason}) — đóng băng mở lệnh mới cả 2 chiều còn ${st.remainingMins}p`,
   };
 }
@@ -159,7 +184,7 @@ function recordBtcFlashEvent(evt, nowMs = Date.now()) {
   _pruneExpiredWaves(nowMs);
 
   const flashType = evt.activeFlash;
-  const movePct = Math.abs(Number(evt.velocityPct || evt.movePct || 0));
+  const movePct = parseFloat(Math.abs(Number(evt.velocityPct || evt.movePct || 0)).toFixed(2));
   const reason = evt.reason || flashType;
 
   if (flashType === 'FLASH_DUMP') {
@@ -175,8 +200,9 @@ function recordBtcFlashEvent(evt, nowMs = Date.now()) {
     _bigWaves.BIG_DUMP = {
       waveType: 'BIG_DUMP',
       triggeredAt: prev?.triggeredAt || nowMs,
+      lastImpulseAt: nowMs,
       expiresAt: nowMs + BIG_WAVE_WINDOW_MS,
-      movePct: Math.max(movePct, prev?.movePct || 0),
+      movePct: parseFloat(Math.max(movePct, prev?.movePct || 0).toFixed(2)),
       volRatio: prev?.volRatio || null,
       source: prev?.source || `BTC_FLASH_${newSev}`,
       reason,
@@ -207,8 +233,9 @@ function recordBtcFlashEvent(evt, nowMs = Date.now()) {
     _bigWaves.BIG_PUMP = {
       waveType: 'BIG_PUMP',
       triggeredAt: prev?.triggeredAt || nowMs,
+      lastImpulseAt: nowMs,
       expiresAt: nowMs + BIG_WAVE_WINDOW_MS,
-      movePct: Math.max(movePct, prev?.movePct || 0),
+      movePct: parseFloat(Math.max(movePct, prev?.movePct || 0).toFixed(2)),
       volRatio: prev?.volRatio || null,
       source: prev?.source || `BTC_FLASH_${newSev}`,
       reason,
@@ -264,8 +291,9 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
       _bigWaves.BIG_DUMP = {
         waveType: 'BIG_DUMP',
         triggeredAt: prev?.triggeredAt || nowMs,
+        lastImpulseAt: prev?.lastImpulseAt || prev?.triggeredAt || nowMs,
         expiresAt: nowMs + BIG_WAVE_WINDOW_MS,
-        movePct: Math.max(parseFloat(swingPct.toFixed(2)), prev?.movePct || 0),
+        movePct: parseFloat(Math.max(parseFloat(swingPct.toFixed(2)), prev?.movePct || 0).toFixed(2)),
         volRatio: parseFloat(peakVolRatio.toFixed(2)),
         source: prev?.source || 'BTC_M15_IMPULSE_2H',
         reason: `BTC giảm mạnh -${swingPct.toFixed(2)}% trong 2h (Vol ${peakVolRatio.toFixed(1)}x MA20: $${highVal.toFixed(0)} → $${lowVal.toFixed(0)})`,
@@ -287,8 +315,9 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
       _bigWaves.BIG_PUMP = {
         waveType: 'BIG_PUMP',
         triggeredAt: prev?.triggeredAt || nowMs,
+        lastImpulseAt: prev?.lastImpulseAt || prev?.triggeredAt || nowMs,
         expiresAt: nowMs + BIG_WAVE_WINDOW_MS,
-        movePct: Math.max(parseFloat(rallyPct.toFixed(2)), prev?.movePct || 0),
+        movePct: parseFloat(Math.max(parseFloat(rallyPct.toFixed(2)), prev?.movePct || 0).toFixed(2)),
         volRatio: parseFloat(peakVolRatio.toFixed(2)),
         source: prev?.source || 'BTC_M15_IMPULSE_2H',
         reason: `BTC tăng mạnh +${rallyPct.toFixed(2)}% trong 2h (Vol ${peakVolRatio.toFixed(1)}x MA20: $${lowVal.toFixed(0)} → $${highVal.toFixed(0)})`,
@@ -317,6 +346,7 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
     const v2 = avgVol > 0 ? (Number(c2?.volume || 0) / avgVol) : 99;
     if (r1 < 0.60 && r2 < 0.60 && v1 < 1.3 && v2 < 1.3) {
       log.system(`[WaveHarvest] 🌤️ 2 nến M15 BTC đã hạ nhiệt (Range ${r2.toFixed(2)}% / ${r1.toFixed(2)}%, Vol ${v2.toFixed(1)}x / ${v1.toFixed(1)}x) → Mở khóa sớm WHIPSAW_STORM!`);
+      _lastWhipsawEndedAt = nowMs;
       _whipsawStorm = null;
     }
   }

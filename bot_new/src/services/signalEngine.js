@@ -162,7 +162,7 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
   const whipFreeze = checkWhipsawEntryFreeze(symbol);
   if (whipFreeze.blocked) {
     if (_shouldLogSignal(symbol, direction, 'WHIPSAW_FREEZE', 5 * 60_000)) {
-      log.system(`[AutoTrade] 🌪️ [WHIPSAW_STORM FREEZE] ${symbol} ${direction}: Đóng băng mở lệnh 2 chiều còn ${whipFreeze.remainingMin}p (${whipFreeze.reason})`);
+      log.system(`[AutoTrade] 🌪️ [WHIPSAW_STORM FREEZE] ${symbol} ${direction}: Đóng băng mở lệnh 2 chiều còn ${whipFreeze.remainingMins}p (${whipFreeze.reason})`);
     }
     return null;
   }
