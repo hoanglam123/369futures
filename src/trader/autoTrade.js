@@ -150,6 +150,7 @@ const ENABLE_DEFENSIVE_ESCAPE = false;
 // Debounce map: key → timestamp lần đặt lệnh gần nhất
 const _fired = new Map();
 const bounceCancelledLevels = new Map(); // key: sym_targetLevel -> expireTimestamp (20 phút cooldown thích ứng)
+const nearMissAttemptCooldown = new Map(); // key: sym_dir_level -> expireTimestamp (15p cooldown khi Near-Miss không đạt SL/TP)
 
 // Thời gian chờ xác nhận duy trì nảy xa trước khi hủy lệnh LIMIT theo cơ chế Bounce Cancel (mặc định 180s = 3 phút)
 const BOUNCE_CANCEL_WAIT_SEC = parseInt(process.env.BOUNCE_CANCEL_WAIT_SECONDS || '180', 10);
@@ -223,6 +224,12 @@ function pruneMemoryCaches() {
   for (const [k, ts] of _fired.entries()) {
     if (now - ts > 10 * 60 * 1000) {
       _fired.delete(k);
+    }
+  }
+  // 3b. Dọn dẹp nearMissAttemptCooldown
+  for (const [k, exp] of nearMissAttemptCooldown.entries()) {
+    if (now >= exp) {
+      nearMissAttemptCooldown.delete(k);
     }
   }
   // 4. Kích hoạt dọn rác V8 chủ động mỗi 5 phút (nếu có cờ --expose-gc) để duy trì RAM ~100MB
@@ -1866,8 +1873,10 @@ async function startAutoTrade(coins) {
   const limitTimeoutMs = limitTimeoutMinutes * 60_000;
   const h1RetestLimitTimeoutMinutes = enableLegacyLimitTimeout ? parseInt(process.env.H1_RETEST_LIMIT_TIMEOUT_MINUTES || '60', 10) : 0;
   const h1RetestLimitTimeoutMs = h1RetestLimitTimeoutMinutes * 60_000;
-  const limitTouchedTimeoutMinutes = parseInt(process.env.LIMIT_TOUCHED_TIMEOUT_MINUTES || '10', 10);
+  const rawTouchedTimeoutMin = parseInt(process.env.LIMIT_TOUCHED_TIMEOUT_MINUTES ?? '15', 10);
+  const limitTouchedTimeoutMinutes = (Number.isFinite(rawTouchedTimeoutMin) && rawTouchedTimeoutMin > 0) ? rawTouchedTimeoutMin : 0;
   const limitTouchedTimeoutMs = limitTouchedTimeoutMinutes * 60_000;
+  const limitTouchedCooldownMinutes = Math.max(5, parseInt(process.env.LIMIT_TOUCHED_COOLDOWN_MINUTES || '30', 10));
   const parsedReevalHours = parseFloat(process.env.PENDING_LIMIT_REEVAL_HOURS || '2');
   const pendingLimitReevalHours = (Number.isFinite(parsedReevalHours) && parsedReevalHours > 0) ? parsedReevalHours : 2;
   const pendingLimitReevalMs = Math.max(0.25, pendingLimitReevalHours) * 3_600_000;
@@ -2965,19 +2974,23 @@ async function startAutoTrade(coins) {
             }
           }
 
-          const isTouchedTimeout = meta?.hasTouchedEntry === true && (now - (meta.touchedTime || order.time)) > limitTouchedTimeoutMs;
+          const isTouchedTimeout = limitTouchedTimeoutMinutes > 0 && meta?.hasTouchedEntry === true && (now - (meta.touchedTime || order.time)) > limitTouchedTimeoutMs;
           const isNormalTimeout = enableLegacyLimitTimeout && curTimeoutMinutes > 0 && (now - order.time) > curTimeoutMs;
 
           if (order.type === 'LIMIT' && (isNormalTimeout || isTouchedTimeout)) {
             const exitType = isTouchedTimeout ? 'LIMIT_TOUCHED_TIMEOUT' : 'LIMIT_TIMEOUT';
             const typeLabel = isTouchedTimeout
-              ? `đã chạm/vượt Entry ($${entryPrice}) quá ${limitTouchedTimeoutMinutes} phút không khớp`
+              ? `đã áp sát Entry ($${entryPrice}, ±0.12%) quá ${limitTouchedTimeoutMinutes} phút không khớp`
               : (isH1Retest ? `Retest H1 treo quá ${curTimeoutMinutes} phút` : `thường treo quá ${curTimeoutMinutes} phút`);
 
             log.system(`[AutoTrade] Lệnh LIMIT của ${sym} ${typeLabel} (${((now - (isTouchedTimeout ? meta.touchedTime : order.time)) / 60000).toFixed(1)} phút) -> Tiến hành hủy...`);
             try {
               await client.cancelOrder(sym, order.orderId);
-              log.system(`[AutoTrade] ✓ Đã hủy thành công lệnh LIMIT treo của ${sym}`);
+              if (isTouchedTimeout && entryPrice > 0) {
+                // Khóa mốc 30 phút (đồng bộ bot-new) để chặn vòng lặp hủy -> đặt lại ngay sau 5s
+                bounceCancelledLevels.set(`${sym}_${entryPrice}`, Date.now() + limitTouchedCooldownMinutes * 60_000);
+              }
+              log.system(`[AutoTrade] ✓ Đã hủy thành công lệnh LIMIT treo của ${sym}${isTouchedTimeout ? ` (khóa mốc ${limitTouchedCooldownMinutes}p)` : ''}`);
 
               // ── Record trade exit for AI Dataset trước khi xóa metadata ──
               if (meta) {
@@ -3005,11 +3018,11 @@ async function startAutoTrade(coins) {
               }
 
               const telegramTitle = isTouchedTimeout
-                ? `⚠️ <b>[AutoTrade] Hủy lệnh Limit đã chạm Entry nhưng không khớp</b>`
+                ? `⚠️ <b>[AutoTrade] Hủy lệnh Limit áp sát Entry nhưng không khớp</b>`
                 : `⚠️ <b>[AutoTrade] Hủy lệnh Limit ${isH1Retest ? 'Retest H1 ' : ''}treo quá hạn</b>`;
 
               const telegramWaitStr = isTouchedTimeout
-                ? `• Đã chờ từ khi chạm: <b>${((now - (meta?.touchedTime || order.time)) / 60000).toFixed(1)} phút</b>`
+                ? `• Đã chờ từ khi áp sát (±0.12%): <b>${((now - (meta?.touchedTime || order.time)) / 60000).toFixed(1)} phút</b>\n• Khóa mốc: <b>${limitTouchedCooldownMinutes} phút</b> (tránh đặt lặp)`
                 : `• Đã chờ: <b>${((now - order.time) / 60000).toFixed(1)} phút</b>`;
 
               sendTelegram(
@@ -4121,7 +4134,90 @@ async function startAutoTrade(coins) {
       const effMinRequiredScore = minRequiredScore + (majorPolicy.minScoreDelta || 0);
       if (sig.score < effMinRequiredScore) {
         scanWindowStats.rejectScore++;
-        if (_shouldLogSignal(sym, sig.signal, sig.targetLevel, 'hard_score_gate', 10 * 60 * 1000)) {
+        const enableNearMissShadow = process.env.ENABLE_CONFLUENCE_NEAR_MISS_SHADOW !== 'false';
+        const rawNearMissGap = parseFloat(process.env.CONFLUENCE_NEAR_MISS_GAP || '1.0');
+        const nearMissGap = (Number.isFinite(rawNearMissGap) && rawNearMissGap > 0) ? rawNearMissGap : 0;
+        const scoreGap = effMinRequiredScore - sig.score;
+        const nearMissKey = `${sym}_${sig.signal}_${sig.targetLevel}`;
+        const nearMissExp = nearMissAttemptCooldown.get(nearMissKey) || 0;
+        const canRegisterNearMiss = enableNearMissShadow
+          && nearMissGap > 0
+          && !scoreRes?.disqualified
+          && !majorPolicy.blockToShadow
+          && scoreGap <= nearMissGap + 1e-9
+          && Date.now() >= nearMissExp
+          && !isShadowPositionActive(sym)
+          && !isSymbolInCooldown(sym)
+          && !isBounceCooldown(sym, sig.targetLevel)
+          && !isDirectionLocked(sig.signal).isLocked
+          && !btcWaveHarvest.checkWhipsawEntryFreeze(sym).blocked;
+
+        let registeredNearMiss = false;
+        if (canRegisterNearMiss) {
+          try {
+            const h4RefN = await fetchH4Reference(sym);
+            const tickN = getEffectiveTickSize(sym, sig.targetLevel);
+            const maxLevN = leverageInfo[sym] ?? leverage;
+            const baseLossN = parseFloat(process.env.MAX_LOSS_PER_TRADE_USD || '3.0');
+            const prelimNear = await calculateTierSLTP(
+              sym,
+              sig.signal,
+              sig.targetLevel,
+              h4RefN,
+              tickN,
+              maxLevN,
+              baseLossN,
+              1.5,
+              rank,
+              sig.gridWidthPct,
+              null,
+              tradeAmount
+            );
+            const isNearGeomOk = prelimNear
+              && prelimNear.slPrice > 0
+              && prelimNear.tpPrice > 0
+              && (
+                prelimNear.valid
+                || (/^RR_BLOCKED_BY_MAJOR_SR/i.test(String(prelimNear.reason || '')) && typeof prelimNear.rrRatio === 'number' && prelimNear.rrRatio >= 1.0)
+              );
+            if (isNearGeomOk) {
+              const nearShadow = registerShadowTrade(
+                sig,
+                {
+                  winProbability: null,
+                  vetoCategory: 'CONFLUENCE_NEAR_MISS',
+                  reason: `Confluence cận biên ${sig.score.toFixed(1)}đ / ${effMinRequiredScore}đ (thiếu ${scoreGap.toFixed(1)}đ <= ${nearMissGap}đ) — chờ Shadow Re-Eval 30p`,
+                },
+                {
+                  markPrice,
+                  marketCapRank: rank,
+                  gridWidthPct: sig.gridWidthPct || gridStepPct,
+                  leverage: prelimNear.leverage,
+                  margin: prelimNear.margin,
+                  tierSlPrice: prelimNear.slPrice,
+                  tierTpPrice: prelimNear.tpPrice,
+                  beTriggerPrice: prelimNear.beTriggerPrice,
+                  slPct: prelimNear.slPct,
+                  tpPct: prelimNear.tpPct,
+                  signalMetrics: sig.signalMetrics || null,
+                  excludeFromRetrain: true,
+                }
+              );
+              if (nearShadow) {
+                registeredNearMiss = true;
+                log.system(
+                  `[AutoTrade] 👁️ [Confluence Near-Miss → Shadow] ${sym} (${sig.signal}): Score ${sig.score.toFixed(1)}đ < ${effMinRequiredScore}đ [${rankTierLabel}, thiếu ${scoreGap.toFixed(1)}đ <= ${nearMissGap}đ] → Theo dõi Shadow Re-Eval 30p (${nearShadow.status}) [excludeFromRetrain]`
+                );
+              }
+            } else {
+              nearMissAttemptCooldown.set(nearMissKey, Date.now() + 15 * 60_000);
+            }
+          } catch (_) {
+            nearMissAttemptCooldown.set(nearMissKey, Date.now() + 15 * 60_000);
+          }
+        }
+
+        if (!registeredNearMiss && _shouldLogSignal(sym, sig.signal, sig.targetLevel, 'hard_score_gate', 10 * 60 * 1000)) {
           log.system(
             `[AutoTrade] 🛑 [Confluence Filter] ${sym} (${sig.signal}): Score ${sig.score.toFixed(1)}đ < ${effMinRequiredScore}đ [${rankTierLabel}${majorPolicy.minScoreDelta ? ` + Mốc To BTC +${majorPolicy.minScoreDelta}đ` : ''}] — Bỏ qua (Chưa đủ điểm)`
           );

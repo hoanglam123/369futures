@@ -107,6 +107,7 @@ function _shouldLogSignal(sym, dir, type, cooldownMs = 10 * 60 * 1000) {
 // Quản lý VETO Cooldown: Khi một setup bị VETO Toán học (cản cứng) hoặc AI VETO,
 // đưa vào hồi chiêu 30 phút để nhường slot duyệt cho các coin khác (Đồng bộ triệt để với bot-h4)
 const _vetoCooldown = new Map();
+const _nearMissAttemptCooldown = new Map(); // key: sym_dir_entry -> expireTimestamp (15p cooldown nếu Near-Miss không đạt SL/TP)
 
 function _setVetoCooldown(sym, dir, cooldownMs = 30 * 60 * 1000) {
   const key = `${sym}_${dir}`;
@@ -126,6 +127,7 @@ function _isVetoInCooldown(sym, dir) {
 
 function _clearVetoCooldownForTest() {
   _vetoCooldown.clear();
+  _nearMissAttemptCooldown.clear();
 }
 
 /**
@@ -560,6 +562,161 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
 }
 
 /**
+ * Ghi nhận setup Confluence cận biên (thiếu <= CONFLUENCE_NEAR_MISS_GAP, mặc định 1.0đ) vào Shadow Tracker
+ * để luồng Shadow Re-Eval 30p tự chấm lại nếu diễn biến 15–30p sau đủ >= 7đ/8đ + qua AI Gatekeeper.
+ * Luôn gắn excludeFromRetrain: true và chỉ nhận khi hình học SL/TP đạt chuẩn (không nhận rác).
+ */
+async function tryRegisterConfluenceNearMissShadow(setup, marketData = null) {
+  if (process.env.ENABLE_CONFLUENCE_NEAR_MISS_SHADOW === 'false') return null;
+  if (!setup || !setup.symbol || setup.disqualified) return null;
+
+  const rawGap = parseFloat(process.env.CONFLUENCE_NEAR_MISS_GAP || '1.0');
+  const nearMissGap = (Number.isFinite(rawGap) && rawGap > 0) ? rawGap : 0;
+  if (nearMissGap <= 0) return null;
+
+  const symbol = String(setup.symbol).replace('USDT', '').toUpperCase();
+  const direction = String(setup.direction || setup.signal || 'LONG').toUpperCase();
+  const score = Number(setup.total ?? setup.score ?? 0);
+  const isTier1 = FIXED_COINS.includes(symbol);
+  const rankTierLabel = isTier1 ? 'Tier 1 Top 50' : 'Tier 2 Altcoin';
+
+  const majorPolicy = getMajorLevelTradePolicy(symbol, direction);
+  if (majorPolicy.blockToShadow) return null;
+
+  const effMinRequired = (isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2) + (majorPolicy.minScoreDelta || 0);
+  const scoreGap = effMinRequired - score;
+  if (score >= effMinRequired || scoreGap > nearMissGap + 1e-9) return null;
+
+  if (
+    isShadowPositionActive(symbol, direction) ||
+    _isVetoInCooldown(symbol, direction) ||
+    isDirectionLocked(direction).isLocked ||
+    isSymbolInCooldown(symbol) ||
+    checkWhipsawEntryFreeze(symbol).blocked
+  ) {
+    return null;
+  }
+
+  const ta = marketData?.ta?.[symbol];
+  const sig369 = marketData?.signals369?.[symbol];
+  const liveMark = (typeof getMarkPrice === 'function') ? getMarkPrice(symbol) : null;
+  const restPrice = (typeof getPrices === 'function') ? getPrices()?.[symbol] : null;
+  const taPrice = ta?.price || ta?.close || ta?.lastPrice || null;
+  const topCoinPrice = marketData?.topCoins?.find(c => c.symbol === symbol)?.price || null;
+  const currentPrice = liveMark || restPrice || taPrice || sig369?.currentPrice || topCoinPrice || null;
+  if (!currentPrice || currentPrice <= 0) return null;
+
+  let entryPrice = setup.targetLevel;
+  if (!entryPrice && sig369 && sig369.signal === direction && sig369.targetLevel) {
+    entryPrice = sig369.targetLevel;
+  }
+  if (!entryPrice || entryPrice <= 0) return null;
+
+  const entryDistPct = Math.abs(entryPrice - currentPrice) / currentPrice;
+  if (entryDistPct > 0.005) return null;
+  if (isLevelBounceCooldown(symbol, entryPrice)) return null;
+
+  const attemptKey = `${symbol}_${direction}_${entryPrice}`;
+  const now = Date.now();
+  const attemptExp = _nearMissAttemptCooldown.get(attemptKey) || 0;
+  if (now < attemptExp) return null;
+  if (_nearMissAttemptCooldown.size > 300) {
+    for (const [k, exp] of _nearMissAttemptCooldown.entries()) {
+      if (now >= exp) _nearMissAttemptCooldown.delete(k);
+    }
+  }
+
+  const effGridWidth = setup.gridWidthPct || (sig369?.step && currentPrice > 0 ? (sig369.step / currentPrice) * 100 : null);
+  const realRank = setup.marketCapRank
+    || marketData?.topCoins?.find(c => c.symbol === symbol)?.rank
+    || (isTier1 ? 20 : 180);
+
+  let tierSetup = null;
+  try {
+    const symInfo = await getSymbolInfo(symbol).catch(() => null);
+    const symTickSize = symInfo?.tickSize || null;
+    const customMargin = isTier1
+      ? parseFloat(process.env.TRADE_AMOUNT_TIER1 || '20')
+      : parseFloat(process.env.TRADE_AMOUNT_TIER2 || '10');
+    const h4RefInput = sig369 ? { step: sig369.step, decimals: sig369.decimals } : null;
+    const maxExchLev = symInfo?.maxLeverage || 20;
+    const envTargetLoss = parseFloat(process.env.TARGET_LOSS_USD || '0');
+    const effTargetLossUSD = envTargetLoss > 0
+      ? envTargetLoss
+      : Math.max(3.0, parseFloat((customMargin * 0.15).toFixed(2)));
+
+    tierSetup = await calculateTierSLTP(
+      symbol,
+      direction,
+      entryPrice,
+      h4RefInput,
+      symTickSize,
+      maxExchLev,
+      effTargetLossUSD,
+      1.5,
+      realRank,
+      effGridWidth,
+      null,
+      customMargin
+    );
+  } catch (_) {
+    _nearMissAttemptCooldown.set(attemptKey, now + 15 * 60_000);
+    return null;
+  }
+
+  const isNearGeomOk = tierSetup
+    && tierSetup.slPrice > 0
+    && tierSetup.tpPrice > 0
+    && (
+      tierSetup.valid
+      || (/^RR_BLOCKED_BY_MAJOR_SR/i.test(String(tierSetup.reason || '')) && typeof tierSetup.rrRatio === 'number' && tierSetup.rrRatio >= 1.0)
+    );
+
+  if (!isNearGeomOk) {
+    _nearMissAttemptCooldown.set(attemptKey, now + 15 * 60_000);
+    return null;
+  }
+
+  const isLongDir = direction === 'LONG';
+  const beRatio = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
+  const beTriggerPrice = isLongDir
+    ? (entryPrice + (tierSetup.tpPrice - entryPrice) * beRatio)
+    : (entryPrice - (entryPrice - tierSetup.tpPrice) * beRatio);
+
+  const shadowPos = registerShadowTrade(
+    {
+      ...setup,
+      symbol,
+      direction,
+      signal: direction,
+      entryPrice,
+      targetLevel: entryPrice,
+      markPrice: currentPrice,
+      slPrice: tierSetup.slPrice,
+      tpPrice: tierSetup.tpPrice,
+      beTriggerPrice,
+      slPct: tierSetup.slPct,
+      tpPct: tierSetup.tpPct,
+      gridWidthPct: effGridWidth,
+      marketCapRank: realRank,
+      leverage: tierSetup.leverage,
+      margin: tierSetup.margin,
+      winProbability: null,
+      scoreReasons: setup.reasons || setup.scoreReasons || [],
+      excludeFromRetrain: true,
+    },
+    `CONFLUENCE_NEAR_MISS: Score ${score.toFixed(1)}đ / ${effMinRequired}đ (thiếu ${scoreGap.toFixed(1)}đ <= ${nearMissGap}đ) — chờ Shadow Re-Eval 30p`
+  );
+
+  if (shadowPos) {
+    log.system(
+      `[AutoTrade] 👁️ [Confluence Near-Miss → Shadow] ${symbol} (${direction}): Score ${score.toFixed(1)}đ < ${effMinRequired}đ [${rankTierLabel}, thiếu ${scoreGap.toFixed(1)}đ <= ${nearMissGap}đ] → Theo dõi Shadow Re-Eval 30p (${shadowPos.status}) [excludeFromRetrain]`
+    );
+  }
+  return shadowPos;
+}
+
+/**
  * Xử lý danh sách các setups ứng viên từ Confluence Scorer:
  * - Lọc bỏ setup bị disqualify
  * - Sắp xếp theo score giảm dần
@@ -625,26 +782,50 @@ async function processCandidateSetups(allScores, marketData = null, topCap = MAX
     return s.total >= minRequired;
   });
 
-  if (eligible.length === 0) {
-    return [];
-  }
-
-  eligible.sort((a, b) => b.total - a.total);
-
-  const topCandidates = eligible.slice(0, topCap);
-  log.system(`[SignalEngine] Đang duyệt Top ${topCandidates.length} ứng viên xuất sắc: ${topCandidates.map(c => `${c.symbol} ${c.direction} (${c.total}đ)`).join(', ')}`);
-
   const generatedTrades = [];
 
-  for (let i = 0; i < topCandidates.length; i++) {
-    const candidate = topCandidates[i];
-    if (i > 0) {
-      await new Promise(r => setTimeout(r, 600)); // Giãn cách 600ms chống spam
-    }
+  if (eligible.length > 0) {
+    eligible.sort((a, b) => b.total - a.total);
 
-    const trade = await generateQuantitativeTrade(candidate, marketData);
-    if (trade) {
-      generatedTrades.push(trade);
+    const topCandidates = eligible.slice(0, topCap);
+    log.system(`[SignalEngine] Đang duyệt Top ${topCandidates.length} ứng viên xuất sắc: ${topCandidates.map(c => `${c.symbol} ${c.direction} (${c.total}đ)`).join(', ')}`);
+
+    for (let i = 0; i < topCandidates.length; i++) {
+      const candidate = topCandidates[i];
+      if (i > 0) {
+        await new Promise(r => setTimeout(r, 600)); // Giãn cách 600ms chống spam
+      }
+
+      const trade = await generateQuantitativeTrade(candidate, marketData);
+      if (trade) {
+        generatedTrades.push(trade);
+      }
+    }
+  }
+
+  // Ghi nhận nhóm Confluence cận biên (thiếu <= 1.0đ) vào Shadow Tracker (tối đa 2/lượt) để Shadow Re-Eval 30p chấm lại
+  if (process.env.ENABLE_CONFLUENCE_NEAR_MISS_SHADOW !== 'false' && !isIpBanned()) {
+    const rawNearGap = parseFloat(process.env.CONFLUENCE_NEAR_MISS_GAP || '1.0');
+    const nearGap = (Number.isFinite(rawNearGap) && rawNearGap > 0) ? rawNearGap : 0;
+    if (nearGap > 0) {
+      const nearMissPool = allScores.filter(s => {
+        if (!s || s.disqualified) return false;
+        if (isShadowPositionActive(s.symbol, s.direction)) return false;
+        if (_isVetoInCooldown(s.symbol, s.direction)) return false;
+        const isTier1 = FIXED_COINS.includes(s.symbol);
+        const majorPol = getMajorLevelTradePolicy(s.symbol, s.direction);
+        if (majorPol.blockToShadow) return false;
+        const effMin = (isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2) + (majorPol.minScoreDelta || 0);
+        const gap = effMin - Number(s.total ?? 0);
+        return gap > 0 && gap <= nearGap + 1e-9;
+      });
+      nearMissPool.sort((a, b) => (b.total ?? 0) - (a.total ?? 0));
+      let nearRegistered = 0;
+      for (const nm of nearMissPool) {
+        if (isIpBanned() || nearRegistered >= 2) break;
+        const sh = await tryRegisterConfluenceNearMissShadow(nm, marketData);
+        if (sh) nearRegistered++;
+      }
     }
   }
 
@@ -763,6 +944,7 @@ async function evaluatePendingLimitGatekeeper(trade, scoreObj, marketData = null
 
 module.exports = {
   generateQuantitativeTrade,
+  tryRegisterConfluenceNearMissShadow,
   evaluatePendingLimitGatekeeper,
   processCandidateSetups,
   consumeEngineScanStats,

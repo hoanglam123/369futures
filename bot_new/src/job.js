@@ -1497,7 +1497,13 @@ async function runShadowReevaluation() {
         );
 
         const isTier1 = FIXED_COINS.includes(sym);
-        const minRequired = isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2;
+        const majorPolicyReeval = btcMajorLevelGuard.getMajorLevelTradePolicy(sym, direction);
+        if (majorPolicyReeval.blockToShadow) {
+          log.system(`[ShadowReEval] ⏭️ ${sym} (${direction}, ${elig.ageMinutes}p): Khóa ngược sóng hồi Mốc To BTC (${majorPolicyReeval.phase})`);
+          await new Promise(r => setTimeout(r, 400));
+          continue;
+        }
+        const minRequired = (isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2) + (majorPolicyReeval.minScoreDelta || 0);
         if (!score || score.disqualified || typeof score.total !== 'number' || score.total < minRequired) {
           log.system(`[ShadowReEval] ⏭️ ${sym} (${direction}, ${elig.ageMinutes}p): Không đạt Confluence (${score?.total?.toFixed?.(1) ?? 0}đ < ${minRequired}đ${score?.disqualifyReason ? ` | ${score.disqualifyReason}` : ''})`);
           await new Promise(r => setTimeout(r, 600));

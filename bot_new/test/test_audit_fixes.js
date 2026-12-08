@@ -2677,6 +2677,96 @@ async function run() {
     assert.ok(newSrv.includes("'/api/btc-major-level'"), 'bot-new Dashboard phải có /api/btc-major-level');
   });
 
+  await test('Dual-bot: LIMIT_TOUCHED_TIMEOUT (15p + 30p cooldown + disable=0) & Confluence Near-Miss Shadow Re-Eval (<= 1.0đ)', async () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    // A. Kiểm tra cấu hình & guard LIMIT_TOUCHED_TIMEOUT trên cả 2 bot
+    const h4AutoSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    const newTmSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'tradeMonitor.js'), 'utf8');
+    assert.ok(h4AutoSrc.includes("LIMIT_TOUCHED_TIMEOUT_MINUTES ?? '15'"), 'bot-h4 mặc định LIMIT_TOUCHED_TIMEOUT_MINUTES phải là 15 phút');
+    assert.ok(h4AutoSrc.includes('limitTouchedTimeoutMinutes > 0 && meta?.hasTouchedEntry === true'), 'bot-h4 phải cho phép tắt LIMIT_TOUCHED_TIMEOUT bằng = 0');
+    assert.ok(h4AutoSrc.includes('bounceCancelledLevels.set(`${sym}_${entryPrice}`, Date.now() + limitTouchedCooldownMinutes * 60_000)'), 'bot-h4 phải khóa mốc 30p sau khi hủy LIMIT_TOUCHED_TIMEOUT');
+    assert.ok(newTmSrc.includes("LIMIT_TOUCHED_TIMEOUT_MINUTES ?? '15'"), 'bot-new mặc định LIMIT_TOUCHED_TIMEOUT_MINUTES phải là 15 phút');
+    assert.ok(newTmSrc.includes('limitTouchedTimeoutMinutes > 0 && trade.hasTouchedEntry === true'), 'bot-new phải cho phép tắt LIMIT_TOUCHED_TIMEOUT bằng = 0');
+
+    // Kiểm tra loại trừ LIMIT_TOUCHED_TIMEOUT khỏi thống kê/guard bot-h4
+    const h4DailySrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'pp369', 'dailyReporter.js'), 'utf8');
+    const h4DcbSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'directionalCircuitBreaker.js'), 'utf8');
+    const h4RpgSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'rollingPerformanceGuard.js'), 'utf8');
+    assert.ok(h4DailySrc.includes("'LIMIT_TOUCHED_TIMEOUT'"), 'dailyReporter phải loại trừ LIMIT_TOUCHED_TIMEOUT');
+    assert.ok(h4DcbSrc.includes("'LIMIT_TOUCHED_TIMEOUT'"), 'directionalCircuitBreaker phải loại trừ LIMIT_TOUCHED_TIMEOUT');
+    assert.ok(h4RpgSrc.includes("'LIMIT_TOUCHED_TIMEOUT'"), 'rollingPerformanceGuard phải loại trừ LIMIT_TOUCHED_TIMEOUT');
+
+    // B. Kiểm tra CONFLUENCE_NEAR_MISS Shadow trên bot-h4 (excludeFromRetrain + đủ điều kiện ShadowReEval sau 15p)
+    const shH4 = require('../../src/pp369/shadowTracker');
+    const autoTradeH4 = require('../../src/trader/autoTrade');
+    const nowMs = Date.now();
+    const h4Near = shH4.registerShadowTrade(
+      { symbol: 'TEST_NM_H4', signal: 'LONG', targetLevel: 100, score: 7.0, gridWidthPct: 4.0, marketCapRank: 120 },
+      { winProbability: null, vetoCategory: 'CONFLUENCE_NEAR_MISS', reason: 'Confluence cận biên 7.0đ / 8đ' },
+      { markPrice: 100.2, tierSlPrice: 98.0, tierTpPrice: 103.5, slPct: 2.0, tpPct: 3.5, leverage: 5, margin: 10, excludeFromRetrain: true }
+    );
+    try {
+      assert.ok(h4Near, 'bot-h4 phải đăng ký được CONFLUENCE_NEAR_MISS shadow');
+      assert.strictEqual(h4Near.excludeFromRetrain, true, 'bot-h4 CONFLUENCE_NEAR_MISS phải gắn excludeFromRetrain=true');
+      assert.strictEqual(h4Near.vetoCategory, 'CONFLUENCE_NEAR_MISS');
+      const eligYoung = autoTradeH4.isShadowEligibleForReeval(h4Near, 100.2, nowMs + 5 * 60_000);
+      assert.strictEqual(eligYoung.eligible, false);
+      assert.strictEqual(eligYoung.reason, 'TOO_YOUNG');
+      const eligReady = autoTradeH4.isShadowEligibleForReeval(h4Near, 100.3, nowMs + 20 * 60_000);
+      assert.strictEqual(eligReady.eligible, true, `bot-h4 CONFLUENCE_NEAR_MISS sau 20p phải đủ điều kiện ShadowReEval, thực tế: ${JSON.stringify(eligReady)}`);
+    } finally {
+      if (h4Near?.shadowId) shH4.removeShadowPosition(h4Near.shadowId);
+    }
+
+    // C. Kiểm tra CONFLUENCE_NEAR_MISS Shadow trên bot-new (từ chối điểm quá thấp/quá xa, nhận thiếu <= 1.0đ)
+    const shNew = require('../src/services/shadowTracker');
+    const sigEngNew = require('../src/services/signalEngine');
+    const jobNew = require('../src/job');
+    sigEngNew._clearVetoCooldownForTest();
+
+    // 1) Thiếu > 1.0đ (Tier 2: 6.5đ < 7.0đ) -> từ chối
+    const resTooLow = await sigEngNew.tryRegisterConfluenceNearMissShadow(
+      { symbol: 'TEST_NM_LOW', direction: 'LONG', total: 6.5, targetLevel: 100, gridWidthPct: 4.0 },
+      { ta: { TEST_NM_LOW: { price: 100.1 } }, signals369: { TEST_NM_LOW: { signal: 'LONG', targetLevel: 100, currentPrice: 100.1, step: 4 } } }
+    );
+    assert.strictEqual(resTooLow, null, 'bot-new không được đăng ký Near-Miss khi thiếu > 1.0đ (6.5đ / 8đ)');
+
+    // 2) Đã đủ điểm (8.0đ) -> không thuộc Near-Miss
+    const resAlreadyPass = await sigEngNew.tryRegisterConfluenceNearMissShadow(
+      { symbol: 'TEST_NM_PASS', direction: 'LONG', total: 8.0, targetLevel: 100, gridWidthPct: 4.0 },
+      { ta: { TEST_NM_PASS: { price: 100.1 } }, signals369: { TEST_NM_PASS: { signal: 'LONG', targetLevel: 100, currentPrice: 100.1, step: 4 } } }
+    );
+    assert.strictEqual(resAlreadyPass, null, 'bot-new không đưa lệnh đã đủ điểm vào Near-Miss');
+
+    // 3) Quá xa mốc Entry (> 0.5%) -> từ chối
+    const resTooFar = await sigEngNew.tryRegisterConfluenceNearMissShadow(
+      { symbol: 'TEST_NM_FAR', direction: 'LONG', total: 7.0, targetLevel: 100, gridWidthPct: 4.0 },
+      { ta: { TEST_NM_FAR: { price: 102.0 } }, signals369: { TEST_NM_FAR: { signal: 'LONG', targetLevel: 100, currentPrice: 102.0, step: 4 } } }
+    );
+    assert.strictEqual(resTooFar, null, 'bot-new không được đăng ký Near-Miss khi giá cách Entry > 0.5%');
+
+    // 4) Trực tiếp đăng ký CONFLUENCE_NEAR_MISS vào bot-new shadowTracker -> excludeFromRetrain=true & đủ điều kiện ShadowReEval sau 20p
+    const newNear = shNew.registerShadowTrade(
+      { symbol: 'TEST_NM_NEW', direction: 'LONG', entryPrice: 100, markPrice: 100.2, slPrice: 98.0, tpPrice: 103.5, slPct: 2.0, tpPct: 3.5, leverage: 5, margin: 10, total: 7.0, gridWidthPct: 4.0 },
+      'CONFLUENCE_NEAR_MISS: Score 7.0đ / 8đ (thiếu 1.0đ <= 1.0đ)'
+    );
+    try {
+      assert.ok(newNear, 'bot-new phải đăng ký được CONFLUENCE_NEAR_MISS shadow');
+      assert.strictEqual(newNear.excludeFromRetrain, true, 'bot-new CONFLUENCE_NEAR_MISS phải tự gắn excludeFromRetrain=true');
+      const eligNew = jobNew.isShadowEligibleForReeval(newNear, 100.3, nowMs + 20 * 60_000);
+      assert.strictEqual(eligNew.eligible, true, `bot-new CONFLUENCE_NEAR_MISS sau 20p phải đủ điều kiện ShadowReEval, thực tế: ${JSON.stringify(eligNew)}`);
+    } finally {
+      if (newNear?.id) shNew.removeShadowPosition(newNear.id);
+    }
+
+    // 5) Xác minh wiring CONFLUENCE_NEAR_MISS tồn tại đồng bộ trên cả 2 bot
+    assert.ok(h4AutoSrc.includes("vetoCategory: 'CONFLUENCE_NEAR_MISS'"), 'bot-h4 autoTrade.js phải wired CONFLUENCE_NEAR_MISS');
+    const newSigSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'signalEngine.js'), 'utf8');
+    assert.ok(newSigSrc.includes('CONFLUENCE_NEAR_MISS:') && newSigSrc.includes('tryRegisterConfluenceNearMissShadow'), 'bot-new signalEngine.js phải wired CONFLUENCE_NEAR_MISS');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

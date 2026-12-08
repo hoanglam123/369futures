@@ -1920,7 +1920,10 @@ async function checkActiveTrades() {
       if (trade.binanceEntryOrderId) {
         ensureMarkPriceWS(trade.symbol);
 
-        // 1. Nhận diện chạm mốc Entry (chuẩn bot-h4)
+        // 1. Nhận diện áp sát mốc Entry (chuẩn bot-h4)
+        const rawTouchedMin = parseInt(process.env.LIMIT_TOUCHED_TIMEOUT_MINUTES ?? '15', 10);
+        const limitTouchedTimeoutMinutes = (Number.isFinite(rawTouchedMin) && rawTouchedMin > 0) ? rawTouchedMin : 0;
+        const limitTouchedTimeoutMs = limitTouchedTimeoutMinutes * 60_000;
         const isTouch = isLong
           ? price <= trade.entryPrice * 1.0015
           : price >= trade.entryPrice * 0.9985;
@@ -1929,7 +1932,18 @@ async function checkActiveTrades() {
             trade.hasTouchedEntry = true;
             trade.touchedTime = Date.now();
             saveTrades();
-            log.trade(`[TradeMonitor] ${trade.symbol} ${trade.direction}: Đã chạm mốc Entry (${fmtPrice(trade.entryPrice)}) — kích hoạt bộ đếm timeout chạm 10p`);
+            if (limitTouchedTimeoutMinutes > 0) {
+              log.trade(`[TradeMonitor] ${trade.symbol} ${trade.direction}: Đã áp sát mốc Entry (${fmtPrice(trade.entryPrice)}, ±0.15%) — kích hoạt bộ đếm timeout ${limitTouchedTimeoutMinutes}p`);
+            }
+          }
+        } else if (trade.hasTouchedEntry) {
+          const farFromEntry = isLong
+            ? price > trade.entryPrice * 1.015
+            : price < trade.entryPrice * 0.985;
+          if (farFromEntry) {
+            trade.hasTouchedEntry = false;
+            trade.touchedTime = null;
+            saveTrades();
           }
         }
 
@@ -1957,19 +1971,18 @@ async function checkActiveTrades() {
           }
         } catch (_) {}
 
-        // 3. Timeout chạm Entry (10p) + Legacy Timeout (tắt mặc định, thay bằng chấm lại mỗi 2H):
-        // - LIMIT_TOUCHED_TIMEOUT: Đã chạm Entry mà quá 10 phút không khớp -> Hủy
+        // 3. Timeout áp sát Entry (15p, đặt 0 để tắt) + Legacy Timeout (tắt mặc định, thay bằng chấm lại mỗi 2H):
+        // - LIMIT_TOUCHED_TIMEOUT: Đã áp sát Entry (±0.15%) quá 15 phút không khớp -> Hủy & khóa mốc 30p
         // - LIMIT_TIMEOUT (15p): Tắt mặc định (chỉ bật nếu ENABLE_LEGACY_LIMIT_TIMEOUT=true)
         const now = Date.now();
-        const limitTouchedTimeoutMs = parseInt(process.env.LIMIT_TOUCHED_TIMEOUT_MINUTES || '10', 10) * 60_000;
         const enableLegacyLimitTimeout = process.env.ENABLE_LEGACY_LIMIT_TIMEOUT === 'true';
         const limitTimeoutMs = parseInt(process.env.LIMIT_TIMEOUT_MINUTES || '15', 10) * 60_000;
-        const isTouchedTimeout = trade.hasTouchedEntry === true && (now - trade.touchedTime > limitTouchedTimeoutMs);
+        const isTouchedTimeout = limitTouchedTimeoutMinutes > 0 && trade.hasTouchedEntry === true && (now - trade.touchedTime > limitTouchedTimeoutMs);
         const isNormalTimeout  = enableLegacyLimitTimeout && !trade.hasTouchedEntry && limitTimeoutMs > 0 && (now - new Date(trade.recommendedAt).getTime() > limitTimeoutMs);
 
         if (isTouchedTimeout || isNormalTimeout) {
           const typeLabel = isTouchedTimeout
-            ? `đã chạm Entry (${fmtPrice(trade.entryPrice)}) quá ${Math.round(limitTouchedTimeoutMs / 60000)} phút không khớp`
+            ? `đã áp sát Entry (${fmtPrice(trade.entryPrice)}, ±0.15%) quá ${limitTouchedTimeoutMinutes} phút không khớp`
             : `chờ quá ${Math.round(limitTimeoutMs / 60000)} phút giá không về vùng Entry`;
           log.system(`[TradeMonitor] Lệnh LIMIT của ${trade.symbol} ${typeLabel} → Tiến hành hủy...`);
           await binanceTrader.cancelEntryOrder(trade).catch(() => {});

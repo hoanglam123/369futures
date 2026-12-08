@@ -84,7 +84,7 @@ function recordDirectionalShadowOutcome({ symbol, signal, outcome, pnlUsd = 0, r
   if (outcome === 'REAL_PROFIT' || outcome === 'REAL_TP') return false;
 
   // Bỏ qua các lệnh hủy Limit chưa khớp
-  if (outcome === 'BOUNCE_CANCEL' || outcome === 'LIMIT_TIMEOUT' || outcome === 'LIMIT_REEVAL_2H_CANCEL') return false;
+  if (outcome === 'BOUNCE_CANCEL' || outcome === 'LIMIT_TIMEOUT' || outcome === 'LIMIT_TOUCHED_TIMEOUT' || outcome === 'LIMIT_REEVAL_2H_CANCEL') return false;
 
   if (!Array.isArray(dirData.shadowTrades)) {
     dirData.shadowTrades = [];

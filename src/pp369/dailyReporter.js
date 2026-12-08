@@ -70,7 +70,7 @@ function getDailyTradeStats(windowMs = 24 * 60 * 60 * 1000) {
           if (seenTradeIds.has(id)) continue;
           seenTradeIds.add(id);
 
-          const isCancelled = rec.isCancelled === true || rec.outcome === 'BOUNCE_CANCEL' || rec.outcome === 'LIMIT_TIMEOUT' || rec.outcome === 'LIMIT_REEVAL_2H_CANCEL';
+          const isCancelled = rec.isCancelled === true || rec.outcome === 'BOUNCE_CANCEL' || rec.outcome === 'LIMIT_TIMEOUT' || rec.outcome === 'LIMIT_TOUCHED_TIMEOUT' || rec.outcome === 'LIMIT_REEVAL_2H_CANCEL';
           const isTP = rec.outcome === 'TP' || rec.outcome === 'MISSED_TP' || rec.isMissedTP === true || rec.isTradeWin === true;
           const isBE = rec.outcome === 'BE' || rec.outcome === 'SAVED_BE' || rec.isSavedBE === true;
           const isSL = rec.outcome === 'SL' || rec.outcome === 'SAVED_SL' || rec.outcome === 'TIMEOUT_LOSS' || rec.isSavedSL === true;

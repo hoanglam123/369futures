@@ -181,7 +181,12 @@ function registerShadowTrade(sig, evalResult, options = {}) {
   }
 
   // 🛡️ BẢO VỆ R:R >= 1.5: Đảm bảo khoảng cách TP luôn >= 1.5 * khoảng cách SL (trừ lệnh RR_BLOCKED_BY_MAJOR_SR cần giữ đúng mốc TP thực trước tường cản)
-  const isRrBlockedShadow = Boolean(options.excludeFromRetrain || evalResult?.vetoCategory === 'RR_BLOCKED_BY_MAJOR_SR');
+  const isRrBlockedShadow = evalResult?.vetoCategory === 'RR_BLOCKED_BY_MAJOR_SR';
+  const excludeFromRetrain = Boolean(
+    options.excludeFromRetrain ||
+    isRrBlockedShadow ||
+    evalResult?.vetoCategory === 'CONFLUENCE_NEAR_MISS'
+  );
   if (!isRrBlockedShadow && slPct > 0 && tpPct < slPct * 1.48) {
     tpPct = slPct * 1.5;
     tierTpPrice = isLong ? entryPrice * (1 + tpPct / 100) : entryPrice * (1 - tpPct / 100);
@@ -219,7 +224,7 @@ function registerShadowTrade(sig, evalResult, options = {}) {
     tpPct,
     gridWidthPct,
     leverage,
-    excludeFromRetrain: isRrBlockedShadow,
+    excludeFromRetrain,
     margin,
     hypotheticalLossUSD: Math.round(hypotheticalLossUSD * 100) / 100,
     hypotheticalProfitUSD: Math.round(hypotheticalProfitUSD * 100) / 100,
@@ -249,9 +254,9 @@ function registerShadowTrade(sig, evalResult, options = {}) {
   const beTriggerStr = (typeof beTriggerPrice === 'number' && beTriggerPrice > 0) ? `$${beTriggerPrice.toFixed(4)}` : 'NONE';
   _logger.system(`[Shadow PnL] 👁️ Bắt đầu theo dõi VỊ THẾ BÓNG TỐI: ${sym} (${side}) @ $${entryPrice} [${fillStatusMsg}] | Đòn bẩy: ${leverage}x | Margin: $${margin} | SL: $${tierSlPrice.toFixed(4)} (-${slPct.toFixed(2)}%) | TP: $${tierTpPrice.toFixed(4)} (+${tpPct.toFixed(2)}%) | BE Trigger: ${beTriggerStr} | WinProb: ${shadowTrade.winProbability}% (Veto: ${shadowTrade.vetoCategory})`);
 
-  // Record entry in ai_trade_dataset.jsonl (marked as shadow, bỏ qua các coin test)
+  // Record entry in ai_trade_dataset.jsonl (marked as shadow, bỏ qua coin test & mẫu excludeFromRetrain)
   const isTest = /^(TEST|TWIN_)/i.test(sym);
-  if (!isTest) {
+  if (!isTest && !shadowTrade.excludeFromRetrain) {
     _appendDatasetRecord({
       type: 'ENTRY',
       isShadow: true,
@@ -586,32 +591,37 @@ function _resolveShadowTrade(p, outcome, exitPrice, exitRoi, exitTimestamp) {
     marketMetrics: p.marketMetrics || null,
     signalMetrics: p.signalMetrics || null,
     microstructure: p.microstructure || null,
-    isEconomicBlackout: p.isEconomicBlackout || false
+    isEconomicBlackout: p.isEconomicBlackout || false,
+    excludeFromRetrain: Boolean(p.excludeFromRetrain)
   };
 
-  // Ghi nhận vào Rolling Performance Guard để AI đánh giá khôi phục nếu đang trong chế độ Stand-Down
-  try {
-    const { recordShadowTradeOutcome } = require('../trader/rollingPerformanceGuard');
-    recordShadowTradeOutcome({
-      symbol: p.symbol,
-      signal: p.signal,
-      outcome,
-      pnlUsd,
-      roi: finalRoi
-    });
-  } catch (_) {}
+  // Bỏ qua mẫu CONFLUENCE_NEAR_MISS (watchlist chờ tăng điểm, chưa đạt Confluence) để không làm lệch thống kê CB/Guard
+  const isNearMissShadow = p.vetoCategory === 'CONFLUENCE_NEAR_MISS';
+  if (!isNearMissShadow) {
+    // Ghi nhận vào Rolling Performance Guard để AI đánh giá khôi phục nếu đang trong chế độ Stand-Down
+    try {
+      const { recordShadowTradeOutcome } = require('../trader/rollingPerformanceGuard');
+      recordShadowTradeOutcome({
+        symbol: p.symbol,
+        signal: p.signal,
+        outcome,
+        pnlUsd,
+        roi: finalRoi
+      });
+    } catch (_) {}
 
-  // Ghi nhận vào Directional Circuit Breaker để đánh giá mở khóa sớm nếu chiều đó đang bị khóa
-  try {
-    const { recordDirectionalShadowOutcome } = require('../trader/directionalCircuitBreaker');
-    recordDirectionalShadowOutcome({
-      symbol: p.symbol,
-      signal: p.signal,
-      outcome,
-      pnlUsd,
-      roi: finalRoi
-    });
-  } catch (_) {}
+    // Ghi nhận vào Directional Circuit Breaker để đánh giá mở khóa sớm nếu chiều đó đang bị khóa
+    try {
+      const { recordDirectionalShadowOutcome } = require('../trader/directionalCircuitBreaker');
+      recordDirectionalShadowOutcome({
+        symbol: p.symbol,
+        signal: p.signal,
+        outcome,
+        pnlUsd,
+        roi: finalRoi
+      });
+    } catch (_) {}
+  }
 
   // Remove from active map
   delete activeShadowPositions[p.shadowId];
@@ -629,28 +639,30 @@ function _resolveShadowTrade(p, outcome, exitPrice, exitRoi, exitTimestamp) {
     }
   }
 
-  // Record to shadow history & dataset (bỏ qua coin test giả lập)
+  // Record to shadow history & dataset (bỏ qua coin test giả lập; bỏ qua ai_trade_dataset khi excludeFromRetrain)
   const isTest = /^(TEST|TWIN_)/i.test(p.symbol);
   if (!isTest) {
     _appendShadowHistory(resultRecord);
 
-    // Record EXIT to ai_trade_dataset.jsonl for AI retraining
-    _appendDatasetRecord({
-      type: 'EXIT',
-      isShadow: true,
-      tradeId: p.shadowId,
-      orderId: p.shadowId,
-      symbol: p.symbol,
-      entryPrice: p.entryPrice,
-      signal: p.signal,
-      exitPrice,
-      exitTimestamp,
-      exitType: isCancelled ? outcome : (isSavedBE ? 'BE' : (isSavedSL ? 'SL' : 'TP')),
-      pnlPercent: Math.round(finalRoi * 100) / 100,
-      pnlUsd: Math.round(pnlUsd * 100) / 100,
-      holdingDurationMinutes: Math.round(durationMin * 10) / 10,
-      isWin: isMissedTP
-    });
+    if (!p.excludeFromRetrain) {
+      // Record EXIT to ai_trade_dataset.jsonl for AI retraining
+      _appendDatasetRecord({
+        type: 'EXIT',
+        isShadow: true,
+        tradeId: p.shadowId,
+        orderId: p.shadowId,
+        symbol: p.symbol,
+        entryPrice: p.entryPrice,
+        signal: p.signal,
+        exitPrice,
+        exitTimestamp,
+        exitType: isCancelled ? outcome : (isSavedBE ? 'BE' : (isSavedSL ? 'SL' : 'TP')),
+        pnlPercent: Math.round(finalRoi * 100) / 100,
+        pnlUsd: Math.round(pnlUsd * 100) / 100,
+        holdingDurationMinutes: Math.round(durationMin * 10) / 10,
+        isWin: isMissedTP
+      });
+    }
   }
 
   // Log notification
