@@ -2831,6 +2831,62 @@ async function run() {
     assert.ok(!newSigSrc.includes('if (!lastH1) lastH1 =') && !newSigSrc.includes('if (!lastM15) lastM15 ='), 'signalEngine không được giữ nến cache cũ bằng if (!lastH1)/if (!lastM15)');
   });
 
+  await test('bot-h4 Shadow Tracker: lưu đĩa tức thì khi khớp Limit/BE & Dashboard apiShadowTrades đọc RAM 0ms như bot-new', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const shH4 = require('../../src/pp369/shadowTracker');
+    const dashH4 = require('../../src/dashboard/server');
+    const diskFile = path.join(process.cwd(), 'data', 'shadow_positions.json');
+
+    // 1. Đăng ký Shadow ở trạng thái PENDING_LIMIT (markPrice > entryPrice cho LONG)
+    const sh = shH4.registerShadowTrade(
+      { symbol: 'TEST_SH_FILL', signal: 'LONG', targetLevel: 100, score: 8.5, gridWidthPct: 4.0, marketCapRank: 120 },
+      { winProbability: 40, vetoCategory: 'LOW_PROBABILITY', reason: 'test_fill_sync' },
+      { markPrice: 100.5, tierSlPrice: 97.5, tierTpPrice: 104.5, slPct: 2.5, tpPct: 4.5, leverage: 5, margin: 10, excludeFromRetrain: true }
+    );
+    try {
+      assert.ok(sh, 'Phải đăng ký được shadow TEST_SH_FILL');
+      assert.strictEqual(sh.status, 'PENDING_LIMIT');
+      assert.strictEqual(sh.isFilled, false);
+
+      // Dashboard đọc RAM ngay lập tức phải thấy pending_limit
+      const beforeList = dashH4.apiShadowTrades();
+      const beforeItem = beforeList.find(x => x.id === sh.shadowId);
+      assert.ok(beforeItem, 'Dashboard apiShadowTrades phải thấy ngay shadow vừa tạo từ RAM');
+      assert.strictEqual(beforeItem.isFilled, false);
+      assert.strictEqual(beforeItem.status, 'pending_limit');
+
+      // 2. Giá giảm chạm Entry 100 -> Khớp Limit ngay lập tức
+      shH4.updateShadowPrices({ TEST_SH_FILL: 99.95 });
+
+      // Kiểm tra RAM & Dashboard phản ánh tức thì
+      const afterList = dashH4.apiShadowTrades();
+      const afterItem = afterList.find(x => x.id === sh.shadowId);
+      assert.ok(afterItem, 'Dashboard apiShadowTrades phải còn shadow sau khi khớp');
+      assert.strictEqual(afterItem.isFilled, true, 'Dashboard phải thấy isFilled=true ngay sau khi khớp Limit');
+      assert.strictEqual(afterItem.status, 'active', 'Dashboard phải đổi sang status=active ngay lập tức');
+      assert.ok(afterItem.fillTimestamp > 0, 'Phải có fillTimestamp sau khi khớp');
+
+      // Kiểm tra file đĩa shadow_positions.json cũng đã được lưu ngay (không bị treo PENDING_LIMIT)
+      if (fs.existsSync(diskFile)) {
+        const savedDisk = JSON.parse(fs.readFileSync(diskFile, 'utf8'));
+        assert.strictEqual(savedDisk[sh.shadowId]?.status, 'ACTIVE', 'shadow_positions.json trên đĩa phải lưu ngay ACTIVE sau khi khớp');
+        assert.strictEqual(savedDisk[sh.shadowId]?.isFilled, true, 'shadow_positions.json trên đĩa phải lưu ngay isFilled=true');
+      }
+
+      // 3. Giá chạm mốc BE 50% TP (102.25) -> lưu ngay isBeTriggered=true lên đĩa
+      shH4.updateShadowPrices({ TEST_SH_FILL: 102.30 });
+      const beItem = dashH4.apiShadowTrades().find(x => x.id === sh.shadowId);
+      assert.strictEqual(beItem?.isBeTriggered, true, 'Dashboard phải thấy isBeTriggered=true ngay khi chạm BE');
+      if (fs.existsSync(diskFile)) {
+        const savedBeDisk = JSON.parse(fs.readFileSync(diskFile, 'utf8'));
+        assert.strictEqual(savedBeDisk[sh.shadowId]?.isBeTriggered, true, 'shadow_positions.json trên đĩa phải lưu ngay isBeTriggered=true');
+      }
+    } finally {
+      if (sh?.shadowId) shH4.removeShadowPosition(sh.shadowId);
+    }
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

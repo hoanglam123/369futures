@@ -297,6 +297,7 @@ function updateShadowPrices(priceMap) {
 
   const now = Date.now();
   const MAX_HOLDING_HOURS = 48; // Auto-resolve if pending > 48h
+  let stateMutated = false;
 
   for (const id of ids) {
     const p = activeShadowPositions[id];
@@ -342,6 +343,7 @@ function updateShadowPrices(priceMap) {
         p.status = 'ACTIVE';
         p.maxFavorablePrice = entry;
         p.maxAdversePrice = entry;
+        stateMutated = true;
         _logger.system(`[Shadow PnL] 🎯 [Limit Filled] ${p.symbol} (${p.signal}) đã khớp Limit bóng tối @ $${entry} (Râu nến: ${isLong ? candleLow : candleHigh})`);
       } else {
         // Kiểm tra xem giá có nảy xa mốc trước khi khớp không (BOUNCE_CANCEL)
@@ -407,6 +409,7 @@ function updateShadowPrices(priceMap) {
       if (hitBeTrigger) {
         p.isBeTriggered = true;
         p.beTriggerPrice = liveBeTriggerPrice;
+        stateMutated = true;
         // Khóa ngay mốc hòa vốn kèm đệm phí khứ hồi thực 0.14% giá (độc lập đòn bẩy)
         const beFeeSl = isLong ? (entry * 1.0014) : (entry * 0.9986);
         const isBetterThanCurrent = isLong ? (beFeeSl > p.tierSlPrice) : (beFeeSl < p.tierSlPrice);
@@ -444,6 +447,7 @@ function updateShadowPrices(priceMap) {
             const isBetter = isLong ? (candidateSl > p.tierSlPrice) : (candidateSl < p.tierSlPrice);
             if (aboveBeFloor && isBetter) {
               p.tierSlPrice = candidateSl;
+              saveActiveShadowPositions();
               _logger.system(`[Shadow PnL] 🌊 [Fractal ${tfLabel} Trailing SL] ${p.symbol} (${p.signal}, ${progressPct.toFixed(0)}% TP) dời SL về $${candidateSl.toFixed(4)}!`);
             }
           }).catch(() => {});
@@ -524,6 +528,10 @@ function updateShadowPrices(priceMap) {
         : (resolvedOutcome === 'SAVED_BE' ? (p.tierSlPrice || entry) : p.tierSlPrice);
       _resolveShadowTrade(p, resolvedOutcome, exitPrice, currentRoi, now);
     }
+  }
+
+  if (stateMutated) {
+    saveActiveShadowPositions();
   }
 }
 

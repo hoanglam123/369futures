@@ -545,7 +545,25 @@ function _estimateH4EnvMargin(sym, fallbackMargin = 10) {
 }
 
 function apiShadowTrades() {
-  const shadowPositions = readJson('shadow_positions.json', {});
+  // Đọc trực tiếp từ RAM shadowTracker (đồng bộ bot-new) để phản ánh khớp Limit/BE/Trailing tức thì 0ms;
+  // chỉ fallback đọc đĩa khi module chưa sẵn sàng
+  let shadowPositions = null;
+  try {
+    const shMod = require('../pp369/shadowTracker');
+    if (shMod && typeof shMod.getActiveShadowPositions === 'function') {
+      shadowPositions = shMod.getActiveShadowPositions();
+    }
+  } catch {}
+  if (!shadowPositions || typeof shadowPositions !== 'object') {
+    shadowPositions = readJson('shadow_positions.json', {});
+  }
+  let getMarkPriceFn = null;
+  try {
+    const streamMod = require('../pp369/stream');
+    if (streamMod && typeof streamMod.getMarkPrice === 'function') {
+      getMarkPriceFn = streamMod.getMarkPrice;
+    }
+  } catch {}
   const activeTrades = readJson('active_trades.json', {});
   const liveCached = _cache.get('live-trades')?.data || [];
   const activeRealKeys = new Set();
@@ -572,6 +590,8 @@ function apiShadowTrades() {
     const margin = parseFloat(s.margin) || 20;
     const envMargin = _estimateH4EnvMargin(sym, margin);
     const isFilled = s.isFilled !== false && s.status !== 'PENDING_LIMIT';
+    const liveMark = getMarkPriceFn ? getMarkPriceFn(sym) : null;
+    const currentPrice = (typeof liveMark === 'number' && liveMark > 0) ? liveMark : entryPrice;
 
     list.push({
       id: s.shadowId || id,
@@ -579,13 +599,15 @@ function apiShadowTrades() {
       direction: isLong ? 'LONG' : 'SHORT',
       side: isLong ? 'BUY' : 'SELL',
       entryPrice,
-      currentPrice: entryPrice,
+      currentPrice,
       targetPrice: s.tierTpPrice || null,
       tp1Price: s.tierTpPrice || null,
       tp2Price: null,
       tp1Hit: false,
       tp2Hit: false,
       slPrice: s.tierSlPrice || s.originalSlPrice || null,
+      isBeTriggered: Boolean(s.isBeTriggered),
+      fillTimestamp: s.fillTimestamp || null,
       leverage,
       margin: parseFloat(margin.toFixed(2)),
       envMargin,
