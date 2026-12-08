@@ -24,7 +24,7 @@ const { recordOppositeBreadthSignal, checkWhipsawEntryFreeze } = require('./btcW
 const { getMajorLevelTradePolicy } = require('./btcMajorLevelGuard');
 const { registerShadowTrade, isShadowPositionActive } = require('./shadowTracker');
 const { getMarkPrice, getPrices } = require('../pp369/stream');
-const { fetchH1Historical, fetchM15Recent } = require('./candleCache');
+const { fetchH1Historical, fetchH1Recent, fetchM15Recent } = require('./candleCache');
 const { getSymbolInfo, getUsdtBalance } = require('./binanceTrader');
 const { isIpBanned }              = require('./rateLimitGuard');
 const { log }                     = require('./logger');
@@ -106,6 +106,34 @@ function _shouldLogSignal(sym, dir, type, cooldownMs = 10 * 60 * 1000) {
 
 // Quản lý VETO Cooldown: Khi một setup bị VETO Toán học (cản cứng) hoặc AI VETO,
 // đưa vào hồi chiêu 30 phút để nhường slot duyệt cho các coin khác (Đồng bộ triệt để với bot-h4)
+/**
+ * Vá giá markPrice live vào bản sao nến đang chạy (0 API call, không mutate cache)
+ * để Risk Gatekeeper phản ứng tức thì với cú xả/bơm M15/H1 giống bot-h4.
+ */
+function _patchCandleWithLivePrice(candle, livePrice) {
+  if (!candle || typeof candle !== 'object') return candle || null;
+  const px = Number(livePrice);
+  if (!Number.isFinite(px) || px <= 0) return { ...candle };
+  const open = Number(candle.open ?? candle.o ?? px);
+  const prevHigh = Number(candle.high ?? candle.h ?? px);
+  const prevLow = Number(candle.low ?? candle.l ?? px);
+  return {
+    ...candle,
+    open,
+    high: Math.max(prevHigh, px),
+    low: Math.min(prevLow > 0 ? prevLow : px, px),
+    close: px,
+  };
+}
+
+function _pickFresherCandle(cachedCandle, fetchedCandle) {
+  if (!fetchedCandle) return cachedCandle || null;
+  if (!cachedCandle) return fetchedCandle;
+  const tCached = Number(cachedCandle.openTime ?? cachedCandle.t ?? 0);
+  const tFetched = Number(fetchedCandle.openTime ?? fetchedCandle.t ?? 0);
+  return tFetched >= tCached ? fetchedCandle : cachedCandle;
+}
+
 const _vetoCooldown = new Map();
 const _nearMissAttemptCooldown = new Map(); // key: sym_dir_entry -> expireTimestamp (15p cooldown nếu Near-Miss không đạt SL/TP)
 
@@ -351,13 +379,21 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
     recordOppositeBreadthSignal({ symbol, direction, score, rrRatio: validRr });
   }
 
-  // 3. Thẩm định vi cấu trúc nến H1/M15 + Realtime Volume + Spread + Orderbook Wall qua Risk Gatekeeper (0 Token)
+  // 3. Thẩm định vi cấu trúc nến H1/M15 tươi (đồng bộ bot-h4: M15 TTL 20s + vá markPrice live + kèm nến đóng trước đó)
+  const liveMarkPrice = getMarkPrice(symbol) || currentPrice;
   let lastH1 = ta?.candleH1 || null;
+  let lastClosedH1 = null;
+  let recentH1Klines = null;
   let h1VolRatio = null;
   try {
-    const h1Candles = await fetchH1Historical(symbol);
+    let h1Candles = await fetchH1Recent(symbol, 25, { maxAgeMs: 60_000 }).catch(() => []);
+    if (!Array.isArray(h1Candles) || h1Candles.length === 0) {
+      h1Candles = await fetchH1Historical(symbol).catch(() => []);
+    }
     if (Array.isArray(h1Candles) && h1Candles.length > 0) {
-      if (!lastH1) lastH1 = h1Candles[h1Candles.length - 1];
+      lastH1 = _pickFresherCandle(lastH1, h1Candles[h1Candles.length - 1]);
+      if (h1Candles.length >= 2) lastClosedH1 = h1Candles[h1Candles.length - 2];
+      recentH1Klines = h1Candles.slice(-3);
       if (h1Candles.length >= 21) {
         const past20 = h1Candles.slice(-21, -1);
         const avgH1Vol = past20.reduce((s, c) => s + (c.volume || 0), 0) / past20.length;
@@ -368,12 +404,14 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
   } catch (_) {}
 
   let lastM15 = ta?.candleM15 || null;
+  let lastClosedM15 = null;
   let m15VolRatio = null;
   if (!isIpBanned()) {
     try {
-      const m15Candles = await fetchM15Recent(symbol, 25);
+      const m15Candles = await fetchM15Recent(symbol, 25, { maxAgeMs: 20_000 });
       if (Array.isArray(m15Candles) && m15Candles.length > 0) {
-        if (!lastM15) lastM15 = m15Candles[m15Candles.length - 1];
+        lastM15 = _pickFresherCandle(lastM15, m15Candles[m15Candles.length - 1]);
+        if (m15Candles.length >= 2) lastClosedM15 = m15Candles[m15Candles.length - 2];
         if (m15Candles.length >= 10) {
           const past = m15Candles.slice(-Math.min(21, m15Candles.length), -1);
           const avgM15Vol = past.reduce((s, c) => s + (c.volume || 0), 0) / past.length;
@@ -383,6 +421,10 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
       }
     } catch (_) {}
   }
+
+  // Vá markPrice WS live vào nến đang chạy (không mutate cache) để không trễ cú xả/bơm M15/H1 tức thì
+  lastH1 = _patchCandleWithLivePrice(lastH1, liveMarkPrice);
+  lastM15 = _patchCandleWithLivePrice(lastM15, liveMarkPrice);
 
   // Tính preEntryBouncePct thực tế từ nến M15 gần nhất để kích hoạt feature pre_entry_bounce:
   // CHỈ đo độ nảy khi nến M15 thực sự đã chạm/quét qua mốc Entry rồi bật lên (tránh nhầm chiều giá rơi từ trên xuống lần đầu thành "đã nảy xa")
@@ -402,7 +444,6 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
   }
 
   // Maker Guard: tránh đặt LIMIT BUY cao hơn markPrice > 0.15% (khớp ngay thành Taker khi cản đang vỡ)
-  const liveMarkPrice = getMarkPrice(symbol) || currentPrice;
   if (liveMarkPrice && liveMarkPrice > 0) {
     const puncturedPct = direction === 'LONG'
       ? ((entryPrice - liveMarkPrice) / entryPrice) * 100
@@ -418,7 +459,10 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
 
   const marketContext = {
     candleH1: lastH1,
+    lastClosedH1,
+    h1Klines: recentH1Klines,
     candleM15: lastM15,
+    lastClosedM15,
     isLiveCandle: true,
     m15VolRatio,
     h1VolRatio,
@@ -850,37 +894,50 @@ async function evaluatePendingLimitGatekeeper(trade, scoreObj, marketData = null
   const symTickSize = symInfo?.tickSize || null;
   const btcFlash = checkBtcFlashStatus();
 
+  const liveMarkReeval = (typeof getMarkPrice === 'function' ? getMarkPrice(symbol) : null) || ta?.price || null;
   let lastH1 = ta?.candleH1 || null;
+  let lastClosedH1 = null;
+  let recentH1Klines = null;
   let h1VolRatio = null;
   try {
-    const h1Candles = await fetchH1Historical(symbol);
+    let h1Candles = await fetchH1Recent(symbol, 25, { maxAgeMs: 60_000 }).catch(() => []);
+    if (!Array.isArray(h1Candles) || h1Candles.length === 0) {
+      h1Candles = await fetchH1Historical(symbol).catch(() => []);
+    }
     if (Array.isArray(h1Candles) && h1Candles.length > 0) {
-      lastH1 = h1Candles[h1Candles.length - 1];
+      lastH1 = _pickFresherCandle(lastH1, h1Candles[h1Candles.length - 1]);
+      if (h1Candles.length >= 2) lastClosedH1 = h1Candles[h1Candles.length - 2];
+      recentH1Klines = h1Candles.slice(-3);
       if (h1Candles.length >= 21) {
         const past20 = h1Candles.slice(-21, -1);
         const avgH1Vol = past20.reduce((s, c) => s + (c.volume || 0), 0) / past20.length;
-        const currH1Vol = lastH1.volume || 0;
+        const currH1Vol = h1Candles[h1Candles.length - 1].volume || 0;
         if (avgH1Vol > 0 && currH1Vol > 0) h1VolRatio = parseFloat((currH1Vol / avgH1Vol).toFixed(2));
       }
     }
   } catch (_) {}
 
   let lastM15 = ta?.candleM15 || null;
+  let lastClosedM15 = null;
   let m15VolRatio = null;
   if (!isIpBanned()) {
     try {
-      const m15Candles = await fetchM15Recent(symbol, 25);
+      const m15Candles = await fetchM15Recent(symbol, 25, { maxAgeMs: 20_000 });
       if (Array.isArray(m15Candles) && m15Candles.length > 0) {
-        lastM15 = m15Candles[m15Candles.length - 1];
+        lastM15 = _pickFresherCandle(lastM15, m15Candles[m15Candles.length - 1]);
+        if (m15Candles.length >= 2) lastClosedM15 = m15Candles[m15Candles.length - 2];
         if (m15Candles.length >= 10) {
           const past = m15Candles.slice(-Math.min(21, m15Candles.length), -1);
           const avgM15Vol = past.reduce((s, c) => s + (c.volume || 0), 0) / past.length;
-          const currM15Vol = lastM15.volume || 0;
+          const currM15Vol = m15Candles[m15Candles.length - 1].volume || 0;
           if (avgM15Vol > 0 && currM15Vol > 0) m15VolRatio = parseFloat((currM15Vol / avgM15Vol).toFixed(2));
         }
       }
     } catch (_) {}
   }
+
+  lastH1 = _patchCandleWithLivePrice(lastH1, liveMarkReeval);
+  lastM15 = _patchCandleWithLivePrice(lastM15, liveMarkReeval);
 
   let preEntryBouncePct = 0;
   if (lastM15 && entryPrice > 0) {
@@ -904,7 +961,10 @@ async function evaluatePendingLimitGatekeeper(trade, scoreObj, marketData = null
 
   const marketContext = {
     candleH1: lastH1,
+    lastClosedH1,
+    h1Klines: recentH1Klines,
     candleM15: lastM15,
+    lastClosedM15,
     isLiveCandle: true,
     m15VolRatio,
     h1VolRatio,
@@ -949,6 +1009,8 @@ module.exports = {
   processCandidateSetups,
   consumeEngineScanStats,
   _clearVetoCooldownForTest,
+  _patchCandleWithLivePrice,
+  _pickFresherCandle,
   MIN_SCORE_TIER1,
   MIN_SCORE_TIER2,
   MAX_CONCURRENT_NEW_TRADES

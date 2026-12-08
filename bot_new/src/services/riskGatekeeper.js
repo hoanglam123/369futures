@@ -161,21 +161,36 @@ function extractGatekeeperFeatures(sig, marketContext = {}) {
     features['puncture_interaction'] = 'INTERACTION_PUNCTURE_NORMAL';
   }
 
-  // 3. Biến động bão H1 & M15 (Co giãn thích ứng theo độ rộng SL cho đòn bẩy x2-x3)
+  // 3. Biến động bão H1 & M15 (Đồng bộ 100% bot-h4: xét max trên nến hiện tại + nến đóng trước đó / 3 nến H1 gần nhất)
+  const _candleRangePct = (c) => {
+    if (!c) return null;
+    const h = Number(c.high ?? c.h ?? (Array.isArray(c) ? c[2] : 0));
+    const l = Number(c.low ?? c.l ?? (Array.isArray(c) ? c[3] : 0));
+    return (l > 0 && h >= l) ? ((h - l) / l) * 100 : null;
+  };
   const h1DangerTh = Math.max(4.0, slPct > 0 ? slPct * 1.4 : 0);
   const h1StormTh  = Math.max(8.0, slPct > 0 ? slPct * 2.2 : 0);
-  if (cH1 && cH1.low > 0) {
-    const h1RangePct = ((cH1.high - cH1.low) / cH1.low) * 100;
-    if (h1RangePct >= h1StormTh) features['h1_volatility'] = 'H1_EXTREME_STORM_PUMP_DUMP';
-    else if (h1RangePct >= h1DangerTh) features['h1_volatility'] = 'H1_VOLATILE_DANGER';
+  const h1Ranges = [
+    _candleRangePct(cH1),
+    _candleRangePct(marketContext?.lastClosedH1),
+    ...(Array.isArray(marketContext?.h1Klines) ? marketContext.h1Klines.slice(-3).map(_candleRangePct) : []),
+  ].filter(r => typeof r === 'number' && Number.isFinite(r));
+  if (h1Ranges.length > 0) {
+    const maxH1Range = Math.max(...h1Ranges);
+    if (maxH1Range >= h1StormTh) features['h1_volatility'] = 'H1_EXTREME_STORM_PUMP_DUMP';
+    else if (maxH1Range >= h1DangerTh) features['h1_volatility'] = 'H1_VOLATILE_DANGER';
     else features['h1_volatility'] = 'H1_VOL_NORMAL';
   }
   const m15DangerTh = Math.max(3.0, slPct > 0 ? slPct * 0.9 : 0);
   const m15StormTh  = Math.max(6.0, slPct > 0 ? slPct * 1.6 : 0);
-  if (cM15 && cM15.low > 0) {
-    const m15RangePct = ((cM15.high - cM15.low) / cM15.low) * 100;
-    if (m15RangePct >= m15StormTh) features['m15_volatility'] = 'M15_EXTREME_STORM';
-    else if (m15RangePct >= m15DangerTh) features['m15_volatility'] = 'M15_VOLATILE_DANGER';
+  const m15Ranges = [
+    _candleRangePct(cM15),
+    _candleRangePct(marketContext?.lastClosedM15),
+  ].filter(r => typeof r === 'number' && Number.isFinite(r));
+  if (m15Ranges.length > 0) {
+    const maxM15Range = Math.max(...m15Ranges);
+    if (maxM15Range >= m15StormTh) features['m15_volatility'] = 'M15_EXTREME_STORM';
+    else if (maxM15Range >= m15DangerTh) features['m15_volatility'] = 'M15_VOLATILE_DANGER';
     else features['m15_volatility'] = 'M15_VOL_NORMAL';
   }
 

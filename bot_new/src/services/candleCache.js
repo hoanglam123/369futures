@@ -448,11 +448,12 @@ async function fetchD1Historical(symbol) {
 /**
  * Lấy nến M15 gần nhất với RAM cache TTL 3 phút (dùng cho Risk Gatekeeper & Fractal M15 Trailing SL)
  */
-async function fetchM15Recent(symbol, limit = 30) {
+async function fetchM15Recent(symbol, limit = 30, options = {}) {
   const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
   const now = Date.now();
+  const effTtlMs = (typeof options?.maxAgeMs === 'number' && options.maxAgeMs >= 0) ? options.maxAgeMs : M15_TTL_MS;
   const cached = _m15RecentCache.get(cleanSym);
-  if (cached && (now - cached.ts < M15_TTL_MS) && cached.candles.length >= Math.min(limit, 10)) {
+  if (cached && (now - cached.ts < effTtlMs) && cached.candles.length >= Math.min(limit, 10)) {
     return cached.candles;
   }
   if (isIpBanned()) {
@@ -481,11 +482,12 @@ async function fetchM15Recent(symbol, limit = 30) {
  * Lấy nến H1 tươi gần nhất (mặc định 30 nến) với RAM cache TTL 3 phút — đồng bộ bot-h4 cho Fractal H1 Trailing SL (50%-70% TP).
  * Fallback về fetchH1Historical nếu đang bị IP ban hoặc gọi API lỗi.
  */
-async function fetchH1Recent(symbol, limit = 30) {
+async function fetchH1Recent(symbol, limit = 30, options = {}) {
   const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
   const now = Date.now();
+  const effTtlMs = (typeof options?.maxAgeMs === 'number' && options.maxAgeMs >= 0) ? options.maxAgeMs : M15_TTL_MS;
   const cached = _h1RecentCache.get(cleanSym);
-  if (cached && (now - cached.ts < M15_TTL_MS) && cached.candles.length >= Math.min(limit, 10)) {
+  if (cached && (now - cached.ts < effTtlMs) && cached.candles.length >= Math.min(limit, 10)) {
     return cached.candles;
   }
   if (isIpBanned()) {

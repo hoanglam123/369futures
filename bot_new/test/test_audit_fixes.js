@@ -2767,6 +2767,70 @@ async function run() {
     assert.ok(newSigSrc.includes('CONFLUENCE_NEAR_MISS:') && newSigSrc.includes('tryRegisterConfluenceNearMissShadow'), 'bot-new signalEngine.js phải wired CONFLUENCE_NEAR_MISS');
   });
 
+  await test('bot-new: Đồng bộ độ tươi nến M15/H1 (maxAgeMs + liveMark patch) & đo bão đa nến max(curr, lastClosed) như bot-h4 (Case ZETA 08/12)', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const rg = require('../src/services/riskGatekeeper');
+    const sigEng = require('../src/services/signalEngine');
+
+    // 1. Kiểm tra _patchCandleWithLivePrice vá giá xả live tức thì & KHÔNG mutate object cache gốc
+    const cachedM15 = { openTime: 1700000000000, open: 0.05751, high: 0.05849, low: 0.05680, close: 0.05690, volume: 80000000 };
+    const patchedM15 = sigEng._patchCandleWithLivePrice(cachedM15, 0.05433);
+    assert.strictEqual(cachedM15.low, 0.05680, 'Không được mutate cache gốc cachedM15.low');
+    assert.strictEqual(cachedM15.close, 0.05690, 'Không được mutate cache gốc cachedM15.close');
+    assert.strictEqual(patchedM15.low, 0.05433, 'Nến vá live phải cập nhật low mới nhất');
+    assert.strictEqual(patchedM15.close, 0.05433, 'Nến vá live phải cập nhật close mới nhất');
+
+    // 2. Kiểm tra _pickFresherCandle luôn ưu tiên nến mới hơn thay vì giữ ta.candleH1 cũ
+    const staleH1 = { openTime: 1700000000000, open: 100, high: 101, low: 99, close: 100 };
+    const freshH1 = { openTime: 1700003600000, open: 100, high: 112, low: 98, close: 102 };
+    assert.strictEqual(sigEng._pickFresherCandle(staleH1, freshH1), freshH1, 'Phải chọn nến H1 mới hơn theo openTime');
+
+    // 3. Case thực tế ZETA 08/12 10:56 VN:
+    // - Cây M15 10:30 vừa đóng (lastClosedM15): +14.78% (0.05086 -> 0.05848)
+    // - Cây M15 10:45 đang chạy (patchedM15): O=0.05751 H=0.05849 L=0.05433 C=0.05433 (xả đỏ -5.5% body, -7.65% range)
+    // - H1 hiện tại yên tĩnh nhẹ, nhưng H1 trước (lastClosedH1 / h1Klines) có biên độ 18.75%
+    const feats = rg.extractGatekeeperFeatures(
+      { symbol: 'ZETA', signal: 'LONG', targetLevel: 0.05545, slPct: 6.0, leverage: 2, marketCapRank: 336 },
+      {
+        candleH1: { open: 0.0550, high: 0.0560, low: 0.0540, close: 0.0548 },
+        lastClosedH1: { open: 0.05332, high: 0.05849, low: 0.04849, close: 0.05504 }, // range 20.6%
+        candleM15: patchedM15,
+        lastClosedM15: { open: 0.05157, high: 0.05848, low: 0.05086, close: 0.05751 }, // range 15.0%
+        isLiveCandle: true,
+        slPct: 6.0,
+        leverage: 2,
+        rank: 336,
+      }
+    );
+    assert.strictEqual(feats.h1_volatility, 'H1_EXTREME_STORM_PUMP_DUMP', 'bot-new phải bắt được H1_EXTREME_STORM từ lastClosedH1/h1Klines như bot-h4');
+    assert.strictEqual(feats.m15_volatility, 'M15_EXTREME_STORM', 'bot-new phải bắt được M15_EXTREME_STORM từ lastClosedM15 (+14.78%) như bot-h4');
+    assert.strictEqual(feats.candle_momentum, 'MOMENTUM_COUNTER_DUMP_TRAIN', 'bot-new phải bắt được MOMENTUM_COUNTER_DUMP_TRAIN sau khi vá markPrice live');
+
+    // 4. Đảm bảo tương thích ngược: không có lastClosedM15/lastClosedH1 vẫn chạy bình thường khi nến hiện tại sạch
+    const cleanFeats = rg.extractGatekeeperFeatures(
+      { symbol: 'ETH', signal: 'LONG', targetLevel: 2000, slPct: 2.0, leverage: 5, marketCapRank: 2 },
+      {
+        candleH1: { open: 2000, high: 2015, low: 1995, close: 2010 },
+        candleM15: { open: 2002, high: 2008, low: 1999, close: 2006 },
+        isLiveCandle: true,
+        slPct: 2.0,
+        leverage: 5,
+        rank: 2,
+      }
+    );
+    assert.strictEqual(cleanFeats.h1_volatility, 'H1_VOL_NORMAL');
+    assert.strictEqual(cleanFeats.m15_volatility, 'M15_VOL_NORMAL');
+    assert.strictEqual(cleanFeats.candle_momentum, 'MOMENTUM_NORMAL');
+
+    // 5. Xác minh wiring maxAgeMs trong candleCache & signalEngine (không còn if (!lastH1) / if (!lastM15))
+    const ccSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'candleCache.js'), 'utf8');
+    const newSigSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'signalEngine.js'), 'utf8');
+    assert.ok(ccSrc.includes('options?.maxAgeMs'), 'candleCache phải hỗ trợ options.maxAgeMs cho fetchM15Recent/fetchH1Recent');
+    assert.ok(newSigSrc.includes('maxAgeMs: 20_000') && newSigSrc.includes('maxAgeMs: 60_000'), 'signalEngine phải nạp M15 TTL 20s & H1 TTL 60s');
+    assert.ok(!newSigSrc.includes('if (!lastH1) lastH1 =') && !newSigSrc.includes('if (!lastM15) lastM15 ='), 'signalEngine không được giữ nến cache cũ bằng if (!lastH1)/if (!lastM15)');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
