@@ -2991,6 +2991,51 @@ async function run() {
     }
   });
 
+  await test('Tối ưu RAM an toàn cho bot-new: chủ động gọi global.gc() 5p, dọn cache hết TTL (_klinesCache, M15/H1, signalEngine, tradeMonitor) & apiSignals dùng readTail (giữ nguyên trần OOM 320MB)', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const jobNew = require('../src/job');
+    const ccMod = require('../src/services/candleCache');
+    const pp369Mod = require('../src/pp369');
+    const sigEngMod = require('../src/services/signalEngine');
+    const tmMod = require('../src/services/tradeMonitor');
+
+    // 1. Export đầy đủ các hàm dọn cache & giữ nguyên --max-old-space-size=320 an toàn chống OOM
+    assert.strictEqual(typeof jobNew.pruneRuntimeMemoryCaches, 'function');
+    assert.strictEqual(typeof ccMod.pruneExpiredCandleCaches, 'function');
+    assert.strictEqual(typeof pp369Mod.pruneExpiredKlinesCache, 'function');
+    assert.strictEqual(typeof sigEngMod.pruneSignalEngineCaches, 'function');
+    assert.strictEqual(typeof tmMod.pruneMonitorCaches, 'function');
+
+    const ecoSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'ecosystem.config.js'), 'utf8');
+    assert.ok(ecoSrc.includes('--max-old-space-size=320 --expose-gc'), 'ecosystem.config.js phải giữ nguyên trần an toàn 320MB + --expose-gc cho bot-new');
+
+    // 2. Nạp entry M15 hết hạn -> pruneRuntimeMemoryCaches phải dọn sạch & gọi global.gc()
+    const oldTs = Date.now() - 20 * 60_000;
+    const freshTs = Date.now();
+    ccMod._m15RecentCache.set('__EXPIRED_TEST__', { ts: oldTs, candles: [{ openTime: oldTs }] });
+    ccMod._m15RecentCache.set('__FRESH_TEST__', { ts: freshTs, candles: [{ openTime: freshTs }] });
+
+    const origGc = global.gc;
+    let gcCalls = 0;
+    global.gc = () => { gcCalls++; };
+    try {
+      jobNew.pruneRuntimeMemoryCaches({ forceGc: true });
+      assert.strictEqual(gcCalls, 1, 'pruneRuntimeMemoryCaches phải gọi global.gc() khi --expose-gc khả dụng');
+      assert.strictEqual(ccMod._m15RecentCache.has('__EXPIRED_TEST__'), false, 'Entry M15 hết hạn phải bị dọn sạch');
+      assert.strictEqual(ccMod._m15RecentCache.has('__FRESH_TEST__'), true, 'Entry M15 còn hạn phải được giữ nguyên (0 ảnh hưởng API weight)');
+    } finally {
+      ccMod._m15RecentCache.delete('__EXPIRED_TEST__');
+      ccMod._m15RecentCache.delete('__FRESH_TEST__');
+      if (origGc === undefined) delete global.gc;
+      else global.gc = origGc;
+    }
+
+    // 3. Dashboard apiSignals phải dùng readTail (256KB) thay vì đọc trọn file lớn
+    const dashSrvSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'dashboard', 'server.js'), 'utf8');
+    assert.ok(dashSrvSrc.includes("readTail(file, 256 * 1024)"), 'bot-new dashboard apiSignals phải dùng readTail(256KB) thay vì readFileSync toàn file');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

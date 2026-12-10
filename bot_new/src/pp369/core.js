@@ -102,7 +102,15 @@ function buildLevelGrid(upperPrice, lowerPrice, step, decimals, levelsRange = LE
 
 const _klinesCache = new Map();
 const KLINES_CACHE_TTL_MS = 30 * 1000; // 30 giây cache cho nến ngắn hạn
-const MAX_KLINES_CACHE_SIZE = 120;      // Giới hạn số lượng entries chống rò rỉ RAM trên VPS 768MB
+const MAX_KLINES_CACHE_SIZE = 60;      // Giới hạn số lượng entries chống rò rỉ RAM trên VPS 768MB
+
+function pruneExpiredKlinesCache(nowTs = Date.now()) {
+  for (const [k, v] of _klinesCache.entries()) {
+    if (!v || (nowTs - v.timestamp >= KLINES_CACHE_TTL_MS)) {
+      _klinesCache.delete(k);
+    }
+  }
+}
 
 async function fetchBinanceKlines(symbol, interval, startTimeMs, limit = 1500) {
   if (isIpBanned()) {
@@ -247,10 +255,11 @@ const _monthM1PruneTimer = setInterval(() => {
       const entry = _h1MonthCache[sym];
       if (!entry || entry.monthStart !== curMonth) delete _h1MonthCache[sym];
     }
+    pruneExpiredKlinesCache(Date.now());
     const remKeys = Object.keys(_h1MonthCache);
-    if (remKeys.length > 150) {
+    if (remKeys.length > 100) {
       remKeys.sort((a, b) => (_h1MonthCache[a]?._lastAccess || 0) - (_h1MonthCache[b]?._lastAccess || 0));
-      for (let i = 0; i < remKeys.length - 120; i++) delete _h1MonthCache[remKeys[i]];
+      for (let i = 0; i < remKeys.length - 85; i++) delete _h1MonthCache[remKeys[i]];
     }
   } catch (_) {}
 }, 15 * 60 * 1000);
@@ -706,6 +715,6 @@ function mergeLevelCache(entries) {
 
 module.exports = {
   get369Signal, get369SignalsForCoins, score369Method, format369ForPrompt,
-  getLevelCache, setLevelCacheEntry, mergeLevelCache, clearMonthlyCaches, fetchH1Cached, PROXIMITY_PCT,
+  getLevelCache, setLevelCacheEntry, mergeLevelCache, clearMonthlyCaches, pruneExpiredKlinesCache, fetchH1Cached, PROXIMITY_PCT,
   buildLevelGrid, getStep, getDecimals, LEVELS_RANGE,
 };

@@ -46,7 +46,7 @@ const _d1HistCache = {};
 const _m15RecentCache = new Map(); // sym -> { ts, candles }
 const _h1RecentCache  = new Map(); // sym -> { ts, candles }
 
-const MAX_HOT_RAM_COINS = parseInt(process.env.CANDLE_RAM_MAX_COINS || '120', 10); // Giới hạn 120 coin nóng trên RAM; coin lạnh đọc từ byte-index đĩa trong 0.3ms (0 REST weight)
+const MAX_HOT_RAM_COINS = parseInt(process.env.CANDLE_RAM_MAX_COINS || '60', 10); // Giới hạn 60 coin nóng trên RAM; coin lạnh đọc từ byte-index đĩa trong 0.3ms (0 REST weight)
 const STALE_MS_H1 = 45 * 60 * 1000;    // 45 phút (đảm bảo nến H1 vừa đóng luôn tươi cho Fractal Trailing SL)
 const STALE_MS_H4 = 6 * 3600 * 1000;   // 6 giờ
 const STALE_MS_D1 = 30 * 3600 * 1000;  // 30 giờ
@@ -461,12 +461,12 @@ async function fetchM15Recent(symbol, limit = 30, options = {}) {
   }
   const raw = await fetchBinanceKlines(cleanSym, '15m', null, limit);
   if (raw && raw.length > 0) {
-    // Dọn entry M15 hết hạn và giới hạn tối đa 80 coin nóng trong RAM
-    if (_m15RecentCache.size >= 80) {
+    // Dọn entry M15 hết hạn và giới hạn tối đa 50 coin nóng trong RAM
+    if (_m15RecentCache.size >= 50) {
       for (const [k, v] of _m15RecentCache.entries()) {
         if (now - v.ts >= M15_TTL_MS) _m15RecentCache.delete(k);
       }
-      while (_m15RecentCache.size >= 80) {
+      while (_m15RecentCache.size >= 50) {
         const firstKey = _m15RecentCache.keys().next().value;
         if (!firstKey) break;
         _m15RecentCache.delete(firstKey);
@@ -496,11 +496,11 @@ async function fetchH1Recent(symbol, limit = 30, options = {}) {
   }
   const raw = await fetchBinanceKlines(cleanSym, '1h', null, limit);
   if (raw && raw.length > 0) {
-    if (_h1RecentCache.size >= 80) {
+    if (_h1RecentCache.size >= 50) {
       for (const [k, v] of _h1RecentCache.entries()) {
         if (now - v.ts >= M15_TTL_MS) _h1RecentCache.delete(k);
       }
-      while (_h1RecentCache.size >= 80) {
+      while (_h1RecentCache.size >= 50) {
         const firstKey = _h1RecentCache.keys().next().value;
         if (!firstKey) break;
         _h1RecentCache.delete(firstKey);
@@ -620,6 +620,16 @@ function findSwingPoints(candles, leftStrength = 3, rightStrength = 3) {
   return { highs, lows, highPoints, lowPoints };
 }
 
+function pruneExpiredCandleCaches(now = Date.now()) {
+  const maxAge = M15_TTL_MS * 2;
+  for (const [k, v] of _m15RecentCache.entries()) {
+    if (!v || (now - v.ts >= maxAge)) _m15RecentCache.delete(k);
+  }
+  for (const [k, v] of _h1RecentCache.entries()) {
+    if (!v || (now - v.ts >= maxAge)) _h1RecentCache.delete(k);
+  }
+}
+
 module.exports = {
   fetchH1Historical,
   fetchH4Historical,
@@ -635,6 +645,7 @@ module.exports = {
   getDiskH1CandlesSync,
   buildDiskByteIndex,
   readSymbolFromDiskIndex,
+  pruneExpiredCandleCaches,
   SHARED_DATA_DIR,
   _diskIndexes,
   _h1HistCache,

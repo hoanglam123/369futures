@@ -224,7 +224,7 @@ const _oiCache = new Map();
 const _lsCache = new Map();
 const _fullTaCache = new Map();
 const TA_MEM_TTL_MS = 5 * 60 * 1000; // 5 phút RAM cache chống gọi lặp Binance
-const TA_MEM_MAX_SIZE = 80;          // Tối đa 80 coin nóng trong RAM
+const TA_MEM_MAX_SIZE = 50;          // Tối đa 50 coin nóng trong RAM (TTL 5p)
 
 function setBoundedCache(map, key, data, maxSize = TA_MEM_MAX_SIZE) {
   const now = Date.now();

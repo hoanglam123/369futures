@@ -4569,4 +4569,25 @@ async function runPendingLimitReevalIfDue(trade, price, now = Date.now(), pendin
   }
 }
 
-module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, closeTradeMarket, closeTradesByDirection, executeWaveReversalHarvest, checkAndRunBigBtcWaveHarvest, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue, classifySyncCloseByFillPrice };
+function pruneMonitorCaches(now = Date.now(), protectedSymbols = null) {
+  const slMaxAge = SL_TP_RECOVERY_COOLDOWN_MS * 2;
+  for (const [k, ts] of _slTpRecoveryAt.entries()) {
+    if (!ts || (now - ts >= slMaxAge)) _slTpRecoveryAt.delete(k);
+  }
+  const fillMaxAge = WS_FILL_FALLBACK_MS * 2;
+  for (const [k, ts] of _fillCheckMs.entries()) {
+    if (!ts || (now - ts >= fillMaxAge)) _fillCheckMs.delete(k);
+  }
+  const keepSyms = new Set(['BTC', 'ETH']);
+  for (const t of activeTrades) {
+    if (t?.status === 'active' && t.symbol) keepSyms.add(t.symbol);
+  }
+  if (protectedSymbols) {
+    for (const s of protectedSymbols) keepSyms.add(s);
+  }
+  for (const sym of Object.keys(_lastMarkPrices)) {
+    if (!keepSyms.has(sym)) delete _lastMarkPrices[sym];
+  }
+}
+
+module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, closeTradeMarket, closeTradesByDirection, executeWaveReversalHarvest, checkAndRunBigBtcWaveHarvest, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue, classifySyncCloseByFillPrice, pruneMonitorCaches };

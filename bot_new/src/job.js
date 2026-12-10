@@ -20,8 +20,9 @@ const { getFundingRates } = require('./collectors/fundingRates');
 const { analyzeMarket } = require('./services/aiAnalysis');
 const { sendMessages, sendErrorAlert } = require('./services/telegram');
 const { buildMarketMessage, buildAnalysisMessage } = require('./formatters/message');
-const { parseTrades, addTrades, registerPromotedTrade, getActiveTrades, setPendingLimitReevalHandler } = require('./services/tradeMonitor');
-const { generateQuantitativeTrade, evaluatePendingLimitGatekeeper, processCandidateSetups, consumeEngineScanStats, MIN_SCORE_TIER1, MIN_SCORE_TIER2 } = require('./services/signalEngine');
+const { parseTrades, addTrades, registerPromotedTrade, getActiveTrades, setPendingLimitReevalHandler, pruneMonitorCaches } = require('./services/tradeMonitor');
+const { generateQuantitativeTrade, evaluatePendingLimitGatekeeper, processCandidateSetups, consumeEngineScanStats, pruneSignalEngineCaches, MIN_SCORE_TIER1, MIN_SCORE_TIER2 } = require('./services/signalEngine');
+const { pruneExpiredCandleCaches } = require('./services/candleCache');
 const { getAllActiveFuturesSymbols, filterSymbolsByGrid } = require('./services/dynamicUniverse');
 const { parseFundingTrades, addFundingTrades } = require('./services/fundingTracker');
 const { getTAReport, getFullTA, STABLECOINS } = require('./collectors/technicalAnalysis');
@@ -1179,9 +1180,10 @@ async function runMacroRefresh() {
 
 /**
  * Dọn rác các RAM cache của bot-new (giữ tối đa 80 coin nóng, luôn bảo toàn BTC/ETH, lệnh đang mở & Shadow)
- * Chặn tình trạng phình bộ nhớ kéo dài trên VPS 768MB.
+ * kết hợp kích hoạt chủ động global.gc() mỗi 5 phút (đồng bộ bot-h4) khi chạy với --expose-gc.
  */
-function pruneRuntimeMemoryCaches() {
+let _lastGcTime = 0;
+function pruneRuntimeMemoryCaches(options = {}) {
   const now = Date.now();
   const protectedSyms = new Set(['BTC', 'ETH']);
   try {
@@ -1241,9 +1243,23 @@ function pruneRuntimeMemoryCaches() {
       delete _symbolSignalCooldown[sym];
     }
   }
+
+  // 4. Dọn sạch các cache ngắn hạn đã hết TTL ở các module phụ (0% ảnh hưởng logic hay API weight)
+  try { if (typeof pp369.pruneExpiredKlinesCache === 'function') pp369.pruneExpiredKlinesCache(now); } catch (_) {}
+  try { if (typeof pruneExpiredCandleCaches === 'function') pruneExpiredCandleCaches(now); } catch (_) {}
+  try { if (typeof pruneSignalEngineCaches === 'function') pruneSignalEngineCaches(now); } catch (_) {}
+  try { if (typeof pruneMonitorCaches === 'function') pruneMonitorCaches(now, protectedSyms); } catch (_) {}
+
+  // 5. Kích hoạt dọn rác V8 chủ động mỗi 5 phút (đồng bộ bot-h4) khi PM2 bật --expose-gc
+  if (typeof global.gc === 'function' && (options.forceGc || (now - _lastGcTime >= 5 * 60 * 1000))) {
+    _lastGcTime = now;
+    try {
+      global.gc();
+    } catch (_) {}
+  }
 }
 
-const _jobPruneTimer = setInterval(pruneRuntimeMemoryCaches, 10 * 60 * 1000);
+const _jobPruneTimer = setInterval(pruneRuntimeMemoryCaches, 5 * 60 * 1000);
 if (typeof _jobPruneTimer.unref === 'function') _jobPruneTimer.unref();
 
 // ─── LUỒNG TÁI ĐÁNH GIÁ SHADOW MỖI 30 PHÚT (PHƯƠNG ÁN B - ĐỒNG BỘ BOT-H4) ─────
@@ -1745,6 +1761,7 @@ module.exports = {
   runShadowReevaluation,
   reevaluatePendingLimitTrade,
   isShadowEligibleForReeval,
+  pruneRuntimeMemoryCaches,
   initPriceTickListener,
   setScanPaused,
   isScanPaused,

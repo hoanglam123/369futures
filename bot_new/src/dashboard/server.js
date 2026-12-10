@@ -40,6 +40,11 @@ async function cached(key, ttlMs, fn) {
   const e = _cache.get(key);
   if (e && e.expireAt > now) return e.data;
   const data = await fn();
+  if (_cache.size > 30) {
+    for (const [k, v] of _cache.entries()) {
+      if (!v || v.expireAt <= now) _cache.delete(k);
+    }
+  }
   _cache.set(key, { data, expireAt: now + ttlMs });
   return data;
 }
@@ -536,7 +541,12 @@ function apiSignals() {
   try {
     const file = path.join(DATA_DIR, '369_signals.jsonl');
     if (!fs.existsSync(file)) return [];
-    return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).reverse();
+    const lines = readTail(file, 256 * 1024).split('\n').filter(Boolean);
+    const out = [];
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try { out.push(JSON.parse(lines[i])); } catch {}
+    }
+    return out;
   } catch { return []; }
 }
 

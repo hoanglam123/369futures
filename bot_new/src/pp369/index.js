@@ -35,8 +35,9 @@ module.exports = {
   getLevelCache:         core.getLevelCache,
   setLevelCacheEntry:    core.setLevelCacheEntry,
   mergeLevelCache:       core.mergeLevelCache,
-  clearMonthlyCaches:    core.clearMonthlyCaches,
-  PROXIMITY_PCT:         core.PROXIMITY_PCT,
+  clearMonthlyCaches:      core.clearMonthlyCaches,
+  pruneExpiredKlinesCache: core.pruneExpiredKlinesCache,
+  PROXIMITY_PCT:           core.PROXIMITY_PCT,
 
   // ── WebSocket stream ─────────────────────────────────────────────────────
   start369Stream:             stream.start369Stream,

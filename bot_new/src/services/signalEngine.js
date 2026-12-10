@@ -158,6 +158,21 @@ function _clearVetoCooldownForTest() {
   _nearMissAttemptCooldown.clear();
 }
 
+function pruneSignalEngineCaches(now = Date.now()) {
+  for (const [k, ts] of _loggedSignals.entries()) {
+    if (now - ts >= 30 * 60 * 1000) _loggedSignals.delete(k);
+  }
+  for (const [k, exp] of _vetoCooldown.entries()) {
+    if (now >= exp) _vetoCooldown.delete(k);
+  }
+  for (const [k, exp] of _nearMissAttemptCooldown.entries()) {
+    if (now >= exp) _nearMissAttemptCooldown.delete(k);
+  }
+  for (const [k, v] of _microCache.entries()) {
+    if (!v || (now - v.ts >= MICRO_TTL_MS * 2)) _microCache.delete(k);
+  }
+}
+
 /**
  * Thẩm định và tạo lệnh giao dịch định lượng cho một setup
  */
@@ -1015,6 +1030,7 @@ module.exports = {
   evaluatePendingLimitGatekeeper,
   processCandidateSetups,
   consumeEngineScanStats,
+  pruneSignalEngineCaches,
   _clearVetoCooldownForTest,
   _patchCandleWithLivePrice,
   _pickFresherCandle,
