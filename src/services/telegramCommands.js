@@ -168,7 +168,7 @@ async function handleScan369() {
   }
 
   msg += `\n${DIVIDER}\n`;
-  msg += `<i>Mốc lưới được tính từ nến H1 đầu năm 01/01/2026 00:00 UTC.</i>`;
+  msg += `<i>Mốc lưới được tính từ nến H4 đầu năm 01/01/${new Date().getUTCFullYear()} 00:00 UTC.</i>`;
   await sendTelegram(msg);
 }
 

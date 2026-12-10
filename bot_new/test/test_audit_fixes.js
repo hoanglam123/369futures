@@ -3036,6 +3036,151 @@ async function run() {
     assert.ok(dashSrvSrc.includes("readTail(file, 256 * 1024)"), 'bot-new dashboard apiSignals phải dùng readTail(256KB) thay vì readFileSync toàn file');
   });
 
+  await test('Chuyển giao năm mới 2027 (bot-h4 + bot-new): mốc H4 động, chốt chặn 07:00-11:00:15 VN, tái sử dụng chéo 2 chiều 0-weight, reset Mốc To BTC & lịch tin đỏ 2027', async () => {
+    const pp369H4 = require('../../src/pp369');
+    const h1RefNew = require('../src/services/h1RefCache');
+    const guardH4 = require('../../src/trader/btcMajorLevelGuard');
+    const guardNew = require('../src/services/btcMajorLevelGuard');
+    const econCal = require('../../src/trader/economicCalendar');
+
+    const y2026 = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const y2027 = Date.UTC(2027, 0, 1, 0, 0, 0);
+    const H1_MS = 3_600_000;
+
+    // 1. Mốc năm động & chốt chặn đóng nến H4 đầu năm (04:00:15 UTC = 11:00:15 VN ngày 01/01)
+    assert.strictEqual(pp369H4.getYearStartMs(new Date('2026-12-31T23:59:59Z')), y2026);
+    assert.strictEqual(pp369H4.getYearStartMs(new Date('2027-01-01T00:00:00Z')), y2027);
+    assert.strictEqual(pp369H4.isH4YearCandleClosed(new Date('2026-12-31T23:59:59Z')), true);
+    assert.strictEqual(pp369H4.isH4YearCandleClosed(new Date('2027-01-01T00:00:00Z')), false, '07:00 VN 01/01/2027 chưa đóng H4');
+    assert.strictEqual(pp369H4.isH4YearCandleClosed(new Date('2027-01-01T03:59:59Z')), false, '10:59:59 VN chưa đóng H4');
+    assert.strictEqual(pp369H4.isH4YearCandleClosed(new Date('2027-01-01T04:00:14Z')), false, 'Phải giữ đệm an toàn 15s sau 04:00:00 UTC');
+    assert.strictEqual(pp369H4.isH4YearCandleClosed(new Date('2027-01-01T04:00:15Z')), true, '11:00:15 VN 01/01/2027 nến H4 đầu năm đã đóng hoàn toàn');
+
+    // 2. Trong khung 07:00–11:00:15 VN: initH4Cache phải trả waiting=true và gọi 0 REST calls
+    let restCallsDuringWait = 0;
+    const waitRes = await pp369H4.initH4Cache(['BTC', 'ETH'], {
+      now: new Date('2027-01-01T01:30:00Z'),
+      skipDisk: true,
+      batchDelayMs: 0,
+      fetchKlines: async () => { restCallsDuringWait++; return []; },
+    });
+    assert.strictEqual(waitRes.waiting, true, 'Trước 11:00:15 VN initH4Cache phải ở trạng thái waiting');
+    assert.strictEqual(restCallsDuringWait, 0, 'Tuyệt đối không được gọi REST khi nến H4 đầu năm chưa đóng');
+
+    // 3. Tái sử dụng 0-weight: Tầng 1 (h4_history_cache) + Tầng 2 (3 cây H1 + cây 00:00 mượn từ bot-new h1_ref_cache!)
+    const synthH4FromH4Cache = pp369H4.tryBuildYearlyH4FromLocalCaches('BTC', y2027, {
+      h4Candles: [{ openTime: y2027, open: 95000, high: 96200, low: 94800, close: 95900, volume: 1234 }],
+    });
+    assert.strictEqual(synthH4FromH4Cache?._source, 'h4_history_cache');
+    assert.strictEqual(synthH4FromH4Cache?.open, 95000);
+    assert.strictEqual(synthH4FromH4Cache?.close, 95900);
+
+    const synthH4From4H1 = pp369H4.tryBuildYearlyH4FromLocalCaches('ETH', y2027, {
+      h4Candles: [],
+      // Thiếu cây 00:00 trong h1_history_cache -> tự mượn từ bot_new/data/h1_ref_cache!
+      h1Candles: [
+        { openTime: y2027 + H1_MS,     open: 3120, high: 3180, low: 3100, close: 3150, volume: 100 },
+        { openTime: y2027 + 2 * H1_MS, open: 3150, high: 3250, low: 3140, close: 3220, volume: 120 },
+        { openTime: y2027 + 3 * H1_MS, open: 3220, high: 3240, low: 3190, close: 3210, volume: 110 },
+      ],
+      botNewH1RefMap: {
+        ETH: { monthStart: y2027, isClosed: true, openPrice: 3100, closePrice: 3120, highPrice: 3130, lowPrice: 3085 },
+      },
+    });
+    assert.strictEqual(synthH4From4H1?._source, 'h1_4bar_synth');
+    assert.strictEqual(synthH4From4H1?.open, 3100, 'Open H4 phải lấy đúng từ H1 00:00 UTC của bot-new');
+    assert.strictEqual(synthH4From4H1?.close, 3210, 'Close H4 phải lấy đúng từ H1 03:00 UTC');
+    assert.strictEqual(synthH4From4H1?.high, 3250, 'High H4 phải bằng max 4 cây H1');
+    assert.strictEqual(synthH4From4H1?.low, 3085, 'Low H4 phải bằng min 4 cây H1');
+
+    // 4. Lúc 11:01 VN (04:01 UTC): initH4Cache chỉ gọi REST cho coin thiếu, không đánh dấu failed cho lỗi mạng tạm
+    const restSymsCalled = [];
+    const postCloseRes = await pp369H4.initH4Cache(['SOL_TEST_2027', 'NEWCOIN_2027', 'NETERR_2027'], {
+      now: new Date('2027-01-01T04:01:00Z'),
+      skipDisk: true,
+      batchDelayMs: 0,
+      fetchKlines: async (sym, interval, startMs, limit) => {
+        restSymsCalled.push({ sym, interval, startMs, limit });
+        if (sym === 'SOL_TEST_2027') return [{ openTime: y2027, open: 180, high: 186, low: 178, close: 185, volume: 50 }];
+        if (sym === 'NEWCOIN_2027') return [{ openTime: y2027 + 20 * 86400_000, open: 1, high: 1.1, low: 0.9, close: 1.05 }];
+        throw new Error('ETIMEDOUT');
+      },
+    });
+    assert.strictEqual(postCloseRes.waiting, false);
+    assert.strictEqual(postCloseRes.fetchedRest, 1);
+    assert.strictEqual(postCloseRes.failed, 1, 'Coin niêm yết sau 01/01/2027 mới bị đánh dấu failed');
+    assert.strictEqual(postCloseRes.remaining, 1, 'Coin lỗi mạng ETIMEDOUT phải vào remaining để retry, không bị failed vĩnh viễn');
+    assert.ok(restSymsCalled.every(r => r.limit === 1 && r.interval === '4h' && r.startMs === y2027), 'REST phải gọi đúng limit=1 (1 weight)');
+    pp369H4.clearYearlyCaches();
+
+    // 5. Chiều ngược lại — bot-new lúc 08:01 VN (01:01 UTC 01/01/2027): tái sử dụng H1 từ đĩa chung bot-h4 (0 REST)
+    const botNewRestCalled = [];
+    const prevRefCache = { ...h1RefNew.getH1RefCache() };
+    try {
+      await h1RefNew.initH1RefCache(['BTC_SHARED', 'ETH_REST'], true, {
+        now: new Date('2027-01-01T01:01:00Z'),
+        skipDisk: true,
+        batchDelayMs: 0,
+        sharedH1Lookup: (sym, mStart) => sym === 'BTC_SHARED'
+          ? { openTime: mStart, open: 95000, high: 95400, low: 94900, close: 95250 }
+          : null,
+        fetchCandle: async (sym, mStart) => {
+          botNewRestCalled.push(sym);
+          return { openTime: mStart, open: 3100, high: 3130, low: 3085, close: 3120, closeTime: mStart + H1_MS - 1 };
+        },
+      });
+      assert.deepStrictEqual(botNewRestCalled, ['ETH_REST'], 'BTC_SHARED phải tái sử dụng từ đĩa chung bot-h4 (0 REST call)');
+      const refMap = h1RefNew.getH1RefCache();
+      assert.strictEqual(refMap.BTC_SHARED?.source, 'shared_h1_history');
+      assert.strictEqual(refMap.BTC_SHARED?.openPrice, 95000);
+      assert.strictEqual(refMap.ETH_REST?.openPrice, 3100);
+    } finally {
+      // Khôi phục lại RAM cache H1 ban đầu để không ảnh hưởng trạng thái sau test
+      const cur = h1RefNew.getH1RefCache();
+      for (const k of Object.keys(cur)) delete cur[k];
+      Object.assign(cur, prevRefCache);
+    }
+
+    // 6. Cả 2 bot btcMajorLevelGuard tự động reset NORMAL khi anchor.yearStart chuyển 2026 -> 2027
+    for (const [label, guard] of [['bot-h4', guardH4], ['bot-new', guardNew]]) {
+      guard.resetMajorLevelState(true);
+      const baseT = Date.UTC(2026, 11, 20, 0, 0, 0);
+      const anchor2026 = { yearStart: y2026, openPrice: 87600, closePrice: 87850, lowerPrice: 87600, upperPrice: 87850, step: 3000 };
+      const anchor2027 = { yearStart: y2027, openPrice: 95000, closePrice: 95900, lowerPrice: 95000, upperPrice: 95900, step: 3000 };
+      // Giả lập đang ở vùng Mốc To 2026 (tier -15 -> 42600..42850) tạo APPROACH
+      const bars2026 = [
+        { openTime: baseT,             open: 46000, high: 46500, low: 45200, close: 45400, volume: 1000 },
+        { openTime: baseT + 4*H1_MS,   open: 45400, high: 45600, low: 44500, close: 44800, volume: 1000 },
+        { openTime: baseT + 8*H1_MS,   open: 44800, high: 45000, low: 44000, close: 44200, volume: 1000 },
+        { openTime: baseT + 12*H1_MS,  open: 44200, high: 44400, low: 43300, close: 43500, volume: 1000 },
+        { openTime: baseT + 16*H1_MS,  open: 43500, high: 43600, low: 42700, close: 42900, volume: 1200 },
+        { openTime: baseT + 20*H1_MS,  open: 42900, high: 43100, low: 42650, close: 42950, volume: 1300 },
+      ];
+      const st2026 = guard.updateFromBtcH4Candles(bars2026, { anchor: anchor2026, nowMs: baseT + 25*H1_MS, skipSave: true });
+      assert.ok(st2026.state.phase !== 'NORMAL', `${label}: phải đang ở pha chủ động tại Mốc To 2026, thực tế=${st2026.state.phase}`);
+
+      // Sang năm 2027 với anchor mới -> tự động reset NORMAL!
+      const bars2027 = [
+        { openTime: y2027,             open: 95000, high: 95900, low: 94800, close: 95600, volume: 1000 },
+        { openTime: y2027 + 4*H1_MS,   open: 95600, high: 96000, low: 95300, close: 95800, volume: 1000 },
+        { openTime: y2027 + 8*H1_MS,   open: 95800, high: 96200, low: 95500, close: 96100, volume: 1000 },
+        { openTime: y2027 + 12*H1_MS,  open: 96100, high: 96400, low: 95900, close: 96300, volume: 1000 },
+        { openTime: y2027 + 16*H1_MS,  open: 96300, high: 96800, low: 96100, close: 96700, volume: 1000 },
+        { openTime: y2027 + 20*H1_MS,  open: 96700, high: 97000, low: 96500, close: 96900, volume: 1000 },
+      ];
+      const st2027 = guard.updateFromBtcH4Candles(bars2027, { anchor: anchor2027, nowMs: y2027 + 25*H1_MS, skipSave: true });
+      assert.strictEqual(st2027.state.phase, 'NORMAL', `${label}: khi anchor.yearStart đổi sang 2027 phải tự reset về NORMAL`);
+      assert.strictEqual(st2027.state.anchorYearStart, y2027, `${label}: anchorYearStart phải cập nhật sang 2027`);
+      guard.resetMajorLevelState(true);
+    }
+
+    // 7. Lịch tin đỏ Mỹ 2027 (FOMC / CPI / NFP) hoạt động chuẩn xác
+    assert.strictEqual(econCal.checkEconomicBlackout(Date.UTC(2027, 0, 8, 13, 35, 0)).isBlackout, true, 'NFP 08/01/2027 phải kích hoạt blackout');
+    assert.strictEqual(econCal.checkEconomicBlackout(Date.UTC(2027, 0, 13, 13, 25, 0)).isBlackout, true, 'CPI 13/01/2027 phải kích hoạt blackout');
+    assert.strictEqual(econCal.checkEconomicBlackout(Date.UTC(2027, 0, 27, 19, 0, 0)).isBlackout, true, 'FOMC 27/01/2027 phải kích hoạt blackout');
+    assert.strictEqual(econCal.checkEconomicBlackout(Date.UTC(2027, 0, 15, 10, 0, 0)).isBlackout, false, 'Ngày thường 2027 không được blackout');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

@@ -71,7 +71,11 @@ const {
   isGridWidthValid,
   getMinGridPct,
   GRID_MAX_PCT,
-  YEAR_START_MS,
+  initH4Cache,
+  getYearStartMs,
+  getYearLabel,
+  isH4YearCandleClosed,
+  clearYearlyCaches,
   getMarketCapRank,
   fetchH4Reference,
   buildLevelGrid,
@@ -2873,18 +2877,21 @@ async function startAutoTrade(coins) {
   // ── Tái kiểm tra danh sách coin mỗi 4 giờ theo giá thị trường hiện tại ────
   const coinRefreshTimer = setInterval(async () => {
     try {
+      if (!isH4YearCandleClosed()) return;
       await updatePricesRest();
       const cachePath = path.join(process.cwd(), 'data', 'step_sizes.json');
       if (!fs.existsSync(cachePath)) return;
       const cacheData = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
       const h4Cache = cacheData.h4Cache || {};
+      const curYearStart = getYearStartMs();
       const newList = Object.entries(h4Cache)
         .filter(([sym, e]) => {
-          if (e.yearStart !== YEAR_START_MS || e.failed) return false;
+          if (e.yearStart !== curYearStart || e.failed) return false;
           const currentPrice = getMarkPrice(sym);
           return isGridWidthValid(e, currentPrice, sym);
         })
         .map(([sym]) => sym);
+      if (newList.length === 0) return;
       const oldCount = activeCoinList.length;
       activeCoinList = newList;
       activeCoinSet.clear();
@@ -2974,6 +2981,140 @@ async function startAutoTrade(coins) {
   scanWindowStats.rejectGatekeeper = 0;
   scanWindowStats.ordersDispatched = 0;
   let isScanning = false;
+
+  // ── TỰ ĐỘNG CHUYỂN NĂM (01/01 07:00–11:00:15 VN chờ nến H4 đầu năm đóng → 11:00:15 VN cập nhật toàn bộ lưới) ──
+  let lastProcessedYearStart = isH4YearCandleClosed() ? getYearStartMs() : null;
+  let lastWaitingYearLogged = null;
+  let hasIncompleteYearRetry = false;
+  let lastIncompleteYearRetryAt = 0;
+  let isYearTransitionRunning = false;
+
+  async function checkYearTransition() {
+    const nowDate = new Date();
+    const curYearStart = getYearStartMs(nowDate);
+    const curYearStr = getYearLabel(nowDate);
+
+    // 1. Khung 00:00:00–04:00:15 UTC (07:00–11:00:15 VN ngày 01/01): chờ nến H4 đầu năm đóng cửa hoàn toàn
+    if (!isH4YearCandleClosed(nowDate)) {
+      if (lastWaitingYearLogged !== curYearStart) {
+        lastWaitingYearLogged = curYearStart;
+        clearYearlyCaches();
+        log.system(`[AutoTrade] ⏳ [YearTransition] Năm mới ${curYearStr} vừa mở — tạm dừng mở lệnh mới tới 11:00:15 VN chờ nến H4 đầu năm đóng cửa (vẫn quản lý TP/SL/BE/Fractal vị thế đang mở).`);
+        sendTelegram(
+          `⏳ <b>[BOT-H4] CHUYỂN GIAO NĂM MỚI ${curYearStr}</b>\n` +
+          `━━━━━━━━━━━━━━━━\n` +
+          `• Tạm dừng mở lệnh mới từ <b>07:00 → 11:00:15 VN</b> để chờ cây nến H4 đầu năm ${curYearStr} đóng cửa chuẩn xác.\n` +
+          `• Các vị thế đang mở từ năm cũ vẫn được bảo vệ TP/SL/BE/Fractal 24/7.\n` +
+          `• Đúng <b>11:00:15 VN</b> bot sẽ tự động tổng hợp/tải mốc H4 ${curYearStr} (tái sử dụng cache nội bộ + bot-new) và hoạt động lại bình thường.`
+        ).catch(() => {});
+      }
+      return { ready: false, waiting: true, yearStart: curYearStart };
+    }
+
+    // 2. Đã qua 11:00:15 VN: kiểm tra xem đã hoàn tất chuyển sang năm hiện tại chưa
+    const needInitialRollover = lastProcessedYearStart !== curYearStart;
+    const needRetryMissing = !needInitialRollover && hasIncompleteYearRetry && (Date.now() - lastIncompleteYearRetryAt >= 2 * 60_000);
+    if (!needInitialRollover && !needRetryMissing) {
+      return { ready: true, transitioned: false, yearStart: curYearStart };
+    }
+    if (isYearTransitionRunning) {
+      return { ready: !needInitialRollover, transitioned: false, yearStart: curYearStart };
+    }
+
+    isYearTransitionRunning = true;
+    try {
+      if (needInitialRollover) {
+        log.system(`[AutoTrade] 🎆 [YearTransition] Nến H4 đầu năm ${curYearStr} đã đóng — bắt đầu đồng bộ step_sizes & cập nhật toàn bộ mốc 369 năm ${curYearStr}...`);
+        clearYearlyCaches();
+        try {
+          await loadStepSizes(); // Nạp luôn các coin mới niêm yết trong năm cũ (1 weight)
+        } catch (ssErr) {
+          log.warn(`[AutoTrade] [YearTransition] Không thể làm mới stepSizes: ${ssErr.message}`);
+        }
+      }
+
+      const cachePath = path.join(process.cwd(), 'data', 'step_sizes.json');
+      let allSymbols = [...activeCoinList];
+      if (fs.existsSync(cachePath)) {
+        try {
+          const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+          const stepSymbols = Object.keys(data.stepSizes || {})
+            .filter(s => s.endsWith('USDT') && !s.includes('_'))
+            .map(s => s.replace('USDT', ''));
+          if (stepSymbols.length > 0) allSymbols = stepSymbols;
+        } catch (_) {}
+      }
+
+      const initRes = await initH4Cache(allSymbols, { now: nowDate, yearStartMs: curYearStart });
+      if (initRes?.waiting) {
+        return { ready: false, waiting: true, yearStart: curYearStart };
+      }
+
+      await updatePricesRest().catch(() => {});
+
+      if (fs.existsSync(cachePath)) {
+        try {
+          const updatedData = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+          const updatedH4Cache = updatedData.h4Cache || {};
+          const newList = Object.entries(updatedH4Cache)
+            .filter(([sym, e]) => {
+              if (e.yearStart !== curYearStart || e.failed) return false;
+              const currentPrice = getMarkPrice(sym);
+              return isGridWidthValid(e, currentPrice, sym);
+            })
+            .map(([sym]) => sym);
+
+          if (newList.length > 0) {
+            const oldCount = activeCoinList.length;
+            activeCoinList = newList;
+            activeCoinSet.clear();
+            for (const s of newList) activeCoinSet.add(s);
+            coins.length = 0;
+            coins.push(...newList);
+            log.system(`[AutoTrade] 🎆 [YearTransition] Đã cập nhật danh sách quét năm ${curYearStr}: ${oldCount} → ${activeCoinList.length} coin hợp lệ.`);
+          }
+          getLevelCache(true);
+          btcMajorLevelGuard.loadBtcYearlyAnchor(true);
+
+          if (needInitialRollover) {
+            lastProcessedYearStart = curYearStart;
+            const btcH4 = updatedH4Cache.BTC;
+            const btcLine = btcH4 && !btcH4.failed
+              ? `• Mốc gốc BTC ${curYearStr}: Open <code>$${btcH4.openPrice}</code> | Close <code>$${btcH4.closePrice}</code> (Bước <code>±$${btcH4.step}</code>)\n`
+              : '';
+            sendTelegram(
+              `🎆 <b>[BOT-H4] ĐÃ CẬP NHẬT LƯỚI NĂM MỚI ${curYearStr}!</b>\n` +
+              `━━━━━━━━━━━━━━━━\n` +
+              `• Tổng coin hợp lệ: <b>${activeCoinList.length} coin</b>\n` +
+              `• Tái sử dụng cục bộ (0 weight): <b>${initRes.reusedFromCache || 0}</b> | Tải REST: <b>${initRes.fetchedRest || 0}</b>\n` +
+              btcLine +
+              (initRes.remaining > 0 ? `• <i>Còn ${initRes.remaining} coin lỗi mạng sẽ tự nạp bù sau 2 phút.</i>\n` : '') +
+              `✅ Đã kích hoạt lại săn tín hiệu tự động & đồng bộ Mốc To BTC ${curYearStr} cho cả 2 bot!`
+            ).catch(() => {});
+          }
+        } catch (readErr) {
+          log.warn(`[AutoTrade] [YearTransition] Lỗi đọc lại step_sizes.json sau initH4Cache: ${readErr.message}`);
+        }
+      }
+
+      if (initRes.remaining > 0) {
+        hasIncompleteYearRetry = true;
+        lastIncompleteYearRetryAt = Date.now();
+      } else {
+        hasIncompleteYearRetry = false;
+        lastIncompleteYearRetryAt = 0;
+      }
+
+      return { ready: true, transitioned: needInitialRollover, yearStart: curYearStart };
+    } catch (err) {
+      log.warn(`[AutoTrade] [YearTransition] Lỗi chuyển năm ${curYearStr}: ${err.message}`);
+      lastIncompleteYearRetryAt = Date.now();
+      hasIncompleteYearRetry = true;
+      return { ready: !needInitialRollover, transitioned: false, yearStart: curYearStart };
+    } finally {
+      isYearTransitionRunning = false;
+    }
+  }
 
   async function scan() {
     if (isIpBanned() || isScanning) return;
@@ -3614,13 +3755,20 @@ async function startAutoTrade(coins) {
         log.warn(`[AutoTrade] Lỗi đồng bộ activeSymbols: ${_binanceErr(e)}`);
       }
 
+      // Kiểm tra chuyển giao năm mới (01/01 07:00–11:00:15 VN tạm dừng mở lệnh mới, 11:00:15 VN tự động nạp lưới năm mới)
+      const yearTransitionState = await checkYearTransition();
+
       const levelCache = getLevelCache();
       // 1. WebSocket lắng nghe biến động giá cho tất cả coin trong bán kính 1.0% + toàn bộ coin đang có vị thế/lệnh chờ/shadow
-      const wsNearby = getNearbySymbols(activeCoinList, levelCache, 0.01);
+      const wsNearby = yearTransitionState.ready ? getNearbySymbols(activeCoinList, levelCache, 0.01) : [];
       const activeShadows = typeof getActiveShadowPositions === 'function' ? getActiveShadowPositions() : {};
       const shadowSyms = Object.values(activeShadows).map(p => p.symbol);
       const wsAllSymbols = Array.from(new Set([...wsNearby, ...activeSymbols, ...shadowSyms]));
       syncWebSocketSubscriptions(wsAllSymbols);
+
+      if (!yearTransitionState.ready) {
+        return;
+      }
 
       // 2. Vòng lặp Scan định kỳ chỉ xử lý các coin đang thực sự TIỆM CẬN SÁT MỐC (<= 0.5%) để tối ưu tốc độ treo LIMIT
       const scanNearby = getNearbySymbols(activeCoinList, levelCache, 0.005, true);
@@ -3732,7 +3880,7 @@ async function startAutoTrade(coins) {
   const signalCheckQueue = [];
 
   function enqueueSymbolSignal(client, sym, markPrice, leverageInfo, leverage, coins) {
-    if (isIpBanned()) return;
+    if (isIpBanned() || !isH4YearCandleClosed()) return;
     if (!sym || !markPrice || processingSymbols.has(sym) || isShadowPositionActive(sym)) return;
 
     // Nếu symbol đang active: chỉ cho phép enqueue nếu tiệm cận mốc NGƯỢC CHIỀU và chưa dính cooldown đảo chiều
@@ -4073,8 +4221,8 @@ async function startAutoTrade(coins) {
       }
 
       if (!sig || sig.signal === 'NONE' || !sig.targetLevel || sig.targetLevel <= 0 || !sig.step || sig.step <= 0) {
-        if (sig?.reason && (sig.reason.includes('Không lấy được nến H4') || sig.reason.includes('không trùng ngày 01/01/2026'))) {
-          log.warn(`[AutoTrade] Phát hiện ${sym} không có nến H4 đầu năm 2026. Loại bỏ khỏi danh sách quét.`);
+        if (sig?.reason && (sig.reason.includes('Không lấy được nến H4') || sig.reason.includes('không trùng ngày 01/01/'))) {
+          log.warn(`[AutoTrade] Phát hiện ${sym} không có nến H4 đầu năm ${getYearLabel()}. Loại bỏ khỏi danh sách quét.`);
           const idx = coins.indexOf(sym);
           if (idx !== -1) {
             coins.splice(idx, 1);
@@ -5244,7 +5392,7 @@ async function startAutoTrade(coins) {
   const symbolSignalCooldown = {}; // Cooldown per symbol (chặn spam REST API từ WebSocket ticks dồn dập)
 
   onPriceUpdate((sym, price) => {
-    if (isIpBanned()) return;
+    if (isIpBanned() || !isH4YearCandleClosed()) return;
     if (!activeCoinSet.has(sym)) return;
 
     // ⚡ Kích hoạt rà soát tức thì (0ms) nếu coin này đang trong hàng chờ vào lệnh đảo chiều

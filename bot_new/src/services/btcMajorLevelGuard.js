@@ -63,6 +63,7 @@ let _state = {
   reason: 'BTC đang ở vùng bình thường (ngoài Mốc To)',
   lastEndedTier: null,
   lastEndedAt: 0,
+  anchorYearStart: null,
 };
 
 let _manualBias = null;
@@ -121,6 +122,7 @@ function resetMajorLevelState(opts = {}) {
     reason: 'BTC đang ở vùng bình thường (ngoài Mốc To)',
     lastEndedTier: null,
     lastEndedAt: 0,
+    anchorYearStart: null,
   };
   _manualBias = null;
   if (!opts.keepAnchor) {
@@ -260,6 +262,36 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
   const anchor = opts.anchor || loadBtcYearlyAnchor();
   if (!anchor || !Array.isArray(btcH4Candles) || btcH4Candles.length < 6) {
     return getMajorLevelStatus(nowMs);
+  }
+
+  // Tự động reset pha Mốc To BTC về NORMAL khi bot-h4 chuyển sang năm mới (anchor.yearStart trong step_sizes.json đổi)
+  if (anchor.yearStart) {
+    if (_state.anchorYearStart && anchor.yearStart !== _state.anchorYearStart) {
+      const prevPhaseYear = _state.phase;
+      const newYearStr = new Date(anchor.yearStart).getUTCFullYear();
+      _state.phase = 'NORMAL';
+      _state.biasDirection = null;
+      _state.levelTier = null;
+      _state.levelLower = null;
+      _state.levelUpper = null;
+      _state.levelStep = anchor.step || 3000;
+      _state.isSuperMajor = false;
+      _state.approachAt = 0;
+      _state.reclaimAt = 0;
+      _state.reclaimExtreme = null;
+      _state.reclaimBaseExtreme = null;
+      _state.breakoutAt = 0;
+      _state.peakAfterReclaim = null;
+      _state.targetMinorReached = false;
+      _state.lastEndedTier = null;
+      _state.lastEndedAt = 0;
+      _state.anchorYearStart = anchor.yearStart;
+      _state.reason = `Chuyển sang Mốc To BTC năm mới ${newYearStr} (Open $${anchor.openPrice} / Close $${anchor.closePrice}) → Reset NORMAL`;
+      if (prevPhaseYear !== 'NORMAL') _notifyTransition(prevPhaseYear, _state);
+      if (!opts.skipSave) _savePersistedState();
+    } else if (!_state.anchorYearStart) {
+      _state.anchorYearStart = anchor.yearStart;
+    }
   }
 
   const normalized = btcH4Candles.map(_normCandle).filter(Boolean);

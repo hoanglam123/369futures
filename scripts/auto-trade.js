@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { startAutoTrade } = require('../src/trader/autoTrade');
 const { loadLeverageBrackets } = require('../src/trader/binance');
-const { initH4Cache, isGridWidthValid, GRID_MIN_PCT, GRID_MAX_PCT, YEAR_START_MS, updatePricesRest, getMarkPrice } = require('../src/pp369');
+const { initH4Cache, isGridWidthValid, GRID_MIN_PCT, GRID_MAX_PCT, getYearStartMs, isH4YearCandleClosed, updatePricesRest, getMarkPrice } = require('../src/pp369');
 const { notifyBotStart } = require('../src/pp369/telegram');
 
 async function main() {
@@ -23,7 +23,8 @@ async function main() {
         .filter(sym => sym.endsWith('USDT') && !sym.includes('_'))
         .map(sym => sym.replace('USDT', ''));
       
-      // Gọi initH4Cache để kiểm tra và chỉ lấy nến H4 đầu năm 2026 cho mã chưa có cache
+      // Gọi initH4Cache để kiểm tra và nạp nến H4 đầu năm hiện tại (chỉ sau 04:00:15 UTC ngày 01/01)
+      const currentYearStart = getYearStartMs();
       await initH4Cache(allSymbols);
 
       // Lấy giá thị trường hiện tại (1 request duy nhất) để lọc coin theo % grid hiện tại
@@ -37,22 +38,26 @@ async function main() {
       const updatedData = JSON.parse(fs.readFileSync(filePath, 'utf8'));
       const updatedH4Cache = updatedData.h4Cache || {};
 
-      // Chỉ dùng mã đã cache H4 thành công (yearStart đúng, không bị failed)
-      // và có độ rộng grid nằm trong khoảng cho phép theo GIÁ HIỆN TẠI
-      const allValid = Object.entries(updatedH4Cache)
-        .filter(([sym, e]) => {
-          if (e.yearStart !== YEAR_START_MS || e.failed) return false;
-          const currentPrice = getMarkPrice(sym);
-          return isGridWidthValid(e, currentPrice, sym);
-        })
-        .map(([sym]) => sym);
+      // Nếu đang nằm trong khung 07:00–11:00:15 VN ngày 01/01 (nến H4 đầu năm chưa đóng), tạm giữ danh sách coin từ stepSizes để quản lý vị thế cũ
+      const yearClosed = isH4YearCandleClosed();
+      const allValid = yearClosed
+        ? Object.entries(updatedH4Cache)
+            .filter(([sym, e]) => {
+              if (e.yearStart !== currentYearStart || e.failed) return false;
+              const currentPrice = getMarkPrice(sym);
+              return isGridWidthValid(e, currentPrice, sym);
+            })
+            .map(([sym]) => sym)
+        : allSymbols;
 
-      const filtered = Object.entries(updatedH4Cache)
-        .filter(([sym, e]) => {
-          if (e.yearStart !== YEAR_START_MS || e.failed) return false;
-          const currentPrice = getMarkPrice(sym);
-          return !isGridWidthValid(e, currentPrice, sym);
-        });
+      const filtered = yearClosed
+        ? Object.entries(updatedH4Cache)
+            .filter(([sym, e]) => {
+              if (e.yearStart !== currentYearStart || e.failed) return false;
+              const currentPrice = getMarkPrice(sym);
+              return !isGridWidthValid(e, currentPrice, sym);
+            })
+        : [];
 
       if (filtered.length > 0) {
         console.info(`[AutoTrade] Bỏ qua ${filtered.length} coin có grid ngoài khoảng ${GRID_MIN_PCT}–${GRID_MAX_PCT}% (theo giá hiện tại):`,

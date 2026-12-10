@@ -201,15 +201,62 @@ function pruneStaleMonthEntries(currentMonthStart) {
 }
 
 /**
+ * Tái sử dụng nến H1 đầu tháng đã đóng từ file đĩa dùng chung data/h1_history_cache.json của bot-h4
+ * thông qua Streaming Byte-Index (~0.3ms, 0 Binance REST weight, 0-OOM).
+ */
+function tryReadClosedH1FromSharedDisk(symbol, currentMonthStart, opts = {}) {
+  try {
+    if (typeof opts.sharedH1Lookup === 'function') {
+      const c = opts.sharedH1Lookup(symbol, currentMonthStart);
+      if (c && Number(c.openTime ?? c.t) === currentMonthStart && Number(c.open ?? c.o) > 0 && Number(c.close ?? c.c) > 0) {
+        return {
+          openTime: currentMonthStart,
+          open: Number(c.open ?? c.o),
+          high: Number(c.high ?? c.h ?? Math.max(Number(c.open ?? c.o), Number(c.close ?? c.c))),
+          low: Number(c.low ?? c.l ?? Math.min(Number(c.open ?? c.o), Number(c.close ?? c.c))),
+          close: Number(c.close ?? c.c),
+          closeTime: currentMonthStart + 3_600_000 - 1,
+        };
+      }
+      return null;
+    }
+    const candleCache = require('./candleCache');
+    if (!candleCache || typeof candleCache.readSymbolFromDiskIndex !== 'function' || !candleCache.SHARED_DATA_DIR) {
+      return null;
+    }
+    const h1DiskFile = path.join(candleCache.SHARED_DATA_DIR, 'h1_history_cache.json');
+    const diskEntry = candleCache.readSymbolFromDiskIndex(h1DiskFile, symbol, 300);
+    const candles = diskEntry?.candles;
+    if (!Array.isArray(candles) || candles.length === 0) return null;
+    const match = candles.find(c => Number(c?.openTime ?? c?.t) === currentMonthStart);
+    if (!match) return null;
+    const open = Number(match.open ?? match.o);
+    const close = Number(match.close ?? match.c);
+    if (!Number.isFinite(open) || open <= 0 || !Number.isFinite(close) || close <= 0) return null;
+    return {
+      openTime: currentMonthStart,
+      open,
+      high: Number.isFinite(Number(match.high ?? match.h)) ? Number(match.high ?? match.h) : Math.max(open, close),
+      low: Number.isFinite(Number(match.low ?? match.l)) ? Number(match.low ?? match.l) : Math.min(open, close),
+      close,
+      closeTime: currentMonthStart + 3_600_000 - 1,
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
  * Khởi tạo và nạp cache nến H1 đầu tháng cho toàn bộ danh sách symbols.
  * TUYỆT ĐỐI KHÔNG fetch hoặc khóa cứng nến H1 đang mở (trước 01:00:15 UTC / 08:00:15 VN ngày mùng 1).
+ * Ưu tiên tái sử dụng nến H1 từ data/h1_history_cache.json của bot-h4 (0 weight) trước khi gọi Binance REST.
  */
 async function initH1RefCache(symbols = [], forceRefresh = false, opts = {}) {
   const nowDate = opts.now instanceof Date ? opts.now : new Date();
   const skipDisk = Boolean(opts.skipDisk);
   const fetchFn = typeof opts.fetchCandle === 'function' ? opts.fetchCandle : fetchBinanceH1Candle;
-  const batchSize = Number(opts.batchSize) > 0 ? Number(opts.batchSize) : 10;
-  const batchDelayMs = typeof opts.batchDelayMs === 'number' ? opts.batchDelayMs : 120;
+  const batchSize = Number(opts.batchSize) > 0 ? Number(opts.batchSize) : 8;
+  const batchDelayMs = typeof opts.batchDelayMs === 'number' ? opts.batchDelayMs : 200;
 
   if (!skipDisk && !forceRefresh && Object.keys(_h1RefCache).length === 0) {
     loadH1RefCache();
@@ -252,19 +299,53 @@ async function initH1RefCache(symbols = [], forceRefresh = false, opts = {}) {
     return _h1RefCache;
   }
 
-  log.system(`[H1RefCache] Đang cập nhật mốc Open/Close H1 tháng ${currentMonthStr} cho ${missing.length}/${symbols.length} coin...`);
+  // Tầng tái sử dụng 0-weight: kiểm tra nến H1 đầu tháng đã có sẵn trong data/h1_history_cache.json của bot-h4
+  let reusedFromShared = 0;
+  const needRest = [];
+  const allowSharedReuse = opts.reuseSharedH1 !== false && (!skipDisk || typeof opts.sharedH1Lookup === 'function');
+  for (const sym of missing) {
+    const sharedCandle = allowSharedReuse ? tryReadClosedH1FromSharedDisk(sym, currentMonthStart, opts) : null;
+    if (sharedCandle && nowDate.getTime() >= sharedCandle.closeTime) {
+      const openPrice  = sharedCandle.open;
+      const closePrice = sharedCandle.close;
+      const step       = getStep(openPrice);
+      const decimals   = getDecimals(openPrice);
+      const upperPrice = Math.max(openPrice, closePrice);
+      const lowerPrice = Math.min(openPrice, closePrice);
+      _h1RefCache[sym] = {
+        monthStart: currentMonthStart,
+        monthLabel: currentMonthStr,
+        openPrice,
+        closePrice,
+        highPrice: Number.isFinite(sharedCandle.high) ? sharedCandle.high : upperPrice,
+        lowPrice: Number.isFinite(sharedCandle.low) ? sharedCandle.low : lowerPrice,
+        step,
+        decimals,
+        upperPrice,
+        lowerPrice,
+        candleOpenTime: sharedCandle.openTime ?? currentMonthStart,
+        isClosed: true,
+        source: 'shared_h1_history',
+      };
+      reusedFromShared++;
+    } else {
+      needRest.push(sym);
+    }
+  }
 
-  let updatedCount = 0;
+  log.system(`[H1RefCache] Đang cập nhật mốc Open/Close H1 tháng ${currentMonthStr}: tái sử dụng từ đĩa chung ${reusedFromShared} coin (0 weight) | tải REST ${needRest.length}/${symbols.length} coin...`);
+
+  let updatedCount = reusedFromShared;
   const failedSymbols = [];
 
-  for (let i = 0; i < missing.length; i += batchSize) {
+  for (let i = 0; i < needRest.length; i += batchSize) {
     if (!opts.fetchCandle && isIpBanned()) {
-      failedSymbols.push(...missing.slice(i));
+      failedSymbols.push(...needRest.slice(i));
       log.warn(`[H1RefCache] Tạm dừng nạp H1 do IP Ban Guard (${updatedCount}/${missing.length} xong, sẽ tự động nạp bù phần còn lại).`);
       break;
     }
 
-    const batch = missing.slice(i, i + batchSize);
+    const batch = needRest.slice(i, i + batchSize);
     await Promise.all(batch.map(async sym => {
       try {
         const candle = await fetchFn(sym, currentMonthStart);
@@ -305,7 +386,7 @@ async function initH1RefCache(symbols = [], forceRefresh = false, opts = {}) {
       }
     }));
 
-    if (batchDelayMs > 0 && i + batchSize < missing.length) {
+    if (batchDelayMs > 0 && i + batchSize < needRest.length) {
       await new Promise(r => setTimeout(r, batchDelayMs));
     }
   }

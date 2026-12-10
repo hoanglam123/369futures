@@ -35,8 +35,199 @@ const NEAR_LEVEL_PCT = 0.005; // 0.5% = "giá đang tiếp cận mốc — đủ
 const PROXIMITY_PCT = 0.02;  // 2% = ngưỡng lọc WebSocket — chỉ scan coin đang gần mốc
 // Quy tắc 3 lần: lần 1 = strong (+2), lần 2 = medium (+1), lần 3+ = weak (+1)
 
-// Mốc gốc H4: nến H4 đầu tiên của năm 2026 (01/01/2026 00:00:00 UTC = 07:00 VN)
-const YEAR_START_MS = Date.UTC(2026, 0, 1);
+// Mốc gốc H4 động theo năm UTC hiện tại (01/01/YYYY 00:00:00 UTC = 07:00 VN)
+// Nến H4 đầu năm (00:00–04:00 UTC) đóng hoàn toàn lúc 04:00:15 UTC (11:00:15 VN ngày 01/01)
+const H4_MS_CONST = 4 * 60 * 60 * 1000;
+const H4_YEAR_CLOSE_BUFFER_MS = 15_000;
+
+function getYearStartMs(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  return Date.UTC(d.getUTCFullYear(), 0, 1);
+}
+
+function getYearLabel(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  return String(d.getUTCFullYear());
+}
+
+function isH4YearCandleClosed(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const yStart = getYearStartMs(d);
+  return (d.getTime() - yStart) >= (H4_MS_CONST + H4_YEAR_CLOSE_BUFFER_MS);
+}
+
+// Đường dẫn file cache H1 đầu tháng của bot-new (tái sử dụng nến H1 00:00 UTC ngày 01/01 — 0 REST weight)
+const BOT_NEW_H1_REF_CANDIDATES = [
+  path.join(process.cwd(), 'bot_new', 'data', 'h1_ref_cache.json'),
+  path.resolve(__dirname, '../../bot_new/data/h1_ref_cache.json'),
+];
+let _botNewH1RefCache = null;
+let _botNewH1RefLoadedAt = 0;
+
+function _loadBotNewH1RefMap(targetYearStart, force = false) {
+  const now = Date.now();
+  if (!force && _botNewH1RefCache && (now - _botNewH1RefLoadedAt) < 60_000) {
+    return _botNewH1RefCache;
+  }
+  _botNewH1RefLoadedAt = now;
+  for (const fp of BOT_NEW_H1_REF_CANDIDATES) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      const items = raw?.items || raw;
+      if (items && typeof items === 'object') {
+        if (!raw?.monthStart || raw.monthStart === targetYearStart) {
+          _botNewH1RefCache = items;
+          return items;
+        }
+      }
+    } catch (_) {}
+  }
+  _botNewH1RefCache = {};
+  return _botNewH1RefCache;
+}
+
+/**
+ * Thử xây dựng nến H4 đầu năm (00:00–04:00 UTC ngày 01/01) từ cache nội bộ & bot-new (0 Binance API weight):
+ *   - Tầng 1: Lấy thẳng cây H4 openTime === targetYearStart trong _h4HistCache (data/h4_history_cache.json)
+ *   - Tầng 2: Ghép toán học chính xác 4 cây H1 liên tiếp [00:00, 01:00, 02:00, 03:00 UTC]
+ *             từ _h1HistCache (data/h1_history_cache.json) + bù cây 00:00 UTC từ bot_new/data/h1_ref_cache.json
+ */
+function tryBuildYearlyH4FromLocalCaches(symbol, targetYearStart, opts = {}) {
+  const H1_MS = 60 * 60 * 1000;
+
+  // Tầng 1: _h4HistCache
+  const h4Candles = opts.h4Candles || _h4HistCache[symbol]?.candles;
+  if (Array.isArray(h4Candles) && h4Candles.length > 0) {
+    const match = h4Candles.find(c => Number(c?.openTime ?? c?.t) === targetYearStart);
+    if (match) {
+      const openPrice = Number(match.open ?? match.o);
+      const closePrice = Number(match.close ?? match.c);
+      const highPrice = Number(match.high ?? match.h);
+      const lowPrice = Number(match.low ?? match.l);
+      if (Number.isFinite(openPrice) && openPrice > 0 && Number.isFinite(closePrice) && closePrice > 0) {
+        return {
+          openTime: targetYearStart,
+          open: openPrice,
+          close: closePrice,
+          high: Number.isFinite(highPrice) && highPrice > 0 ? highPrice : Math.max(openPrice, closePrice),
+          low: Number.isFinite(lowPrice) && lowPrice > 0 ? lowPrice : Math.min(openPrice, closePrice),
+          volume: Number(match.volume ?? match.v ?? 0),
+          _source: 'h4_history_cache',
+        };
+      }
+    }
+  }
+
+  // Tầng 2: Ghép 4 cây H1 [0h, 1h, 2h, 3h]
+  const h1Candles = opts.h1Candles || _h1HistCache[symbol]?.candles;
+  const h1ByTime = new Map();
+  if (Array.isArray(h1Candles)) {
+    for (const c of h1Candles) {
+      const t = Number(c?.openTime ?? c?.t);
+      if (t >= targetYearStart && t < targetYearStart + H4_MS_CONST) {
+        h1ByTime.set(t, c);
+      }
+    }
+  }
+
+  // Nếu thiếu đúng cây H1 đầu tiên (00:00 UTC), mượn từ bot_new/data/h1_ref_cache.json (đã nạp lúc 08:00:15 VN)
+  if (!h1ByTime.has(targetYearStart)) {
+    const botNewMap = opts.botNewH1RefMap || _loadBotNewH1RefMap(targetYearStart);
+    const ref = botNewMap?.[symbol];
+    if (ref && ref.monthStart === targetYearStart && ref.isClosed === true && Number(ref.openPrice) > 0 && Number(ref.closePrice) > 0) {
+      h1ByTime.set(targetYearStart, {
+        openTime: targetYearStart,
+        open: Number(ref.openPrice),
+        close: Number(ref.closePrice),
+        high: Number(ref.highPrice || ref.upperPrice || Math.max(ref.openPrice, ref.closePrice)),
+        low: Number(ref.lowPrice || ref.lowerPrice || Math.min(ref.openPrice, ref.closePrice)),
+        volume: 0,
+      });
+    }
+  }
+
+  const c0 = h1ByTime.get(targetYearStart);
+  const c1 = h1ByTime.get(targetYearStart + H1_MS);
+  const c2 = h1ByTime.get(targetYearStart + 2 * H1_MS);
+  const c3 = h1ByTime.get(targetYearStart + 3 * H1_MS);
+  if (c0 && c1 && c2 && c3) {
+    const openPrice = Number(c0.open ?? c0.o);
+    const closePrice = Number(c3.close ?? c3.c);
+    const highs = [c0, c1, c2, c3].map(x => Number(x.high ?? x.h)).filter(v => Number.isFinite(v) && v > 0);
+    const lows = [c0, c1, c2, c3].map(x => Number(x.low ?? x.l)).filter(v => Number.isFinite(v) && v > 0);
+    if (Number.isFinite(openPrice) && openPrice > 0 && Number.isFinite(closePrice) && closePrice > 0 && highs.length === 4 && lows.length === 4) {
+      return {
+        openTime: targetYearStart,
+        open: openPrice,
+        close: closePrice,
+        high: Math.max(...highs),
+        low: Math.min(...lows),
+        volume: [c0, c1, c2, c3].reduce((s, x) => s + (Number(x.volume ?? x.v) || 0), 0),
+        _source: 'h1_4bar_synth',
+      };
+    }
+  }
+
+  return null;
+}
+
+function _buildH4RefEntryFromCandle(candle, targetYearStart) {
+  const openPrice = Number(candle.open);
+  const closePrice = Number(candle.close);
+  const step = getStep(openPrice);
+  const decimals = getDecimals(openPrice);
+  const upperPrice = Math.max(openPrice, closePrice);
+  const lowerPrice = Math.min(openPrice, closePrice);
+  return {
+    yearStart: targetYearStart,
+    openPrice,
+    closePrice,
+    highPrice: Number.isFinite(Number(candle.high)) && Number(candle.high) > 0 ? Number(candle.high) : upperPrice,
+    lowPrice: Number.isFinite(Number(candle.low)) && Number(candle.low) > 0 ? Number(candle.low) : lowerPrice,
+    step,
+    decimals,
+    upperPrice,
+    lowerPrice,
+    isClosed: true,
+  };
+}
+
+function _injectCandleIntoH4HistCache(symbol, candle, targetYearStart) {
+  try {
+    if (!candle || !Number.isFinite(candle.open) || !Number.isFinite(candle.close)) return;
+    const item = {
+      openTime: candle.openTime ?? targetYearStart,
+      open: Number(candle.open),
+      high: Number(candle.high ?? Math.max(candle.open, candle.close)),
+      low: Number(candle.low ?? Math.min(candle.open, candle.close)),
+      close: Number(candle.close),
+      volume: Number(candle.volume ?? 0),
+    };
+    const existing = _h4HistCache[symbol]?.candles || [];
+    if (existing.some(c => c.openTime === item.openTime)) return;
+    const merged = [...existing, item]
+      .sort((a, b) => a.openTime - b.openTime)
+      .slice(-CACHE_MAX_H4);
+    _h4HistCache[symbol] = {
+      yearStart: targetYearStart,
+      candles: merged,
+      cursor: merged[merged.length - 1].openTime + H4_MS_CONST,
+    };
+    scheduleSaveDiskCache('H4', HIST_CACHE_FILE_H4, CACHE_MAX_H4, _h4HistCache);
+  } catch (_) {}
+}
+
+/**
+ * Xóa sạch toàn bộ cache RAM phụ thuộc mốc năm khi bước sang năm mới (01/01 11:00:15 VN).
+ */
+function clearYearlyCaches() {
+  for (const k of Object.keys(_h4RefCache)) delete _h4RefCache[k];
+  for (const k of Object.keys(_levelCache)) delete _levelCache[k];
+  _lastLevelCacheRefreshTime = 0;
+  _botNewH1RefCache = null;
+  _botNewH1RefLoadedAt = 0;
+}
 
 // ─── Lọc coin theo độ rộng grid (Sàn an toàn vật lý - Sanity Guard) ───────────
 // Sàn vật lý tối thiểu để đảm bảo đủ biên độ dao động, tránh bẫy nhiễu nến cắn SL:
@@ -531,19 +722,35 @@ async function fetchM1Incremental(symbol) {
 // ─── H4 Yearly Hybrid Functions ──────────────────────────────────────────────
 
 /**
- * Lấy nến H4 đầu tiên của năm 2026 làm mốc gốc.
- * Cache in-memory + file (h4Cache section trong step_sizes.json).
+ * Lấy nến H4 đầu tiên của năm hiện tại (01/01/YYYY 00:00 UTC) làm mốc gốc.
+ * Ưu tiên tái sử dụng cache nội bộ 3 tầng (0 REST weight):
+ *   1. RAM _h4RefCache / đĩa step_sizes.json (đúng yearStart)
+ *   2. data/h4_history_cache.json hoặc ghép 4 cây H1 (data/h1_history_cache.json + bot_new/data/h1_ref_cache.json)
+ *   3. Gọi Binance Futures REST (chỉ sau khi nến H4 đầu năm đã đóng hẳn lúc 04:00:15 UTC = 11:00:15 VN)
  */
-async function fetchH4Reference(symbol) {
-  const cached = _h4RefCache[symbol];
-  if (cached) return cached.failed ? null : cached;
+async function fetchH4Reference(symbol, opts = {}) {
+  const nowDate = opts.now instanceof Date ? opts.now : new Date();
+  const targetYearStart = typeof opts.yearStartMs === 'number' ? opts.yearStartMs : getYearStartMs(nowDate);
+  const yearStr = String(new Date(targetYearStart).getUTCFullYear());
+  const skipDiskWrite = Boolean(opts.skipDiskWrite);
+  const fetchKlinesFn = typeof opts.fetchKlines === 'function' ? opts.fetchKlines : fetchBinanceKlines;
 
-  if (fs.existsSync(FILE_PATH)) {
+  // Bảo vệ tuyệt đối: không nạp hoặc khóa cứng nến H4 đầu năm khi nến chưa đóng cửa (07:00–11:00:15 VN ngày 01/01)
+  if (!opts.allowUnclosed && !isH4YearCandleClosed(nowDate)) {
+    return null;
+  }
+
+  const cached = _h4RefCache[symbol];
+  if (cached && cached.yearStart === targetYearStart) {
+    return cached.failed ? null : cached;
+  }
+
+  if (!opts.skipDiskRead && fs.existsSync(FILE_PATH)) {
     try {
       const content = fs.readFileSync(FILE_PATH, 'utf8');
       const data = JSON.parse(content);
       const fc = (data.h4Cache ?? {})[symbol];
-      if (fc?.yearStart === YEAR_START_MS) {
+      if (fc?.yearStart === targetYearStart) {
         _h4RefCache[symbol] = fc;
         return fc.failed ? null : fc;
       }
@@ -552,62 +759,66 @@ async function fetchH4Reference(symbol) {
     }
   }
 
-  let candles;
-  try {
-    candles = await fetchBinanceKlines(symbol, '4h', YEAR_START_MS, 2);
-  } catch (err) {
-    const status = err?.response?.status;
-    if (status === 400) {
-      const entry = { yearStart: YEAR_START_MS, failed: true, reason: `Status ${status}` };
-      _h4RefCache[symbol] = entry;
-      try {
-        let data = {};
-        if (fs.existsSync(FILE_PATH)) data = JSON.parse(fs.readFileSync(FILE_PATH, 'utf8'));
-        if (!data.h4Cache) data.h4Cache = {};
-        data.h4Cache[symbol] = entry;
-        fs.writeFileSync(FILE_PATH, JSON.stringify(data, null, 2), 'utf8');
-      } catch (e) { log.warn(`[369] Lỗi ghi h4Cache: ${e.message}`); }
-    } else if (status === 418) {
-      throw new Error('IP_BANNED_418');
-    }
-    return null;
-  }
-
-  if (!candles?.length || candles[0].openTime !== YEAR_START_MS) {
-    const entry = {
-      yearStart: YEAR_START_MS,
-      failed: true,
-      reason: !candles?.length ? 'Không trả về nến H4' : `Nến đầu tiên (${new Date(candles[0].openTime).toISOString()}) không trùng ngày 01/01/2026`
-    };
-    _h4RefCache[symbol] = entry;
+  const persistSingle = (entry) => {
+    if (skipDiskWrite) return;
     try {
       let data = {};
       if (fs.existsSync(FILE_PATH)) data = JSON.parse(fs.readFileSync(FILE_PATH, 'utf8'));
       if (!data.h4Cache) data.h4Cache = {};
       data.h4Cache[symbol] = entry;
       fs.writeFileSync(FILE_PATH, JSON.stringify(data, null, 2), 'utf8');
-      log.system(`[369] Đã đánh dấu lỗi không có nến H4 đầu năm 2026 cho ${symbol}.`);
     } catch (e) { log.warn(`[369] Lỗi ghi h4Cache: ${e.message}`); }
+  };
+
+  // Tầng 1 & 2: Tái sử dụng từ h4_history_cache / 4 cây H1 + bot_new/data/h1_ref_cache.json (0 API weight)
+  const localCandle = tryBuildYearlyH4FromLocalCaches(symbol, targetYearStart, opts);
+  if (localCandle) {
+    const entry = _buildH4RefEntryFromCandle(localCandle, targetYearStart);
+    _h4RefCache[symbol] = entry;
+    persistSingle(entry);
+    if (localCandle._source !== 'h4_history_cache') {
+      _injectCandleIntoH4HistCache(symbol, localCandle, targetYearStart);
+    }
+    return entry;
+  }
+
+  // Tầng 3: Gọi Binance Futures REST (limit=1 -> chỉ 1 weight)
+  let candles;
+  try {
+    candles = await fetchKlinesFn(symbol, '4h', targetYearStart, 1);
+  } catch (err) {
+    const status = err?.response?.status;
+    if (status === 400) {
+      const entry = { yearStart: targetYearStart, failed: true, reason: `Status ${status}` };
+      _h4RefCache[symbol] = entry;
+      persistSingle(entry);
+    } else if (status === 418) {
+      throw new Error('IP_BANNED_418');
+    }
+    // Lỗi mạng / 429 tạm thời: KHÔNG đánh dấu failed vĩnh viễn để lần sau tự nạp bù
+    return null;
+  }
+
+  if (!candles?.length || candles[0].openTime !== targetYearStart) {
+    const isTrulyListedLater = Array.isArray(candles) && candles.length > 0 && candles[0].openTime > targetYearStart;
+    if (isTrulyListedLater) {
+      const entry = {
+        yearStart: targetYearStart,
+        failed: true,
+        reason: `Nến đầu tiên (${new Date(candles[0].openTime).toISOString()}) không trùng ngày 01/01/${yearStr}`
+      };
+      _h4RefCache[symbol] = entry;
+      persistSingle(entry);
+      log.system(`[369] Đã đánh dấu không có nến H4 đầu năm ${yearStr} cho ${symbol} (niêm yết sau 01/01/${yearStr}).`);
+    }
     return null;
   }
 
   const first = candles[0];
-  const openPrice  = first.open;
-  const closePrice = first.close;
-  const step       = getStep(openPrice);
-  const decimals   = getDecimals(openPrice);
-  const upperPrice = Math.max(openPrice, closePrice);
-  const lowerPrice = Math.min(openPrice, closePrice);
-
-  const entry = { yearStart: YEAR_START_MS, openPrice, closePrice, step, decimals, upperPrice, lowerPrice };
+  const entry = _buildH4RefEntryFromCandle(first, targetYearStart);
   _h4RefCache[symbol] = entry;
-  try {
-    let data = {};
-    if (fs.existsSync(FILE_PATH)) data = JSON.parse(fs.readFileSync(FILE_PATH, 'utf8'));
-    if (!data.h4Cache) data.h4Cache = {};
-    data.h4Cache[symbol] = entry;
-    fs.writeFileSync(FILE_PATH, JSON.stringify(data, null, 2), 'utf8');
-  } catch (e) { log.warn(`[369] Lỗi ghi h4Cache: ${e.message}`); }
+  persistSingle(entry);
+  _injectCandleIntoH4HistCache(symbol, first, targetYearStart);
 
   return entry;
 }
@@ -632,7 +843,7 @@ function loadDiskCache(filePath, maxKeep, targetMap) {
           if (item && Array.isArray(item.candles) && item.candles.length > 0) {
             const pruned = item.candles.length > maxKeep ? item.candles.slice(-maxKeep) : item.candles;
             targetMap[sym] = {
-              yearStart: YEAR_START_MS,
+              yearStart: getYearStartMs(),
               candles: pruned,
               cursor: pruned[pruned.length - 1].openTime,
             };
@@ -654,16 +865,17 @@ function scheduleSaveDiskCache(type, filePath, maxKeep, sourceMap) {
       const dir = path.dirname(filePath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       const prunedItems = {};
+      const curYearStart = getYearStartMs();
       for (const [sym, item] of Object.entries(sourceMap)) {
         if (item && Array.isArray(item.candles) && item.candles.length > 0) {
           prunedItems[sym] = {
-            yearStart: YEAR_START_MS,
+            yearStart: curYearStart,
             candles: item.candles.slice(-maxKeep),
             cursor: item.candles[item.candles.length - 1].openTime,
           };
         }
       }
-      fs.writeFileSync(filePath, JSON.stringify({ yearStart: YEAR_START_MS, items: prunedItems }), 'utf8');
+      fs.writeFileSync(filePath, JSON.stringify({ yearStart: curYearStart, items: prunedItems }), 'utf8');
     } catch (err) {
       log.warn(`[369] Lỗi ghi ${path.basename(filePath)} ra đĩa: ${err.message}`);
     }
@@ -706,7 +918,7 @@ async function fetchH1Historical(symbol) {
     const raw = await fetchBinanceKlines(symbol, '1h', null, CACHE_MAX_H1 + 5);
     const closed = (raw || []).filter(c => c.openTime < currentH1Start).slice(-CACHE_MAX_H1);
     cache = {
-      yearStart: YEAR_START_MS,
+      yearStart: getYearStartMs(),
       candles: closed,
       cursor: closed.length > 0 ? closed[closed.length - 1].openTime + H1_MS : currentH1Start,
     };
@@ -801,7 +1013,7 @@ async function fetchH4Historical(symbol) {
     const raw = await fetchBinanceKlines(symbol, '4h', null, CACHE_MAX_H4 + 5);
     const closed = (raw || []).filter(c => c.openTime < currentH4Start).slice(-CACHE_MAX_H4);
     cache = {
-      yearStart: YEAR_START_MS,
+      yearStart: getYearStartMs(),
       candles: closed,
       cursor: closed.length > 0 ? closed[closed.length - 1].openTime + H4_MS : currentH4Start,
     };
@@ -884,7 +1096,7 @@ async function fetchD1Historical(symbol) {
     const raw = await fetchBinanceKlines(symbol, '1d', null, CACHE_MAX_D1 + 10);
     const closed = (raw || []).filter(c => c.openTime < currentD1Start).slice(-CACHE_MAX_D1);
     cache = {
-      yearStart: YEAR_START_MS,
+      yearStart: getYearStartMs(),
       candles: closed,
       cursor: closed.length > 0 ? closed[closed.length - 1].openTime + D1_MS : currentD1Start,
     };
@@ -1103,10 +1315,13 @@ async function get369Signal(symbol, currentPrice = null) {
 
   // (Đã gỡ bỏ GridBlacklist và x*2 > y: Toàn bộ tín hiệu được trao cho AI Reviewer thẩm định)
   try {
-    // Lấy nến H4 đầu năm 2026 làm mốc gốc (thay H1 đầu tháng)
+    // Lấy nến H4 đầu năm hiện tại làm mốc gốc (chặn tuyệt đối nếu nến H4 đầu năm chưa đóng lúc 07:00–11:00:15 VN 01/01)
+    if (!isH4YearCandleClosed()) {
+      return { signal: 'NONE', symbol, month, reason: `Đang chờ nến H4 đầu năm ${month} đóng cửa (11:00:15 VN)` };
+    }
     const h1 = await fetchH4Reference(symbol);
     if (!h1) {
-      return { signal: 'NONE', symbol, month, reason: 'Không lấy được nến H4 đầu năm 2026' };
+      return { signal: 'NONE', symbol, month, reason: `Không lấy được nến H4 đầu năm ${month}` };
     }
 
     const { openPrice, closePrice, step, decimals, upperPrice, lowerPrice } = h1;
@@ -1217,7 +1432,8 @@ async function get369Signal(symbol, currentPrice = null) {
     }
 
     // (Đã gỡ bỏ bộ lọc cứng x*2 > y để chuyển giao toàn quyền thẩm định độ rộng lưới và nén giá cho AI Reviewer)
-    const done = hybridCandles.slice(0, -1); // bỏ nến M1 đang hình thành (nến cuối)
+    const curYearStart = getYearStartMs();
+    const done = hybridCandles.slice(0, -1).filter(c => !c?.openTime || c.openTime >= curYearStart); // chỉ đếm chạm trong năm mới (bỏ nến tháng 12 năm cũ & nến M1 đang chạy)
 
     const { lowerCount, upperCount, lastSide, prevLastSide } =
       analyzeRoundtrips(done, pairLow, pairHigh);
@@ -1307,7 +1523,7 @@ async function get369Signal(symbol, currentPrice = null) {
     const status = err?.response?.status;
     if (status === 400) {
       // 400: symbol không hợp lệ → đánh dấu vào h1Cache để không gọi lại
-      const entry = { yearStart: YEAR_START_MS, failed: true, reason: `Status ${status}` };
+      const entry = { yearStart: getYearStartMs(), failed: true, reason: `Status ${status}` };
       _h1Cache[symbol] = entry;
       try {
         let data = {};
@@ -3114,9 +3330,10 @@ function getLevelCache(forceRefresh = false) {
       const data = JSON.parse(content);
 
       const refCache = data.h4Cache || {};
+      const curYearStart = getYearStartMs();
 
       for (const [symbol, entry] of Object.entries(refCache)) {
-        const isValid = entry.yearStart === YEAR_START_MS && !entry.failed;
+        const isValid = entry.yearStart === curYearStart && !entry.failed;
 
         if (!isValid) continue;
 
@@ -3153,23 +3370,44 @@ function getLevelCache(forceRefresh = false) {
 }
 
 /**
- * Nạp nến H4 đầu năm 2026 cho danh sách symbols vào cache.
- * Delay 200ms/coin để tránh 418 ban.
+ * Nạp nến H4 đầu năm hiện tại (01/01/YYYY 00:00 UTC) cho danh sách symbols vào cache.
+ * - Đợi nến H4 đầu năm đóng hẳn lúc 04:00:15 UTC (11:00:15 VN ngày 01/01).
+ * - Tái sử dụng 0-weight từ h4_history_cache.json và ghép 4 cây H1 (h1_history_cache.json + bot_new/data/h1_ref_cache.json).
+ * - Phần còn thiếu tải batch kiểm soát (batch=6, delay=350ms, limit=1) và ghi đĩa gộp để chống nghẽn I/O & 418 ban.
  */
-async function initH4Cache(symbols) {
-  const missing = [];
+async function initH4Cache(symbols, opts = {}) {
+  const nowDate = opts.now instanceof Date ? opts.now : new Date();
+  const targetYearStart = typeof opts.yearStartMs === 'number' ? opts.yearStartMs : getYearStartMs(nowDate);
+  const yearStr = String(new Date(targetYearStart).getUTCFullYear());
+  const skipDisk = Boolean(opts.skipDisk);
+  const batchSize = Number(opts.batchSize) > 0 ? Number(opts.batchSize) : 6;
+  const batchDelayMs = typeof opts.batchDelayMs === 'number' ? opts.batchDelayMs : 350;
 
-  if (fs.existsSync(FILE_PATH)) {
+  if (!opts.allowUnclosed && !isH4YearCandleClosed(nowDate)) {
+    log.system(`[369] initH4Cache: ⏳ Năm mới ${yearStr} vừa mở — đợi nến H4 đầu năm đóng cửa lúc 04:00:15 UTC (11:00:15 VN) trước khi nạp mốc cho ${symbols.length} coin.`);
+    return { waiting: true, yearStart: targetYearStart, total: symbols.length, reusedFromCache: 0, fetchedRest: 0, failed: 0, remaining: symbols.length };
+  }
+
+  // Dọn RAM _h4RefCache của năm cũ nếu có
+  for (const k of Object.keys(_h4RefCache)) {
+    if (_h4RefCache[k]?.yearStart !== targetYearStart) delete _h4RefCache[k];
+  }
+
+  let fileData = {};
+  const missing = [];
+  if (!skipDisk && fs.existsSync(FILE_PATH)) {
     try {
-      const content = fs.readFileSync(FILE_PATH, 'utf8');
-      const data = JSON.parse(content);
-      const h4Cache = data.h4Cache || {};
+      fileData = JSON.parse(fs.readFileSync(FILE_PATH, 'utf8'));
+      const h4Cache = fileData.h4Cache || {};
       for (const sym of symbols) {
-        if (!h4Cache[sym] || h4Cache[sym].yearStart !== YEAR_START_MS) {
+        if (h4Cache[sym] && h4Cache[sym].yearStart === targetYearStart) {
+          _h4RefCache[sym] = h4Cache[sym];
+        } else {
           missing.push(sym);
         }
       }
     } catch (_) {
+      fileData = {};
       missing.push(...symbols);
     }
   } else {
@@ -3177,27 +3415,138 @@ async function initH4Cache(symbols) {
   }
 
   if (missing.length === 0) {
-    log.system(`[369] initH4Cache: Tất cả ${symbols.length} coin đã có nến H4 đầu năm.`);
-    return;
+    log.system(`[369] initH4Cache: Tất cả ${symbols.length} coin đã có nến H4 đầu năm ${yearStr} (0 REST calls).`);
+    return { waiting: false, yearStart: targetYearStart, total: symbols.length, reusedFromCache: symbols.length, fetchedRest: 0, failed: 0, remaining: 0 };
   }
 
-  log.system(`[369] initH4Cache: Cần nạp H4 cho ${missing.length}/${symbols.length} coin (delay 200ms/coin)...`);
-
-  for (let i = 0; i < missing.length; i++) {
-    const sym = missing[i];
+  if (!fileData.h4Cache || typeof fileData.h4Cache !== 'object') fileData.h4Cache = {};
+  const flushH4Disk = () => {
+    if (skipDisk) return;
     try {
-      await fetchH4Reference(sym);
-    } catch (e) {
-      log.warn(`[369] Lỗi init H4 cho ${sym}: ${e.message}`);
-      if (e.message === 'IP_BANNED_418') {
-        log.error('[369] Bị ban IP 418 — dừng initH4Cache ngay.');
-        break;
+      // Đọc merge lại stepSizes/leverageInfo mới nhất phòng trường hợp module khác vừa cập nhật
+      let latest = fileData;
+      if (fs.existsSync(FILE_PATH)) {
+        try { latest = JSON.parse(fs.readFileSync(FILE_PATH, 'utf8')); } catch (_) {}
       }
+      if (!latest.h4Cache || typeof latest.h4Cache !== 'object') latest.h4Cache = {};
+      for (const [sym, entry] of Object.entries(_h4RefCache)) {
+        if (entry && entry.yearStart === targetYearStart) {
+          latest.h4Cache[sym] = entry;
+        }
+      }
+      // Dọn entry năm cũ sau khi đã có đủ dữ liệu năm mới
+      const newYearCount = Object.values(latest.h4Cache).filter(e => e?.yearStart === targetYearStart && !e.failed).length;
+      if (newYearCount >= Math.min(20, Math.floor(symbols.length * 0.5))) {
+        for (const sym of Object.keys(latest.h4Cache)) {
+          if (latest.h4Cache[sym]?.yearStart !== targetYearStart) {
+            delete latest.h4Cache[sym];
+          }
+        }
+      }
+      fs.writeFileSync(FILE_PATH, JSON.stringify(latest, null, 2), 'utf8');
+    } catch (e) {
+      log.warn(`[369] initH4Cache: Lỗi ghi gộp step_sizes.json: ${e.message}`);
     }
-    // 200ms delay — đủ để tránh 418
-    await new Promise(r => setTimeout(r, 200));
+  };
+
+  // Bước 1: Thử tái sử dụng 0-weight từ h4_history_cache / 4×H1 + bot_new/data/h1_ref_cache.json
+  const botNewH1RefMap = opts.botNewH1RefMap || _loadBotNewH1RefMap(targetYearStart, true);
+  let reusedLocal = 0;
+  const needRest = [];
+  for (const sym of missing) {
+    const localCandle = tryBuildYearlyH4FromLocalCaches(sym, targetYearStart, { ...opts, botNewH1RefMap });
+    if (localCandle) {
+      const entry = _buildH4RefEntryFromCandle(localCandle, targetYearStart);
+      _h4RefCache[sym] = entry;
+      if (localCandle._source !== 'h4_history_cache') {
+        _injectCandleIntoH4HistCache(sym, localCandle, targetYearStart);
+      }
+      reusedLocal++;
+    } else {
+      needRest.push(sym);
+    }
   }
-  log.system(`[369] Hoàn tất initH4Cache.`);
+
+  if (reusedLocal > 0) {
+    flushH4Disk();
+  }
+
+  log.system(`[369] initH4Cache (${yearStr}): Tái sử dụng cục bộ ${reusedLocal} coin (0 weight) | Cần tải REST ${needRest.length}/${symbols.length} coin (batch=${batchSize}, delay=${batchDelayMs}ms)...`);
+
+  let fetchedRest = 0;
+  let failedPermanent = 0;
+  let remainingTransient = 0;
+  let dirtySinceFlush = 0;
+
+  for (let i = 0; i < needRest.length; i += batchSize) {
+    if (!opts.fetchKlines && isIpBanned()) {
+      remainingTransient += (needRest.length - i);
+      log.warn(`[369] initH4Cache: Tạm dừng do IP Ban Guard (đã xong ${fetchedRest}/${needRest.length}, sẽ tự nạp bù phần thiếu).`);
+      break;
+    }
+
+    const batch = needRest.slice(i, i + batchSize);
+    let hitBan418 = false;
+
+    await Promise.all(batch.map(async (sym) => {
+      try {
+        const res = await fetchH4Reference(sym, {
+          now: nowDate,
+          yearStartMs: targetYearStart,
+          skipDiskRead: true,
+          skipDiskWrite: true,
+          allowUnclosed: Boolean(opts.allowUnclosed),
+          fetchKlines: opts.fetchKlines,
+          botNewH1RefMap,
+        });
+        if (res && !res.failed) {
+          fetchedRest++;
+          dirtySinceFlush++;
+        } else if (_h4RefCache[sym]?.failed) {
+          failedPermanent++;
+          dirtySinceFlush++;
+        } else {
+          remainingTransient++;
+        }
+      } catch (e) {
+        log.warn(`[369] Lỗi init H4 cho ${sym}: ${e.message}`);
+        if (e.message === 'IP_BANNED_418') {
+          hitBan418 = true;
+        }
+        remainingTransient++;
+      }
+    }));
+
+    if (dirtySinceFlush >= 30) {
+      flushH4Disk();
+      dirtySinceFlush = 0;
+    }
+
+    if (hitBan418) {
+      remainingTransient += Math.max(0, needRest.length - (i + batchSize));
+      log.error('[369] Bị ban IP 418 — dừng initH4Cache ngay.');
+      break;
+    }
+
+    if (batchDelayMs > 0 && i + batchSize < needRest.length) {
+      await new Promise(r => setTimeout(r, batchDelayMs));
+    }
+  }
+
+  if (dirtySinceFlush > 0 || reusedLocal > 0) {
+    flushH4Disk();
+  }
+
+  log.system(`[369] Hoàn tất initH4Cache (${yearStr}): Tái sử dụng ${reusedLocal} + Tải REST ${fetchedRest} | Không có nến 01/01: ${failedPermanent} | Lỗi tạm cần thử lại: ${remainingTransient}.`);
+  return {
+    waiting: false,
+    yearStart: targetYearStart,
+    total: symbols.length,
+    reusedFromCache: (symbols.length - missing.length) + reusedLocal,
+    fetchedRest,
+    failed: failedPermanent,
+    remaining: remainingTransient,
+  };
 }
 
 /**
@@ -3242,7 +3591,9 @@ const getRecentM15FractalSwing = getRecentFractalSwing;
 module.exports = {
   get369Signal, get369SignalsForCoins, score369Method, format369ForPrompt,
   getLevelCache, overrideLevelLastSide, PROXIMITY_PCT, getDecimals, getStep,
-  initH4Cache, YEAR_START_MS, fetchBinanceKlines, fetchH4Reference, buildLevelGrid,
+  initH4Cache, getYearStartMs, getYearLabel, isH4YearCandleClosed, clearYearlyCaches, tryBuildYearlyH4FromLocalCaches,
+  get YEAR_START_MS() { return getYearStartMs(); },
+  fetchBinanceKlines, fetchH4Reference, buildLevelGrid,
   getGridStepPct, isGridWidthValid, GRID_MIN_PCT, GRID_MIN_PCT_TOP30, GRID_MIN_PCT_TOP100: GRID_MIN_PCT_TOP30, GRID_MAX_PCT, getMinGridPct, isTop100Symbol, isTop30Symbol, isTop50Symbol, getMarketCapRank,
   isSymbolInGridBlacklist, getGridBlacklistInfo, addToGridBlacklist, classifyCandleGeometry,
   getRecentFractalSwing,

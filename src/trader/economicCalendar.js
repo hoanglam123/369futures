@@ -9,7 +9,40 @@
 // Danh sách các mốc sự kiện lớn của Mỹ (UTC timestamp hoặc YYYY-MM-DD HH:mm UTC)
 // FOMC: 18:00 UTC (Tuyên bố lãi suất) & 18:30 UTC (Họp báo)
 // CPI & NFP: 12:30 UTC (13:30 mùa đông)
-const RECURRING_HIGH_IMPACT_EVENTS_2025_2026 = [
+const RECURRING_HIGH_IMPACT_EVENTS = [
+  // 2027 High Impact Events (UTC — Nguồn chính thức Federal Reserve FOMC & U.S. BLS CPI/NFP; DST Mỹ 14/03 → 07/11/2027)
+  '2027-01-08 13:30', // NFP
+  '2027-01-13 13:30', // CPI
+  '2027-01-27 19:00', // FOMC Rate Decision
+  '2027-02-05 13:30', // NFP
+  '2027-02-11 13:30', // CPI
+  '2027-03-05 13:30', // NFP
+  '2027-03-10 13:30', // CPI
+  '2027-03-17 18:00', // FOMC Rate Decision (EDT)
+  '2027-04-02 12:30', // NFP
+  '2027-04-13 12:30', // CPI
+  '2027-04-28 18:00', // FOMC Rate Decision
+  '2027-05-07 12:30', // NFP
+  '2027-05-12 12:30', // CPI
+  '2027-06-04 12:30', // NFP
+  '2027-06-09 18:00', // FOMC Rate Decision
+  '2027-06-10 12:30', // CPI
+  '2027-07-02 12:30', // NFP
+  '2027-07-14 12:30', // CPI
+  '2027-07-28 18:00', // FOMC Rate Decision
+  '2027-08-06 12:30', // NFP
+  '2027-08-11 12:30', // CPI
+  '2027-09-03 12:30', // NFP
+  '2027-09-14 12:30', // CPI
+  '2027-09-15 18:00', // FOMC Rate Decision
+  '2027-10-08 12:30', // NFP
+  '2027-10-14 12:30', // CPI
+  '2027-10-27 18:00', // FOMC Meeting
+  '2027-11-05 12:30', // NFP
+  '2027-11-10 13:30', // CPI (EST)
+  '2027-11-17 19:00', // FOMC Rate Decision (EST)
+  '2027-12-03 13:30', // NFP
+  '2027-12-10 13:30', // CPI
   // 2026 High Impact Events (UTC)
   '2026-01-09 13:30', // NFP
   '2026-01-14 13:30', // CPI
@@ -54,7 +87,7 @@ const RECURRING_HIGH_IMPACT_EVENTS_2025_2026 = [
 ];
 
 // Chuyển đổi sang timestamp millisecond
-const EVENT_TIMESTAMPS = RECURRING_HIGH_IMPACT_EVENTS_2025_2026.map(dStr => {
+const EVENT_TIMESTAMPS = RECURRING_HIGH_IMPACT_EVENTS.map(dStr => {
   const [datePart, timePart] = dStr.split(' ');
   const [year, month, day] = datePart.split('-').map(Number);
   const [hour, minute] = timePart.split(':').map(Number);
