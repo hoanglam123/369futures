@@ -3181,6 +3181,29 @@ async function run() {
     assert.strictEqual(econCal.checkEconomicBlackout(Date.UTC(2027, 0, 15, 10, 0, 0)).isBlackout, false, 'Ngày thường 2027 không được blackout');
   });
 
+  await test('Tối ưu RAM Dashboard (bot-h4 + bot-new): readJsonl dùng readTail thay vì readFileSync 20MB, gộp in-flight promise trong cached() & cache apiHealth 15s', async () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const h4SrvSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'dashboard', 'server.js'), 'utf8');
+    const newSrvSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'dashboard', 'server.js'), 'utf8');
+
+    // 1. Cả 2 dashboard server phải có in-flight deduplication trong cached() & cache apiHealth 15s
+    assert.ok(h4SrvSrc.includes('const _inFlight = new Map();') && h4SrvSrc.includes('if (_inFlight.has(key)) return _inFlight.get(key);'), 'bot-h4 cached() phải gộp in-flight promise');
+    assert.ok(newSrvSrc.includes('const _inFlight = new Map();') && newSrvSrc.includes('if (_inFlight.has(key)) return _inFlight.get(key);'), 'bot-new cached() phải gộp in-flight promise');
+    assert.ok(h4SrvSrc.includes("return cached('health', 15_000,"), 'bot-h4 apiHealth() phải cache 15s');
+    assert.ok(newSrvSrc.includes("return cached('health', 15_000,"), 'bot-new apiHealth() phải cache 15s');
+
+    // 2. bot-h4 readJsonl phải dùng readTail thay vì fs.readFileSync toàn file 20MB
+    const readJsonlBlock = h4SrvSrc.slice(h4SrvSrc.indexOf('function readJsonl('), h4SrvSrc.indexOf('function readTail('));
+    assert.ok(readJsonlBlock.includes('readTail(full, budgetBytes)'), 'bot-h4 readJsonl phải đọc phần đuôi bằng readTail');
+    assert.ok(!readJsonlBlock.includes('fs.readFileSync('), 'bot-h4 readJsonl không được readFileSync nguyên file 20MB+');
+
+    // 3. Cả 2 dashboard apiLogs thu gọn tailBudget xuống 512KB/1MB thay vì cứng 2MB
+    assert.ok(h4SrvSrc.includes('512 * 1024 : 1024 * 1024'), 'bot-h4 getLogsForDate phải dùng tailBudget 512KB/1MB');
+    assert.ok(newSrvSrc.includes('512 * 1024 : 1024 * 1024'), 'bot-new apiLogs phải dùng maxTailBytes 512KB/1MB');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

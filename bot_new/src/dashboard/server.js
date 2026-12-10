@@ -35,18 +35,28 @@ const TIMEZONE  = process.env.TIMEZONE || 'Asia/Ho_Chi_Minh';
 
 // ─── Simple TTL cache ────────────────────────────────────────────────────────
 const _cache = new Map();
+const _inFlight = new Map();
 async function cached(key, ttlMs, fn) {
   const now = Date.now();
   const e = _cache.get(key);
   if (e && e.expireAt > now) return e.data;
-  const data = await fn();
-  if (_cache.size > 30) {
-    for (const [k, v] of _cache.entries()) {
-      if (!v || v.expireAt <= now) _cache.delete(k);
+  if (_inFlight.has(key)) return _inFlight.get(key);
+
+  const promise = Promise.resolve().then(() => fn()).then(data => {
+    const doneNow = Date.now();
+    if (_cache.size > 30) {
+      for (const [k, v] of _cache.entries()) {
+        if (!v || v.expireAt <= doneNow) _cache.delete(k);
+      }
     }
-  }
-  _cache.set(key, { data, expireAt: now + ttlMs });
-  return data;
+    _cache.set(key, { data, expireAt: doneNow + ttlMs });
+    return data;
+  }).finally(() => {
+    _inFlight.delete(key);
+  });
+
+  _inFlight.set(key, promise);
+  return promise;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -570,7 +580,8 @@ function apiLogs(url) {
   if (!fs.existsSync(file)) return { date, lines: [] };
 
   const cats = filter ? filter.toUpperCase().split(',').map(s => s.trim()) : [];
-  const raw  = readTail(file, 2 * 1024 * 1024);
+  const maxTailBytes = (n <= 500 && cats.length === 0) ? 512 * 1024 : 1024 * 1024;
+  const raw  = readTail(file, maxTailBytes);
   const all  = raw.split('\n').filter(Boolean);
 
   const filtered = cats.length > 0
@@ -621,39 +632,41 @@ function apiWatchedCoins() {
 }
 
 async function apiHealth() {
-  const today   = todayStr();
-  const logFile = path.join(LOGS_DIR, `bot-${today}.log`);
-  let lastLog = null, errorCount = 0, tradeCount = 0, aiCount = 0, warnCount = 0;
-  if (fs.existsSync(logFile)) {
-    const raw   = readTail(logFile, 512 * 1024);
-    const lines = raw.split('\n').filter(Boolean);
-    if (lines.length) {
-      const m = lines[lines.length - 1].match(/^\[(\d{2}:\d{2}:\d{2})\]/);
-      if (m) lastLog = `${today}T${m[1]}`;
+  return cached('health', 15_000, async () => {
+    const today   = todayStr();
+    const logFile = path.join(LOGS_DIR, `bot-${today}.log`);
+    let lastLog = null, errorCount = 0, tradeCount = 0, aiCount = 0, warnCount = 0;
+    if (fs.existsSync(logFile)) {
+      const raw   = readTail(logFile, 512 * 1024);
+      const lines = raw.split('\n').filter(Boolean);
+      if (lines.length) {
+        const m = lines[lines.length - 1].match(/^\[(\d{2}:\d{2}:\d{2})\]/);
+        if (m) lastLog = `${today}T${m[1]}`;
+      }
+      for (const l of lines) {
+        if (l.includes('[ERROR'))   errorCount++;
+        if (l.includes('[TRADE'))   tradeCount++;
+        if (l.includes('[AI   '))   aiCount++;
+        if (l.includes('[WARN '))   warnCount++;
+      }
     }
-    for (const l of lines) {
-      if (l.includes('[ERROR'))   errorCount++;
-      if (l.includes('[TRADE'))   tradeCount++;
-      if (l.includes('[AI   '))   aiCount++;
-      if (l.includes('[WARN '))   warnCount++;
-    }
-  }
-  let activeCount = readJson('trades.json', []).filter(t => t.status === 'active').length;
-  try {
-    const liveList = await apiTrades();
-    activeCount = liveList.filter(t => t.status === 'active').length;
-  } catch {}
-  let shadowCount = 0;
-  try {
-    const shMod = require('../services/shadowTracker');
-    shadowCount = Object.keys(shMod.getActiveShadowPositions() || {}).length;
-  } catch {}
-  return {
-    lastLog, errorCount, tradeCount, aiCount, warnCount, today,
-    activeTrades:  activeCount,
-    shadowTrades:  shadowCount,
-    fundingActive: readJson('funding_trades.json', []).filter(t => t.status === 'active').length,
-  };
+    let activeCount = readJson('trades.json', []).filter(t => t.status === 'active').length;
+    try {
+      const liveList = await apiTrades();
+      activeCount = liveList.filter(t => t.status === 'active').length;
+    } catch {}
+    let shadowCount = 0;
+    try {
+      const shMod = require('../services/shadowTracker');
+      shadowCount = Object.keys(shMod.getActiveShadowPositions() || {}).length;
+    } catch {}
+    return {
+      lastLog, errorCount, tradeCount, aiCount, warnCount, today,
+      activeTrades:  activeCount,
+      shadowTrades:  shadowCount,
+      fundingActive: readJson('funding_trades.json', []).filter(t => t.status === 'active').length,
+    };
+  });
 }
 
 // ─── Router ───────────────────────────────────────────────────────────────────

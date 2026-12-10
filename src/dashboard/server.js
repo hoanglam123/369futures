@@ -90,15 +90,30 @@ function getBinanceClient() {
   return _binanceClient;
 }
 
-// ─── Simple TTL Cache ────────────────────────────────────────────────────────
+// ─── Simple TTL Cache (kèm In-Flight Promise Deduplication chống đọc file trùng lặp) ─
 const _cache = new Map();
+const _inFlight = new Map();
 async function cached(key, ttlMs, fn) {
   const now = Date.now();
   const e = _cache.get(key);
   if (e && e.expireAt > now) return e.data;
-  const data = await fn();
-  _cache.set(key, { data, expireAt: now + ttlMs });
-  return data;
+  if (_inFlight.has(key)) return _inFlight.get(key);
+
+  const promise = Promise.resolve().then(() => fn()).then(data => {
+    const doneNow = Date.now();
+    if (_cache.size > 30) {
+      for (const [k, v] of _cache.entries()) {
+        if (!v || v.expireAt <= doneNow) _cache.delete(k);
+      }
+    }
+    _cache.set(key, { data, expireAt: doneNow + ttlMs });
+    return data;
+  }).finally(() => {
+    _inFlight.delete(key);
+  });
+
+  _inFlight.set(key, promise);
+  return promise;
 }
 
 // ─── Helpers Đọc Dữ Liệu ─────────────────────────────────────────────────────
@@ -117,11 +132,13 @@ function readJson(file, fallback = {}) {
   }
 }
 
-function readJsonl(file, limit = 500) {
+function readJsonl(file, limit = 500, maxBytes = null) {
   try {
     const full = path.isAbsolute(file) ? file : path.join(DATA_DIR, file);
     if (!fs.existsSync(full)) return [];
-    const content = fs.readFileSync(full, 'utf8');
+    // Chỉ đọc phần đuôi file vừa đủ chứa `limit` dòng cuối (tránh readFileSync nguyên file 20MB+ làm tăng vọt RAM!)
+    const budgetBytes = maxBytes || Math.min(Math.max(limit * 1400, 512 * 1024), 3 * 1024 * 1024);
+    const content = readTail(full, budgetBytes);
     const lines = content.split('\n').filter(Boolean);
     const result = [];
     const start = Math.max(0, lines.length - limit);
@@ -199,9 +216,10 @@ function parseLogLine(line, targetDate) {
   return { time: '', cat: '', message: line, data: null, date: targetDate, raw: line };
 }
 
-function getLogsForDate(date, limit = 300, filter = '') {
+function getLogsForDate(date, limit = 300, filter = '', maxBytesPerFile = null) {
   const isToday = (date === todayStr());
   const targetFiles = [];
+  const tailBudget = maxBytesPerFile || (limit <= 500 && !filter ? 512 * 1024 : 1024 * 1024);
 
   // Quét CHỈ thư mục log của bot-h4
   const h4Dirs = [
@@ -231,7 +249,7 @@ function getLogsForDate(date, limit = 300, filter = '') {
   const seenRaw = new Set();
 
   for (const file of targetFiles) {
-    const content = readTail(file, 2 * 1024 * 1024);
+    const content = readTail(file, tailBudget);
     const lines = content.split('\n').filter(Boolean);
     for (const line of lines) {
       if (seenRaw.has(line)) continue;
@@ -255,73 +273,75 @@ function getLogsForDate(date, limit = 300, filter = '') {
 // ─── API Handlers ─────────────────────────────────────────────────────────────
 
 async function apiHealth() {
-  const mem = process.memoryUsage();
-  let brakeInfo = { reason: null, time: null };
-  try { brakeInfo = getLastBrakeInfo(); } catch {}
-  let activeBrake = false;
-  try { activeBrake = isSafetyBrakeActive(); } catch {}
+  return cached('health', 15_000, async () => {
+    const mem = process.memoryUsage();
+    let brakeInfo = { reason: null, time: null };
+    try { brakeInfo = getLastBrakeInfo(); } catch {}
+    let activeBrake = false;
+    try { activeBrake = isSafetyBrakeActive(); } catch {}
 
-  const cooldowns = readJson('sl_cooldown.json', {});
-  const now = Date.now();
-  const activeCooldownsCount = Object.values(cooldowns).filter(entry => {
-    const exp = typeof entry === 'object' ? entry.expiry : entry;
-    return exp > now;
-  }).length;
+    const cooldowns = readJson('sl_cooldown.json', {});
+    const now = Date.now();
+    const activeCooldownsCount = Object.values(cooldowns).filter(entry => {
+      const exp = typeof entry === 'object' ? entry.expiry : entry;
+      return exp > now;
+    }).length;
 
-  const today = todayStr();
-  const logsToday = getLogsForDate(today, 1000);
-  let lastLog = null;
-  let tradeCount = 0;
-  let aiCount = 0;
-  let warnCount = 0;
-  let errorCount = 0;
+    const today = todayStr();
+    const logsToday = getLogsForDate(today, 1000, '', 512 * 1024);
+    let lastLog = null;
+    let tradeCount = 0;
+    let aiCount = 0;
+    let warnCount = 0;
+    let errorCount = 0;
 
-  if (logsToday.lines.length) {
-    const lastWithTime = [...logsToday.lines].reverse().find(l => l.time);
-    if (lastWithTime) {
-      lastLog = `${today}T${lastWithTime.time}`;
+    if (logsToday.lines.length) {
+      const lastWithTime = [...logsToday.lines].reverse().find(l => l.time);
+      if (lastWithTime) {
+        lastLog = `${today}T${lastWithTime.time}`;
+      }
+      for (const l of logsToday.lines) {
+        if (l.cat === 'ERROR') errorCount++;
+        else if (l.cat === 'TRADE') tradeCount++;
+        else if (l.cat === 'AI') aiCount++;
+        else if (l.cat === 'WARN') warnCount++;
+      }
     }
-    for (const l of logsToday.lines) {
-      if (l.cat === 'ERROR') errorCount++;
-      else if (l.cat === 'TRADE') tradeCount++;
-      else if (l.cat === 'AI') aiCount++;
-      else if (l.cat === 'WARN') warnCount++;
-    }
-  }
 
-  const activeTradesList = await apiTrades();
-  const shadowList = apiShadowTrades();
+    const activeTradesList = await apiTrades();
+    const shadowList = apiShadowTrades();
 
-  return {
-    status: 'ONLINE',
-    uptimeSec: Math.round(process.uptime()),
-    timestamp: new Date().toISOString(),
-    memory: {
-      rssMb: Math.round(mem.rss / 1024 / 1024),
-      heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
-    },
-    websocket: {
-      userDataStreamConnected: isStreamConnected ? isStreamConnected() : false,
-      wsClientsCount: _wsClients.size,
-    },
-    safetyBrake: {
-      isActive: activeBrake,
-      reason: brakeInfo.reason,
-      lastTriggeredAt: brakeInfo.time ? new Date(brakeInfo.time).toISOString() : null,
-    },
-    cooldownCount: activeCooldownsCount,
-    version: '2.0.0-hybrid-quant',
+    return {
+      status: 'ONLINE',
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+      memory: {
+        rssMb: Math.round(mem.rss / 1024 / 1024),
+        heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
+      },
+      websocket: {
+        userDataStreamConnected: isStreamConnected ? isStreamConnected() : false,
+        wsClientsCount: _wsClients.size,
+      },
+      safetyBrake: {
+        isActive: activeBrake,
+        reason: brakeInfo.reason,
+        lastTriggeredAt: brakeInfo.time ? new Date(brakeInfo.time).toISOString() : null,
+      },
+      cooldownCount: activeCooldownsCount,
+      version: '2.0.0-hybrid-quant',
 
-    today,
-    lastLog,
-    errorCount,
-    tradeCount,
-    aiCount,
-    warnCount,
-    activeTrades: activeTradesList.length,
-    shadowTrades: shadowList.length,
-    fundingActive: 0,
-  };
+      today,
+      lastLog,
+      errorCount,
+      tradeCount,
+      aiCount,
+      warnCount,
+      activeTrades: activeTradesList.length,
+      shadowTrades: shadowList.length,
+      fundingActive: 0,
+    };
+  });
 }
 
 async function apiTrades() {
