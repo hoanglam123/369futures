@@ -105,7 +105,9 @@ const COIN_REFRESH_INTERVAL_MS = 4 * 60 * 60_000; // Tái kiểm tra danh sách 
 const LEVERAGE_REFRESH_INTERVAL_MS = 6 * 60 * 60_000; // Tự động cập nhật trần đòn bẩy mỗi 6 giờ
 const SHADOW_REEVAL_SLOT_OFFSET_SEC = parseInt(process.env.SHADOW_REEVAL_SLOT_OFFSET_SEC || '25', 10); // Đồng bộ đồng hồ M30 (:00:25 & :30:25, lệch 15s so với bot-new :00:10/:30:10 để tránh đụng IP weight)
 const SHADOW_REEVAL_MIN_AGE_MS = parseInt(process.env.SHADOW_REEVAL_MIN_AGE_MS || String(15 * 60_000), 10);   // Tối thiểu sống sót 15 phút (bắt kịp các kèo bị chặn CVD/nhiễu ngắn hạn)
-const SHADOW_REEVAL_MAX_AGE_MS = parseInt(process.env.SHADOW_REEVAL_MAX_AGE_MS || '0', 10);                  // 0 = không giới hạn tuổi tối đa (tùy chọn giới hạn qua .env)
+const SHADOW_REEVAL_MAX_AGE_MS = parseInt(process.env.SHADOW_REEVAL_MAX_AGE_MS || '0', 10);                  // 0 = không giới hạn tuổi tối đa cho AI Veto (tùy chọn giới hạn qua .env)
+const SHADOW_REEVAL_NEAR_MISS_MAX_AGE_MS = parseInt(process.env.SHADOW_REEVAL_NEAR_MISS_MAX_AGE_MS || String(2 * 3600_000), 10); // Trần 2 giờ cho CONFLUENCE_NEAR_MISS (tránh đẩy kèo cũ quá hạn)
+const SHADOW_REEVAL_NEAR_MISS_WINPROB_DELTA_PCT = Math.max(0, parseFloat(process.env.SHADOW_REEVAL_NEAR_MISS_WINPROB_DELTA_PCT || '3.0')); // Yêu cầu AI WinProb cao hơn +3% khi đẩy từ CONFLUENCE_NEAR_MISS
 const SHADOW_REEVAL_MAX_TP_PROGRESS = parseFloat(process.env.SHADOW_REEVAL_MAX_TP_PROGRESS || '0.30'); // Không đuổi nếu hiện tại đã chạy > 30% quãng TP
 const SHADOW_REEVAL_MAX_SL_ADVERSE = parseFloat(process.env.SHADOW_REEVAL_MAX_SL_ADVERSE || '0.40');   // Không bắt dao rơi nếu hiện tại đang lỗ > 40% quãng SL
 const SHADOW_REEVAL_MAX_HIST_TP_MFE = parseFloat(process.env.SHADOW_REEVAL_MAX_HIST_TP_MFE || '0.35'); // Mức 1: Chặn mốc đã từng bật quá 35% TP rồi quay về (Stale Bounce)
@@ -132,6 +134,29 @@ function isShadowPositionActive(sym) {
   if (!isShadowMode || !sym) return false;
   const activeShadows = typeof getActiveShadowPositions === 'function' ? getActiveShadowPositions() : {};
   return Object.values(activeShadows).some(p => p.symbol === sym);
+}
+
+// Kiểm tra có vị thế Shadow ACTIVE/PENDING_LIMIT (độc lập với isShadowMode — chặn spam Near-Miss trong chế độ LIVE)
+function hasActiveShadowPosition(sym, side = null) {
+  if (!sym) return false;
+  const normSym = String(sym).replace(/USDT$/i, '').toUpperCase();
+  const normSide = side
+    ? ((String(side).toUpperCase() === 'BUY' || String(side).toUpperCase() === 'LONG') ? 'LONG' : 'SHORT')
+    : null;
+  const activeShadows = typeof getActiveShadowPositions === 'function' ? getActiveShadowPositions() : {};
+  return Object.values(activeShadows).some(p =>
+    p &&
+    String(p.symbol || '').replace(/USDT$/i, '').toUpperCase() === normSym &&
+    (p.status === 'ACTIVE' || p.status === 'PENDING_LIMIT' || !p.status) &&
+    (!normSide || p.signal === normSide)
+  );
+}
+
+// Bảo toàn tradeId xuyên suốt ENTRY -> WS FILL (meta.orderId = null) -> EXIT để AI Retrainer ghép cặp 100% lệnh thật
+function resolveTradeDatasetId(sym, meta, fallbackSuffix = 'real', fallbackOrderId = null) {
+  if (meta?.tradeId) return String(meta.tradeId);
+  const oid = meta?.entryOrderId || meta?.orderId || fallbackOrderId || null;
+  return `${sym}-${oid || fallbackSuffix}`;
 }
 
 // [ARCHIVED - BE] Cơ chế Dời SL về hòa vốn (Breakeven) & Chốt lời từng phần cũ:
@@ -2024,6 +2049,13 @@ async function startAutoTrade(coins) {
       const meta = activeTradesMetadata[sym];
       if (meta && !meta.isFilled) {
         meta.isFilled = true;
+        // Bảo toàn vĩnh viễn entryOrderId & tradeId trước khi xóa pending orderId để AI Retrainer ghép đúng ENTRY–EXIT
+        if (!meta.entryOrderId && (meta.orderId || fillData.orderId)) {
+          meta.entryOrderId = String(meta.orderId || fillData.orderId);
+        }
+        if (!meta.tradeId && meta.entryOrderId) {
+          meta.tradeId = `${sym}-${meta.entryOrderId}`;
+        }
         meta.orderId = null; // Xóa orderId lệnh LIMIT pending để checkPendingLimits không hiểu nhầm
         meta.entryPrice = fillData.avgPrice || meta.entryPrice;
         meta.fillTime = Date.now();
@@ -2061,6 +2093,7 @@ async function startAutoTrade(coins) {
 
     onOrderFill(async (fillData) => {
       const sym = fillData.symbol;
+      if (justClosedByBot.has(sym)) return;
       const meta = activeTradesMetadata[sym];
       if (!meta || !meta.isFilled) return;
 
@@ -2069,13 +2102,43 @@ async function startAutoTrade(coins) {
       const isClosingOrder = (fillData.reduceOnly || fillData.closePosition || fillData.side === closingSide);
       if (!isClosingOrder) return;
 
-      const isTpMatch = (meta.tpOrderId && String(fillData.orderId) === String(meta.tpOrderId)) ||
+      let isTpMatch = (meta.tpOrderId && (
+                          String(fillData.orderId) === String(meta.tpOrderId) ||
+                          (fillData.algoId && String(fillData.algoId) === String(meta.tpOrderId))
+                        )) ||
                         (fillData.orderType === 'TAKE_PROFIT_MARKET' || fillData.orderType === 'TAKE_PROFIT');
-      const isSlMatch = (meta.slOrderId && (
+      let isSlMatch = (meta.slOrderId && (
                           String(fillData.orderId) === String(meta.slOrderId) ||
                           (fillData.algoId && String(fillData.algoId) === String(meta.slOrderId))
                         )) ||
                         (fillData.orderType === 'STOP_MARKET' || fillData.orderType === 'STOP');
+
+      // Binance Algo Conditional (STOP_MARKET / TAKE_PROFIT_MARKET) khi kích hoạt gửi về lệnh con
+      // orderType='MARKET' với orderId mới, algoId=null, kèm reduceOnly=true & closePosition=true.
+      if (!isTpMatch && !isSlMatch && fillData.reduceOnly && fillData.closePosition) {
+        const exitPxProbe = fillData.avgPrice || meta.entryPrice;
+        const movePctProbe = meta.entryPrice > 0
+          ? (isLongPos ? (exitPxProbe - meta.entryPrice) / meta.entryPrice : (meta.entryPrice - exitPxProbe) / meta.entryPrice) * 100
+          : 0;
+        const slRef = meta.fractalSlPrice || meta.currentSlPrice || meta.tierSlPrice || 0;
+        const tpRef = meta.targetTpPrice || meta.tierTpPrice || 0;
+        const isDefensiveTpMode = !!(meta.isPanicEscape || meta.isH1Failed || meta.isDefensiveBeActive);
+
+        if (movePctProbe <= 0) {
+          if (isDefensiveTpMode && Math.abs(movePctProbe) <= 0.35 && slRef > 0 && Math.abs(exitPxProbe - meta.entryPrice) < Math.abs(exitPxProbe - slRef)) {
+            isTpMatch = true;
+          } else {
+            isSlMatch = true;
+          }
+        } else if ((meta.isBeTriggered || meta.fractalSlPrice) && slRef > 0 && tpRef > 0) {
+          const distToSl = Math.abs(exitPxProbe - slRef);
+          const distToTp = Math.abs(exitPxProbe - tpRef);
+          if (distToSl < distToTp) isSlMatch = true;
+          else isTpMatch = true;
+        } else {
+          isTpMatch = true;
+        }
+      }
 
       if (!isTpMatch && !isSlMatch) return;
 
@@ -2091,6 +2154,8 @@ async function startAutoTrade(coins) {
 
       // Đánh dấu đóng đồng bộ trước khi await để ngăn checkTrailingSL báo trùng & ngăn SafetyBrake báo giả
       justClosedByBot.add(sym);
+      const _releaseClosedGuard = setTimeout(() => justClosedByBot.delete(sym), 30_000);
+      if (typeof _releaseClosedGuard.unref === 'function') _releaseClosedGuard.unref();
       meta.isClosed = true;
       delete activeTradesMetadata[sym];
       delete reversalAlertCooldown[sym];
@@ -2107,8 +2172,8 @@ async function startAutoTrade(coins) {
         await autoCleanOppositeOrder({ client, sym, filledType: 'TP', meta });
         const exitType = meta.isTrendRunner ? 'TREND_RUNNER_TP' : 'TP';
         recordTradeExit({
-          tradeId: `${sym}-${meta.orderId || fillData.orderId || 'wsTP'}`,
-          orderId: String(fillData.orderId || meta.orderId || ''),
+          tradeId: resolveTradeDatasetId(sym, meta, 'wsTP', fillData.orderId),
+          orderId: String(meta?.entryOrderId || fillData.orderId || meta?.orderId || ''),
           symbol: sym,
           exitPrice: exitPx,
           exitTimestamp: Date.now(),
@@ -2131,8 +2196,8 @@ async function startAutoTrade(coins) {
           addSymbolToCooldown(sym, 6.0, 'SL_NORMAL');
         }
         recordTradeExit({
-          tradeId: `${sym}-${meta.orderId || fillData.orderId || 'wsSL'}`,
-          orderId: String(fillData.orderId || meta.orderId || ''),
+          tradeId: resolveTradeDatasetId(sym, meta, 'wsSL', fillData.orderId),
+          orderId: String(meta?.entryOrderId || fillData.orderId || meta?.orderId || ''),
           symbol: sym,
           exitPrice: exitPx,
           exitTimestamp: Date.now(),
@@ -2231,6 +2296,8 @@ async function startAutoTrade(coins) {
     const posGridPct = sh.gridWidthPct || (step && entryPrice > 0 ? (step / entryPrice) * 100 : 3.5);
     const markPrice = getMarkPrice(sym) || entryPrice;
 
+    const manualEntryOid = order.orderId != null ? String(order.orderId) : '';
+    const manualTradeId = `${sym}-${manualEntryOid || Date.now()}`;
     activeTradesMetadata[sym] = {
       score: sh.score || 0,
       isCounterTrend: false,
@@ -2240,6 +2307,8 @@ async function startAutoTrade(coins) {
       gridStepPct: posGridPct,
       step,
       orderId: order.orderId ?? null,
+      entryOrderId: manualEntryOid || null,
+      tradeId: manualTradeId,
       isFilled: false,
       hasNotifiedFill: false,
       maxFavorablePrice: null,
@@ -2265,8 +2334,8 @@ async function startAutoTrade(coins) {
     saveActiveTradesMetadata();
 
     recordTradeEntry({
-      tradeId: `${sym}-${order.orderId || Date.now()}`,
-      orderId: String(order.orderId || ''),
+      tradeId: manualTradeId,
+      orderId: manualEntryOid,
       symbol: sym,
       signal: isLong ? 'LONG' : 'SHORT',
       entryPrice,
@@ -2483,8 +2552,8 @@ async function startAutoTrade(coins) {
       const exitTypeLabel = isDefensiveWaveCut ? 'WAVE_DEFENSIVE_CUT' : 'MANUAL_CLOSE';
 
       recordTradeExit({
-        tradeId: `${sym}-${meta?.orderId || orderRes?.orderId || 'manualClose'}`,
-        orderId: String(meta?.orderId || orderRes?.orderId || ''),
+        tradeId: resolveTradeDatasetId(sym, meta, 'manualClose', orderRes?.orderId),
+        orderId: String(meta?.entryOrderId || meta?.orderId || orderRes?.orderId || ''),
         symbol: sym,
         exitPrice: closePrice,
         exitTimestamp: Date.now(),
@@ -2996,8 +3065,8 @@ async function startAutoTrade(coins) {
               if (meta) {
                 const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
                 recordTradeExit({
-                  tradeId: `${sym}-${meta.orderId || 'timeout'}`,
-                  orderId: String(meta.orderId || ''),
+                  tradeId: resolveTradeDatasetId(sym, meta, 'timeout'),
+                  orderId: String(meta.entryOrderId || meta.orderId || ''),
                   symbol: sym,
                   exitPrice: markPrice || parseFloat(order.price),
                   exitTimestamp: Date.now(),
@@ -3086,8 +3155,8 @@ async function startAutoTrade(coins) {
                       const metaCancel = activeTradesMetadata[sym];
                       const holdingDurationMinutes = (Date.now() - (metaCancel.time || Date.now())) / 60000;
                       recordTradeExit({
-                        tradeId: `${sym}-${metaCancel.orderId || 'bounce'}`,
-                        orderId: String(metaCancel.orderId || ''),
+                        tradeId: resolveTradeDatasetId(sym, metaCancel, 'bounce'),
+                        orderId: String(metaCancel.entryOrderId || metaCancel.orderId || ''),
                         symbol: sym,
                         exitPrice: markPrice,
                         exitTimestamp: Date.now(),
@@ -3146,8 +3215,8 @@ async function startAutoTrade(coins) {
                       const metaCancel = activeTradesMetadata[sym];
                       const holdingDurationMinutes = (Date.now() - (metaCancel.time || Date.now())) / 60000;
                       recordTradeExit({
-                        tradeId: `${sym}-${metaCancel.orderId || 'bounce'}`,
-                        orderId: String(metaCancel.orderId || ''),
+                        tradeId: resolveTradeDatasetId(sym, metaCancel, 'bounce'),
+                        orderId: String(metaCancel.entryOrderId || metaCancel.orderId || ''),
                         symbol: sym,
                         exitPrice: markPrice,
                         exitTimestamp: Date.now(),
@@ -3445,8 +3514,8 @@ async function startAutoTrade(coins) {
                         if (meta) {
                           const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
                           recordTradeExit({
-                            tradeId: `${sym}-${meta.orderId || 'reeval2h'}`,
-                            orderId: String(meta.orderId || ''),
+                            tradeId: resolveTradeDatasetId(sym, meta, 'reeval2h'),
+                            orderId: String(meta.entryOrderId || meta.orderId || ''),
                             symbol: sym,
                             exitPrice: markPrice || reevalEntry,
                             exitTimestamp: Date.now(),
@@ -4146,7 +4215,7 @@ async function startAutoTrade(coins) {
           && !majorPolicy.blockToShadow
           && scoreGap <= nearMissGap + 1e-9
           && Date.now() >= nearMissExp
-          && !isShadowPositionActive(sym)
+          && !hasActiveShadowPosition(sym, sig.signal)
           && !isSymbolInCooldown(sym)
           && !isBounceCooldown(sym, sig.targetLevel)
           && !isDirectionLocked(sig.signal).isLocked
@@ -4181,6 +4250,7 @@ async function startAutoTrade(coins) {
                 || (/^RR_BLOCKED_BY_MAJOR_SR/i.test(String(prelimNear.reason || '')) && typeof prelimNear.rrRatio === 'number' && prelimNear.rrRatio >= 1.0)
               );
             if (isNearGeomOk) {
+              const beforeRegTs = Date.now();
               const nearShadow = registerShadowTrade(
                 sig,
                 {
@@ -4203,11 +4273,14 @@ async function startAutoTrade(coins) {
                   excludeFromRetrain: true,
                 }
               );
-              if (nearShadow) {
+              const isNewlyCreatedShadow = Boolean(nearShadow && (nearShadow.entryTimestamp || 0) >= beforeRegTs);
+              if (isNewlyCreatedShadow) {
                 registeredNearMiss = true;
                 log.system(
                   `[AutoTrade] 👁️ [Confluence Near-Miss → Shadow] ${sym} (${sig.signal}): Score ${sig.score.toFixed(1)}đ < ${effMinRequiredScore}đ [${rankTierLabel}, thiếu ${scoreGap.toFixed(1)}đ <= ${nearMissGap}đ] → Theo dõi Shadow Re-Eval 30p (${nearShadow.status}) [excludeFromRetrain]`
                 );
+              } else if (nearShadow) {
+                registeredNearMiss = true; // Đã tồn tại Shadow đang theo dõi, không in spam log
               }
             } else {
               nearMissAttemptCooldown.set(nearMissKey, Date.now() + 15 * 60_000);
@@ -5049,6 +5122,8 @@ async function startAutoTrade(coins) {
         const isCounter = (sig.signalMetrics?.trend === 'TREND_CONFLICT' || sig.signalMetrics?.trend === 'TREND_COUNTER');
 
         const posGridPct = (sig.step / sig.targetLevel) * 100;
+        const mainEntryOid = order.orderId != null ? String(order.orderId) : '';
+        const mainTradeId = `${sym}-${mainEntryOid || Date.now()}`;
         activeTradesMetadata[sym] = {
           score: sig.score,
           isCounterTrend: isCounter,
@@ -5058,6 +5133,8 @@ async function startAutoTrade(coins) {
           gridStepPct: posGridPct,
           step: sig.step || getStep(sig.targetLevel), // [BUG-4 FIX] Lưu step để checkTrailingSL tính unit chính xác
           orderId: order.orderId ?? null,
+          entryOrderId: mainEntryOid || null,
+          tradeId: mainTradeId,
           isFilled: false,
           hasNotifiedFill: false,
           maxFavorablePrice: null,
@@ -5084,8 +5161,8 @@ async function startAutoTrade(coins) {
         removeShadowBySymbolDirection(sym, side === 'BUY' ? 'LONG' : 'SHORT');
 
         recordTradeEntry({
-          tradeId: `${sym}-${order.orderId || Date.now()}`,
-          orderId: String(order.orderId || ''),
+          tradeId: mainTradeId,
+          orderId: mainEntryOid,
           symbol: sym,
           signal: sig.signal,
           entryPrice: sig.targetLevel,
@@ -5396,8 +5473,8 @@ async function checkPendingLimits(client, activeSymbols) {
 
                 const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
                 recordTradeExit({
-                  tradeId: `${sym}-${meta.orderId || 'ai_cancel'}`,
-                  orderId: String(meta.orderId || ''),
+                  tradeId: resolveTradeDatasetId(sym, meta, 'ai_cancel'),
+                  orderId: String(meta.entryOrderId || meta.orderId || ''),
                   symbol: sym,
                   exitPrice: markPrice,
                   exitTimestamp: Date.now(),
@@ -5481,8 +5558,8 @@ async function checkPendingLimits(client, activeSymbols) {
             // ── Record trade exit for AI Dataset (BOUNCE_CANCEL) ──
             const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
             recordTradeExit({
-              tradeId: `${sym}-${meta.orderId || 'bounce'}`,
-              orderId: String(meta.orderId || ''),
+              tradeId: resolveTradeDatasetId(sym, meta, 'bounce'),
+              orderId: String(meta.entryOrderId || meta.orderId || ''),
               symbol: sym,
               exitPrice: markPrice,
               exitTimestamp: Date.now(),
@@ -5559,8 +5636,8 @@ async function checkPendingLimits(client, activeSymbols) {
             // ── Record trade exit for AI Dataset (BOUNCE_CANCEL) ──
             const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
             recordTradeExit({
-              tradeId: `${sym}-${meta.orderId || 'bounce'}`,
-              orderId: String(meta.orderId || ''),
+              tradeId: resolveTradeDatasetId(sym, meta, 'bounce'),
+              orderId: String(meta.entryOrderId || meta.orderId || ''),
               symbol: sym,
               exitPrice: markPrice,
               exitTimestamp: Date.now(),
@@ -6153,6 +6230,8 @@ async function checkH1RetestSignals(client, activeSymbols, leverageInfo = {}, ac
           side: side,
           entryPrice: targetLevel,
           orderId: String(limitId),
+          entryOrderId: String(limitId),
+          tradeId: `${sym}-${limitId}`,
           time: Date.now(),
           score: watchData.score,
           isCounterTrend: watchData.isCounterTrend,
@@ -6254,6 +6333,10 @@ function isShadowEligibleForReeval(sh, markPrice, nowMs = Date.now()) {
   if (ageMs < SHADOW_REEVAL_MIN_AGE_MS) {
     return { eligible: false, reason: 'TOO_YOUNG', ageMinutes: Math.round(ageMs / 60_000) };
   }
+  const isNearMissShadow = sh.vetoCategory === 'CONFLUENCE_NEAR_MISS' || /^CONFLUENCE_NEAR_MISS/i.test(String(sh.vetoReason || ''));
+  if (isNearMissShadow && SHADOW_REEVAL_NEAR_MISS_MAX_AGE_MS > 0 && ageMs > SHADOW_REEVAL_NEAR_MISS_MAX_AGE_MS) {
+    return { eligible: false, reason: 'NEAR_MISS_TOO_OLD', ageMinutes: Math.round(ageMs / 60_000) };
+  }
   if (SHADOW_REEVAL_MAX_AGE_MS > 0 && ageMs > SHADOW_REEVAL_MAX_AGE_MS) {
     return { eligible: false, reason: 'TOO_OLD', ageMinutes: Math.round(ageMs / 60_000) };
   }
@@ -6312,6 +6395,7 @@ function isShadowEligibleForReeval(sh, markPrice, nowMs = Date.now()) {
     direction,
     origEntry,
     limitEntry,
+    isNearMiss: isNearMissShadow,
     ageMinutes: Math.round(ageMs / 60_000),
     progressToTpPct: +(progressToTp * 100).toFixed(1),
     adverseToSlPct: +(adverseToSl * 100).toFixed(1),
@@ -6579,10 +6663,18 @@ async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, ac
           signalMetrics: sh.signalMetrics || null,
         };
 
-        // 7. Thẩm định qua AI Reviewer (dùng đúng ngưỡng tự học live, không hardcode ghi đè)
+        // 7. Thẩm định qua AI Reviewer (dùng đúng ngưỡng tự học live; siết thêm +3% cho CONFLUENCE_NEAR_MISS và +winProbDeltaPct nếu ngược Mốc To BTC)
         const aiEval = evaluateSignalWithAI(sigForAI, rawMarketData);
-        if (!aiEval || !aiEval.isApproved) {
-          log.system(`[ShadowReEval] 🛑 ${sym} (${direction}, ${elig.ageMinutes}p): AI VETO (${aiEval?.reason || 'LOW_PROB'}) — giữ nguyên trong Shadow`);
+        const nearMissWpDelta = elig.isNearMiss ? SHADOW_REEVAL_NEAR_MISS_WINPROB_DELTA_PCT : 0;
+        const extraWpDelta = (majorPolicyReeval?.winProbDeltaPct || 0) + nearMissWpDelta;
+        const baseAiTh = typeof aiEval?.threshold === 'number' ? aiEval.threshold : 47.0;
+        const tightenedAiTh = baseAiTh + extraWpDelta;
+        const failsTightenedWp = extraWpDelta > 0 && (typeof aiEval?.winProbability !== 'number' || aiEval.winProbability < tightenedAiTh);
+        if (!aiEval || !aiEval.isApproved || failsTightenedWp) {
+          const skipMsg = failsTightenedWp
+            ? `WinProb ${aiEval?.winProbability ?? 0}% < ${tightenedAiTh.toFixed(1)}% (siết +${extraWpDelta}%${elig.isNearMiss ? ' Near-Miss' : ''}${majorPolicyReeval?.winProbDeltaPct ? ' Mốc To BTC' : ''})`
+            : (aiEval?.reason || 'LOW_PROB');
+          log.system(`[ShadowReEval] 🛑 ${sym} (${direction}, ${elig.ageMinutes}p): AI VETO (${skipMsg}) — giữ nguyên trong Shadow`);
           await new Promise(r => setTimeout(r, 600));
           continue;
         }
@@ -6653,6 +6745,8 @@ async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, ac
           side,
           entryPrice: limitEntry,
           orderId: String(limitId),
+          entryOrderId: String(limitId),
+          tradeId: `${sym}-${limitId}`,
           time: Date.now(),
           markPrice,
           score: scoreRes.total,
@@ -6788,23 +6882,40 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
   if (isIpBanned() || isCheckingTrailingSL) return;
   isCheckingTrailingSL = true;
   try {
-    if (!activeSymbols || activeSymbols.size === 0) return;
+    // ── KIỂM TRA SAFETY BRAKE & ĐỐI CHIẾU VỊ THẾ ĐÃ ĐÓNG ──
+    const filledMetaEntries = Object.entries(activeTradesMetadata)
+      .filter(([, meta]) => meta && meta.isFilled === true && !meta.isClosed);
+
+    // Không thoát sớm nếu vẫn còn lastActivePositions hoặc metadata filled cần đối chiếu đóng lệnh cuối cùng
+    if (
+      (!activeSymbols || activeSymbols.size === 0) &&
+      lastActivePositions.size === 0 &&
+      filledMetaEntries.length === 0
+    ) return;
 
     const rawPositions = await client.getOpenPositions();
     const positions = (rawPositions || []).filter(p => parseFloat(p.positionAmt) !== 0);
+    const openPosSymbolSet = new Set(positions.map(p => p.symbol.replace('USDT', '')));
 
-    // ── KIỂM TRA SAFETY BRAKE TRƯỚC KHI ĐÓNG VỊ THẾ HÀNG LOẠT (Phase 4) ──
-    const filledTrades = Object.entries(activeTradesMetadata)
-      .filter(([sym, meta]) => meta && meta.isFilled === true && !meta.isClosed)
-      .map(([sym]) => sym);
+    const filledTrades = filledMetaEntries.map(([sym]) => sym);
+    const nowCheckMs = Date.now();
+    const ORPHAN_META_GRACE_MS = 60_000;
 
-    const wouldClose = Array.from(lastActivePositions.keys())
-      .filter(prevSym => !positions.some(p => p.symbol === `${prevSym}USDT`));
+    const orphanedFilledEntries = filledMetaEntries.filter(([sym, meta]) => {
+      if (openPosSymbolSet.has(sym) || lastActivePositions.has(sym)) return false;
+      const refTs = Number(meta.fillTime || meta.time || 0);
+      return !refTs || (nowCheckMs - refTs) >= ORPHAN_META_GRACE_MS;
+    });
+
+    const wouldCloseSet = new Set([
+      ...Array.from(lastActivePositions.keys()).filter(prevSym => !openPosSymbolSet.has(prevSym)),
+      ...orphanedFilledEntries.map(([sym]) => sym),
+    ]);
 
     const brakeCheck = evaluateSafetyBrake({
       eligibleTradesCount: filledTrades.length,
       exchangePositionsCount: positions.length,
-      wouldCloseCount: wouldClose.length,
+      wouldCloseCount: wouldCloseSet.size,
     });
 
     if (brakeCheck.tripped) {
@@ -6814,7 +6925,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
 
     // Kiểm tra xem có vị thế nào ở lượt trước mà lượt này không còn không (sàn đóng hoặc user đóng tay)
     for (const [prevSym, prevPos] of lastActivePositions.entries()) {
-      const isStillOpen = positions.some(p => p.symbol === `${prevSym}USDT`);
+      const isStillOpen = openPosSymbolSet.has(prevSym);
       if (!isStillOpen) {
         partialClosedSymbols.delete(prevSym);
 
@@ -6834,12 +6945,47 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
           delete activeTradesMetadata[prevSym];
           saveActiveTradesMetadata();
         }
+        activeOrdersMap.delete(prevSym);
+        activePositionsMap.delete(prevSym);
+        activeSymbols.delete(prevSym);
 
         if (justClosedByBot.has(prevSym)) {
           justClosedByBot.delete(prevSym); // Bỏ qua vì bot đã chủ động gửi thông báo Virtual TP/SL rồi
         } else {
           notifyRealClose(client, prevSym, prevPos, meta).catch(() => { });
         }
+      }
+    }
+
+    // Dọn dẹp & đối chiếu các vị thế filled mồ côi còn sót trong active_trades.json nhưng không còn trên Binance
+    for (const [orphanSym, orphanMeta] of orphanedFilledEntries) {
+      if (!activeTradesMetadata[orphanSym]) continue;
+      partialClosedSymbols.delete(orphanSym);
+      client.cancelAllOpenOrders(orphanSym).catch(() => { });
+      client.getOpenAlgoOrders(orphanSym).then(algos => {
+        for (const a of (algos || [])) {
+          client.cancelAlgoOrder(orphanSym, a.algoId || a.orderId).catch(() => { });
+        }
+      }).catch(() => { });
+
+      const isLongOrphan = orphanMeta.side === 'BUY' || orphanMeta.side === 'LONG';
+      const syntheticPrevPos = {
+        entryPrice: Number(orphanMeta.entryPrice || 0),
+        leverage: Number(orphanMeta.leverage || defaultLeverage || 1),
+        amt: (isLongOrphan ? 1 : -1) * Math.abs(Number(orphanMeta.qty || 0)),
+        isLong: isLongOrphan,
+      };
+      delete activeTradesMetadata[orphanSym];
+      activeOrdersMap.delete(orphanSym);
+      activePositionsMap.delete(orphanSym);
+      activeSymbols.delete(orphanSym);
+      saveActiveTradesMetadata();
+
+      log.warn(`[AutoTrade] [OrphanReconcile] Phát hiện ${orphanSym} còn sót trong active_trades.json nhưng không còn vị thế trên Binance — đã tự động dọn sạch & đối chiếu thoát lệnh.`);
+      if (justClosedByBot.has(orphanSym)) {
+        justClosedByBot.delete(orphanSym);
+      } else {
+        notifyRealClose(client, orphanSym, syntheticPrevPos, orphanMeta).catch(() => { });
       }
     }
 
@@ -7327,8 +7473,8 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
 
                 const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
                 recordTradeExit({
-                  tradeId: `${sym}-${meta.orderId || 'defCut'}`,
-                  orderId: String(meta.orderId || ''),
+                  tradeId: resolveTradeDatasetId(sym, meta, 'defCut'),
+                  orderId: String(meta.entryOrderId || meta.orderId || ''),
                   symbol: sym,
                   exitPrice: markPrice,
                   exitTimestamp: Date.now(),
@@ -7394,8 +7540,8 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
           if (meta) {
             const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
             recordTradeExit({
-              tradeId: `${sym}-${meta.orderId || 'vHardLoss'}`,
-              orderId: String(meta.orderId || ''),
+              tradeId: resolveTradeDatasetId(sym, meta, 'vHardLoss'),
+              orderId: String(meta.entryOrderId || meta.orderId || ''),
               symbol: sym,
               exitPrice: markPrice,
               exitTimestamp: Date.now(),
@@ -7603,8 +7749,8 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
             const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
             const exitTypeVal = meta?.isTrendRunner ? 'TREND_RUNNER_TP' : (meta?.isDefensiveBeActive ? 'DEFENSIVE_BE_EXIT' : (meta?.isPanicEscape ? 'PANIC_ESCAPE' : (meta?.isH1Failed ? 'BE_EXIT' : 'TP')));
             recordTradeExit({
-              tradeId: `${sym}-${meta.orderId || 'vTP'}`,
-              orderId: String(meta.orderId || ''),
+              tradeId: resolveTradeDatasetId(sym, meta, 'vTP'),
+              orderId: String(meta.entryOrderId || meta.orderId || ''),
               symbol: sym,
               exitPrice: markPrice,
               exitTimestamp: Date.now(),
@@ -7658,7 +7804,12 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
         meta.hasMovedTpToCustom = true;
         try {
           const tpOrder = await client.placeStopOrder(sym, oppositeSide, 'TAKE_PROFIT_MARKET', targetTpPriceExact);
-          const tpId = tpOrder.orderId || tpOrder.algoId || 'unknown';
+          const tpId = tpOrder.algoId || tpOrder.orderId || 'unknown';
+          if (meta && tpId !== 'unknown') {
+            meta.tpOrderId = String(tpId);
+            meta.targetTpPrice = targetTpPriceExact;
+            saveActiveTradesMetadata();
+          }
           const tpLabel = meta?.isTrendRunner ? 'Trend Runner TP2' : (meta?.isDefensiveBeActive ? 'Thoát hiểm Hòa Vốn' : (meta?.isPanicEscape ? 'Thoát hiểm Entry' : 'Hòa vốn Entry'));
           log.system(`[AutoTrade] ⚠️ Đã dời TP ${sym} về mốc [${tpLabel}] @ $${targetTpPriceExact.toFixed(5)} (đối ứng ${oppositeSide}) orderId=${tpId}`);
         } catch (e) {
@@ -7667,7 +7818,11 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
       } else if (realTpOrders.length === 0 && !isFetchFailed) {
         try {
           const tpOrder = await client.placeStopOrder(sym, oppositeSide, 'TAKE_PROFIT_MARKET', targetTpPriceExact);
-          const tpId = tpOrder.orderId || tpOrder.algoId || 'unknown';
+          const tpId = tpOrder.algoId || tpOrder.orderId || 'unknown';
+          if (meta && tpId !== 'unknown') {
+            meta.tpOrderId = String(tpId);
+            saveActiveTradesMetadata();
+          }
           log.system(`[AutoTrade] ✓ Đặt TP ${sym} @ $${tpOrder.stopPrice || tpOrder.triggerPrice || targetTpPriceExact.toFixed(5)} (đối ứng ${oppositeSide}) orderId=${tpId}`);
         } catch (e) {
           const errStr = _binanceErr(e);
@@ -8029,8 +8184,8 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
               const exitTypeVirtual = isRunnerSl ? 'TREND_RUNNER_TP' : ((canApplyTrailingSl && roi > 0) ? 'TRAILING_SL' : 'SL');
               const isWinVirtual = isRunnerSl || roi > 0;
               recordTradeExit({
-                tradeId: `${sym}-${meta.orderId || 'vSL'}`,
-                orderId: String(meta.orderId || ''),
+                tradeId: resolveTradeDatasetId(sym, meta, 'vSL'),
+                orderId: String(meta.entryOrderId || meta.orderId || ''),
                 symbol: sym,
                 exitPrice: markPrice,
                 exitTimestamp: Date.now(),
@@ -8224,8 +8379,8 @@ async function notifyRealClose(client, sym, prevPos, meta) {
       const holdingDurationMinutes = (Date.now() - (meta.time || Date.now())) / 60000;
       const fallbackPrice = (typeof getMarkPrice === 'function' ? getMarkPrice(sym) : null) || prevPos.entryPrice;
       recordTradeExit({
-        tradeId: `${sym}-${meta.orderId || 'real'}`,
-        orderId: String(meta.orderId || ''),
+        tradeId: resolveTradeDatasetId(sym, meta, 'real'),
+        orderId: String(meta.entryOrderId || meta.orderId || ''),
         symbol: sym,
         exitPrice: closePrice || fallbackPrice,
         exitTimestamp: Date.now(),
@@ -8626,6 +8781,8 @@ module.exports = {
   isOrderReduceOnly,
   isShadowEligibleForReeval,
   reevaluateShadowPositions,
+  hasActiveShadowPosition,
+  resolveTradeDatasetId,
   msUntilNextHalfHourSlot,
   applyBorderlineCompactTp,
 };

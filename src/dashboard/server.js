@@ -330,13 +330,27 @@ async function apiTrades() {
     const symbolMap = new Map();
 
     // 1. Lấy vị thế ĐÃ KHỚP + lệnh LIMIT CHỜ KHỚP trực tiếp từ tài khoản Binance của bot-h4
+    let binancePosSynced = false;
+    let binanceOrdersSynced = false;
     const client = getBinanceClient();
     if (client) {
       try {
-        const [openPos, openOrders] = await Promise.all([
-          client.getOpenPositions().catch(() => []),
-          typeof client.getOpenOrders === 'function' ? client.getOpenOrders().catch(() => []) : Promise.resolve([]),
+        const [posRes, ordRes] = await Promise.all([
+          client.getOpenPositions().then(data => ({ ok: true, data })).catch(err => ({ ok: false, err })),
+          typeof client.getOpenOrders === 'function'
+            ? client.getOpenOrders().then(data => ({ ok: true, data })).catch(err => ({ ok: false, err }))
+            : Promise.resolve({ ok: true, data: [] }),
         ]);
+        const openPos = posRes.ok && Array.isArray(posRes.data) ? posRes.data : [];
+        const openOrders = ordRes.ok && Array.isArray(ordRes.data) ? ordRes.data : [];
+        if (posRes.ok && Array.isArray(posRes.data)) binancePosSynced = true;
+        if (ordRes.ok && Array.isArray(ordRes.data)) binanceOrdersSynced = true;
+        if (!posRes.ok && posRes.err) {
+          log.warn(`[Dashboard] Lỗi lấy vị thế Binance cho bot-h4: ${posRes.err.message}`);
+        }
+        if (!ordRes.ok && ordRes.err) {
+          log.warn(`[Dashboard] Lỗi lấy lệnh chờ Binance cho bot-h4: ${ordRes.err.message}`);
+        }
         for (const p of (openPos || [])) {
           const amt = parseFloat(p.positionAmt);
           if (!amt) continue;
@@ -473,9 +487,19 @@ async function apiTrades() {
         existing.binanceSlOrderId = meta.slOrderId || meta.binanceSlOrderId || null;
         if (meta.time) existing.recommendedAt = new Date(meta.time).toISOString();
       } else {
-        const roiPct = isLong
-          ? ((markPrice - entryPrice) / entryPrice) * leverage * 100
-          : ((entryPrice - markPrice) / entryPrice) * leverage * 100;
+        // Khi Binance REST đã đồng bộ thành công, không bơm lệnh ma (ghost) trong active_trades.json
+        // đã bị đóng/hủy trên sàn (chỉ giữ cửa sổ 15s cho lệnh vừa khớp/vừa đặt tránh nhấp nháy cache)
+        const isFilledMeta = meta.isFilled !== false;
+        const refTs = Number(isFilledMeta ? (meta.fillTime || meta.time || 0) : (meta.time || 0));
+        const isJustCreated = refTs > 0 && (Date.now() - refTs) < 15_000;
+        if (isFilledMeta && binancePosSynced && !isJustCreated) continue;
+        if (!isFilledMeta && binanceOrdersSynced && !isJustCreated) continue;
+
+        const roiPct = entryPrice > 0
+          ? (isLong
+            ? ((markPrice - entryPrice) / entryPrice) * leverage * 100
+            : ((entryPrice - markPrice) / entryPrice) * leverage * 100)
+          : 0;
         const pnlUsd = (roiPct / 100) * margin;
 
         const trade = {
@@ -533,7 +557,7 @@ function _estimateH4EnvMargin(sym, fallbackMargin = 10) {
   const tier2Fallback = parseFloat(process.env.TRADE_AMOUNT_TIER2 || '10');
   const flatMargin = isTier1 ? tier1Fallback : tier2Fallback;
   if (effPct > 0) {
-    const accCached = _cache.get('account-summary')?.data;
+    const accCached = _cache.get('account')?.data;
     const navBal = parseFloat(accCached?.walletBalance || accCached?.availableBalance || '0');
     if (navBal > 0) {
       const minMargin = parseFloat(process.env.TRADE_MIN_USDT || '5.0');
@@ -636,13 +660,30 @@ async function apiLivePnl() {
     const symbols = [...new Set(allTrades.map(t => t.symbol))];
     const prices = {};
 
+    // 1. Ưu tiên lấy giá Mark Price live từ RAM WebSocket của bot-h4 (0ms, không sợ timeout)
+    try {
+      const streamMod = require('../pp369/stream');
+      if (streamMod && typeof streamMod.getMarkPrice === 'function') {
+        for (const sym of symbols) {
+          const mp = streamMod.getMarkPrice(sym, 60_000);
+          if (typeof mp === 'number' && Number.isFinite(mp) && mp > 0) {
+            prices[sym] = mp;
+          }
+        }
+      }
+    } catch {}
+
+    // 2. Bổ sung / làm mới từ Binance Futures premiumIndex (timeout 8s, vẫn bảo toàn giá RAM nếu lỗi)
     try {
       const HDR = { 'User-Agent': 'crypto-news-bot/1.0' };
-      const { data } = await axios.get('https://fapi.binance.com/fapi/v1/premiumIndex', { timeout: 4000, headers: HDR });
+      const { data } = await axios.get('https://fapi.binance.com/fapi/v1/premiumIndex', { timeout: 8000, headers: HDR });
       if (Array.isArray(data)) {
         for (const item of data) {
           const sym = item.symbol?.replace(/USDT$/, '');
-          if (sym && symbols.includes(sym)) prices[sym] = parseFloat(item.markPrice);
+          const mp = parseFloat(item.markPrice);
+          if (sym && symbols.includes(sym) && Number.isFinite(mp) && mp > 0) {
+            prices[sym] = mp;
+          }
         }
       }
     } catch {}
@@ -650,14 +691,18 @@ async function apiLivePnl() {
     return allTrades.map(t => {
       const curr = prices[t.symbol] || t.currentPrice;
       const entry = t.entryPrice;
-      if ((t.isShadow && t.isFilled === false) || t.entryFilled === false || t.isPendingLimit === true) {
+      const isShadowItem = t.isShadow === true;
+      if ((isShadowItem && t.isFilled === false) || t.entryFilled === false || t.isPendingLimit === true) {
         return {
           id: t.id || t.symbol,
           symbol: t.symbol,
           currentPrice: curr ?? null,
           unrealizedPct: 0,
+          roiPct: 0,
+          unrealizedPnlUsd: 0,
           progress: 0,
           isPendingLimit: true,
+          isShadow: isShadowItem,
         };
       }
       if (!curr || !entry) {
@@ -666,11 +711,32 @@ async function apiLivePnl() {
           symbol: t.symbol,
           currentPrice: curr ?? null,
           unrealizedPct: null,
+          roiPct: null,
+          unrealizedPnlUsd: typeof t.unrealizedPnlUsd === 'number' ? t.unrealizedPnlUsd : null,
           progress: null,
+          isShadow: isShadowItem,
         };
       }
       const dir = (t.direction === 'LONG' || t.side === 'BUY') ? 1 : -1;
       const rawPct = ((curr - entry) / entry) * 100 * dir;
+      const lev = Number(t.leverage || 1) || 1;
+      const roiPct = rawPct * lev;
+      const margin = Number(t.margin || 0);
+      let unrealizedPnlUsd = null;
+      if (
+        !isShadowItem &&
+        t.source === 'binance-real' &&
+        typeof t.unrealizedPnlUsd === 'number' &&
+        t.currentPrice > 0 &&
+        Math.abs(curr - t.currentPrice) / t.currentPrice < 0.0005
+      ) {
+        unrealizedPnlUsd = t.unrealizedPnlUsd;
+      } else if (margin > 0) {
+        unrealizedPnlUsd = parseFloat(((roiPct / 100) * margin).toFixed(2));
+      } else if (typeof t.unrealizedPnlUsd === 'number') {
+        unrealizedPnlUsd = t.unrealizedPnlUsd;
+      }
+
       const tpPct = t.targetPrice ? Math.abs((t.targetPrice - entry) / entry * 100) : (t.targetPct ?? 5);
       const slPct = t.slPrice ? Math.abs((entry - t.slPrice) / entry * 100) : (t.slPct ?? 3);
       const range = tpPct + slPct;
@@ -681,9 +747,12 @@ async function apiLivePnl() {
         symbol: t.symbol,
         currentPrice: curr,
         unrealizedPct: parseFloat(rawPct.toFixed(3)),
+        roiPct: parseFloat(roiPct.toFixed(2)),
+        unrealizedPnlUsd,
         progress: parseFloat(progress.toFixed(1)),
         tpPct,
         slPct,
+        isShadow: isShadowItem,
       };
     });
   });

@@ -2887,6 +2887,110 @@ async function run() {
     }
   });
 
+  await test('Hotfix 10/12 Dual-Bot: bảo toàn tradeId cho AI Retrainer, chặn Near-Miss spam ở Live mode & siết Near-Miss ShadowReEval (<=2h, AI +3%)', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const autoTradeH4 = require('../../src/trader/autoTrade');
+    const shH4 = require('../../src/pp369/shadowTracker');
+    const jobNew = require('../src/job');
+
+    // 1. bot-h4 resolveTradeDatasetId: bảo toàn tradeId/entryOrderId ngay cả sau khi WS fill xóa meta.orderId = null
+    const filledMeta = { orderId: null, entryOrderId: '2036960450', tradeId: 'BAN-2036960450' };
+    assert.strictEqual(autoTradeH4.resolveTradeDatasetId('BAN', filledMeta, 'real'), 'BAN-2036960450', 'Phải trả đúng tradeId gốc dù meta.orderId=null');
+    assert.strictEqual(autoTradeH4.resolveTradeDatasetId('BAN', filledMeta, 'wsSL', '9999999'), 'BAN-2036960450', 'Không được ghi đè bằng SL orderId khi đóng WS');
+    const legacyMeta = { orderId: null, entryOrderId: '123456789' };
+    assert.strictEqual(autoTradeH4.resolveTradeDatasetId('ARC', legacyMeta, 'real'), 'ARC-123456789', 'Phải fallback về entryOrderId nếu thiếu tradeId');
+
+    const h4Src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    assert.ok(!h4Src.includes("tradeId: `${sym}-${meta.orderId || 'real'}`"), 'autoTrade.js không được còn tradeId fallback sang -real khi meta.orderId=null');
+    assert.ok(!h4Src.includes("tradeId: `${sym}-${meta.orderId || fillData.orderId || 'wsSL'}`"), 'autoTrade.js không được dùng fillData.orderId làm tradeId khi đóng SL');
+
+    // 2. bot-h4 hasActiveShadowPosition: phát hiện trùng Shadow độc lập isShadowMode (chặn spam Near-Miss ở Live mode)
+    const shDup = shH4.registerShadowTrade(
+      { symbol: 'TEST_LIVE_DEDUP', signal: 'SHORT', targetLevel: 50, score: 7.0, gridWidthPct: 4.0, marketCapRank: 300 },
+      { winProbability: null, vetoCategory: 'CONFLUENCE_NEAR_MISS', reason: 'test_live_dedup' },
+      { markPrice: 49.9, tierSlPrice: 51.6, tierTpPrice: 47.0, slPct: 3.2, tpPct: 6.0, leverage: 3, margin: 9, excludeFromRetrain: true }
+    );
+    try {
+      assert.strictEqual(autoTradeH4.hasActiveShadowPosition('TEST_LIVE_DEDUP', 'SHORT'), true, 'hasActiveShadowPosition phải trả true kể cả khi không ở SHADOW_MODE');
+      assert.strictEqual(autoTradeH4.hasActiveShadowPosition('TEST_LIVE_DEDUP', 'LONG'), false, 'hasActiveShadowPosition phải phân biệt đúng chiều LONG/SHORT');
+    } finally {
+      if (shDup?.shadowId) shH4.removeShadowPosition(shDup.shadowId);
+    }
+    assert.strictEqual(autoTradeH4.hasActiveShadowPosition('TEST_LIVE_DEDUP', 'SHORT'), false, 'Sau khi gỡ Shadow phải trả false');
+    assert.ok(h4Src.includes('!hasActiveShadowPosition(sym, sig.signal)') && h4Src.includes('isNewlyCreatedShadow'), 'autoTrade.js phải dùng hasActiveShadowPosition & chống log trùng Near-Miss');
+
+    // 3. Siết ShadowReEval cho CONFLUENCE_NEAR_MISS (<= 2h, quá 2h -> NEAR_MISS_TOO_OLD; AI Veto thường vẫn cho qua) trên CẢ 2 bot
+    const baseNow = Date.now();
+    const nearShadowBase = {
+      symbol: 'FLOCK', signal: 'SHORT', direction: 'SHORT', status: 'PENDING_LIMIT',
+      entryPrice: 0.0242, tierSlPrice: 0.0250, slPrice: 0.0250, tierTpPrice: 0.0223, tpPrice: 0.0223,
+      vetoCategory: 'CONFLUENCE_NEAR_MISS', vetoReason: 'CONFLUENCE_NEAR_MISS: Score 7.0đ / 8đ',
+      entryTimestamp: baseNow, openedAtMs: baseNow,
+    };
+    const normalVetoShadow = {
+      ...nearShadowBase,
+      vetoCategory: 'H1_EXTREME_STORM', vetoReason: 'GATEKEEPER_VETO: H1_EXTREME_STORM_PUMP_DUMP',
+    };
+
+    for (const [label, fn] of [['bot-h4', autoTradeH4.isShadowEligibleForReeval], ['bot-new', jobNew.isShadowEligibleForReeval]]) {
+      const ok90m = fn(nearShadowBase, 0.0241, baseNow + 90 * 60_000);
+      assert.strictEqual(ok90m.eligible, true, `${label}: Near-Miss tuổi 90p (<=2h) phải hợp lệ, thực tế=${JSON.stringify(ok90m)}`);
+      assert.strictEqual(ok90m.isNearMiss, true, `${label}: phải gắn cờ isNearMiss=true`);
+
+      const old245m = fn(nearShadowBase, 0.0241, baseNow + 245 * 60_000);
+      assert.strictEqual(old245m.eligible, false, `${label}: Near-Miss tuổi 245p (>2h, case FLOCK) phải bị loại`);
+      assert.strictEqual(old245m.reason, 'NEAR_MISS_TOO_OLD', `${label}: lý do loại phải là NEAR_MISS_TOO_OLD`);
+
+      const veto245m = fn(normalVetoShadow, 0.0241, baseNow + 245 * 60_000);
+      assert.strictEqual(veto245m.eligible, true, `${label}: AI Veto thường tuổi 245p vẫn phải đủ điều kiện ShadowReEval`);
+      assert.strictEqual(veto245m.isNearMiss, false, `${label}: AI Veto thường phải có isNearMiss=false`);
+    }
+
+    // 4. Xác minh wiring siết AI WinProb +3% cho Near-Miss trên cả 2 bot
+    const newJobSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'job.js'), 'utf8');
+    const newSigSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'signalEngine.js'), 'utf8');
+    assert.ok(h4Src.includes('SHADOW_REEVAL_NEAR_MISS_WINPROB_DELTA_PCT') && h4Src.includes('failsTightenedWp'), 'bot-h4 phải siết +3% AI WinProb cho CONFLUENCE_NEAR_MISS');
+    assert.ok(newJobSrc.includes('extraWinProbDeltaPct: elig.isNearMiss ? SHADOW_REEVAL_NEAR_MISS_WINPROB_DELTA_PCT : 0'), 'bot-new job.js phải truyền extraWinProbDeltaPct +3% cho CONFLUENCE_NEAR_MISS');
+    assert.ok(newSigSrc.includes('options?.extraWinProbDeltaPct'), 'bot-new signalEngine.js phải áp dụng options.extraWinProbDeltaPct vào ngưỡng AI');
+  });
+
+  await test('Hotfix 10/12 Dashboard & Ghost Trade: dọn lệnh ma BANANAS31 (Algo MARKET close, checkTrailingSL last-pos, apiTrades filter) + WS ?token= & RAM live PnL fallback', async () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const h4AutoSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    const h4DashSrvSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'dashboard', 'server.js'), 'utf8');
+    const h4DashHtmlSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'dashboard', 'index.html'), 'utf8');
+    const newDashHtmlSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'dashboard', 'index.html'), 'utf8');
+
+    // 1. onOrderFill phải nhận diện lệnh con MARKET (reduceOnly && closePosition) sinh ra từ Algo SL/TP & chặn race justClosedByBot
+    assert.ok(h4AutoSrc.includes('if (justClosedByBot.has(sym)) return;'), 'onOrderFill phải chặn race khi bot tự đóng Market');
+    assert.ok(h4AutoSrc.includes('if (!isTpMatch && !isSlMatch && fillData.reduceOnly && fillData.closePosition)'), 'onOrderFill phải bắt lệnh con MARKET reduceOnly+closePosition từ Algo SL/TP');
+
+    // 2. checkTrailingSL không được return sớm khi activeSymbols rỗng nếu vẫn còn lastActivePositions hoặc filled metadata mồ côi
+    assert.ok(h4AutoSrc.includes('lastActivePositions.size === 0') && h4AutoSrc.includes('filledMetaEntries.length === 0'), 'checkTrailingSL phải chạy đối chiếu đóng lệnh cuối cùng dù activeSymbols rỗng');
+    assert.ok(h4AutoSrc.includes('[OrphanReconcile]'), 'checkTrailingSL phải tự dọn và đối chiếu metadata filled mồ côi trong active_trades.json');
+
+    // 3. Dashboard server.js: không bơm ghost active_trades.json khi Binance REST đã đồng bộ & ưu tiên RAM getMarkPrice cho apiLivePnl
+    assert.ok(h4DashSrvSrc.includes('if (isFilledMeta && binancePosSynced && !isJustCreated) continue;'), 'apiTrades phải loại bỏ lệnh ma trong active_trades.json khi Binance REST xác nhận không còn vị thế');
+    assert.ok(h4DashSrvSrc.includes("streamMod.getMarkPrice(sym, 60_000)"), 'apiLivePnl phải ưu tiên giá RAM WebSocket getMarkPrice trước khi fallback premiumIndex');
+    assert.ok(h4DashSrvSrc.includes('unrealizedPnlUsd') && h4DashSrvSrc.includes('roiPct'), 'apiLivePnl phải trả thêm roiPct và unrealizedPnlUsd');
+    assert.ok(!h4DashSrvSrc.includes("_cache.get('account-summary')"), 'server.js không được đọc nhầm cache key account-summary thay vì account');
+
+    // 4. Dashboard frontend cả 2 bot phải gắn ?token= vào WebSocket URL & bot-h4 có fallback giá/PnL từ /api/trades
+    assert.ok(h4DashHtmlSrc.includes('new WebSocket(`${proto}//${location.host}${qs}`)'), 'bot-h4 index.html wsConnect phải truyền ?token= khi có DASHBOARD_AUTH_TOKEN');
+    assert.ok(newDashHtmlSrc.includes('new WebSocket(`${proto}//${location.host}${qs}`)'), 'bot-new index.html wsConnect phải truyền ?token= khi có DASHBOARD_AUTH_TOKEN');
+    assert.ok(h4DashHtmlSrc.includes('const curr = lv.currentPrice ?? t.currentPrice ?? null;'), 'bot-h4 renderActiveTrades phải fallback sang t.currentPrice khi /api/live-pnl thiếu');
+
+    // 5. Xác minh inline <script> của cả 2 dashboard index.html parse hợp lệ bằng new Function
+    for (const [name, html] of [['bot-h4', h4DashHtmlSrc], ['bot-new', newDashHtmlSrc]]) {
+      const m = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(m && m[1], `${name} index.html phải có thẻ <script>`);
+      new Function(m[1]);
+    }
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

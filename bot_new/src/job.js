@@ -1248,7 +1248,9 @@ if (typeof _jobPruneTimer.unref === 'function') _jobPruneTimer.unref();
 
 // ─── LUỒNG TÁI ĐÁNH GIÁ SHADOW MỖI 30 PHÚT (PHƯƠNG ÁN B - ĐỒNG BỘ BOT-H4) ─────
 const SHADOW_REEVAL_MIN_AGE_MS = parseInt(process.env.SHADOW_REEVAL_MIN_AGE_MS || String(15 * 60_000), 10); // Tối thiểu sống sót 15 phút
-const SHADOW_REEVAL_MAX_AGE_MS = parseInt(process.env.SHADOW_REEVAL_MAX_AGE_MS || '0', 10); // 0 = không giới hạn tuổi tối đa
+const SHADOW_REEVAL_MAX_AGE_MS = parseInt(process.env.SHADOW_REEVAL_MAX_AGE_MS || '0', 10); // 0 = không giới hạn tuổi tối đa cho AI Veto
+const SHADOW_REEVAL_NEAR_MISS_MAX_AGE_MS = parseInt(process.env.SHADOW_REEVAL_NEAR_MISS_MAX_AGE_MS || String(2 * 3600_000), 10); // Trần 2 giờ cho CONFLUENCE_NEAR_MISS
+const SHADOW_REEVAL_NEAR_MISS_WINPROB_DELTA_PCT = Math.max(0, parseFloat(process.env.SHADOW_REEVAL_NEAR_MISS_WINPROB_DELTA_PCT || '3.0')); // Siết +3% AI WinProb cho CONFLUENCE_NEAR_MISS
 const SHADOW_REEVAL_MAX_TP_PROGRESS = parseFloat(process.env.SHADOW_REEVAL_MAX_TP_PROGRESS || '0.30');
 const SHADOW_REEVAL_MAX_SL_ADVERSE = parseFloat(process.env.SHADOW_REEVAL_MAX_SL_ADVERSE || '0.40');
 const SHADOW_REEVAL_MAX_HIST_TP_MFE = parseFloat(process.env.SHADOW_REEVAL_MAX_HIST_TP_MFE || '0.35');
@@ -1291,6 +1293,10 @@ function isShadowEligibleForReeval(sh, markPrice, nowMs = Date.now()) {
   const ageMs = nowMs - openedMs;
   if (ageMs < SHADOW_REEVAL_MIN_AGE_MS) {
     return { eligible: false, reason: 'TOO_YOUNG', ageMinutes: Math.round(ageMs / 60_000) };
+  }
+  const isNearMissShadow = sh.vetoCategory === 'CONFLUENCE_NEAR_MISS' || /^CONFLUENCE_NEAR_MISS/i.test(String(sh.vetoReason || ''));
+  if (isNearMissShadow && SHADOW_REEVAL_NEAR_MISS_MAX_AGE_MS > 0 && ageMs > SHADOW_REEVAL_NEAR_MISS_MAX_AGE_MS) {
+    return { eligible: false, reason: 'NEAR_MISS_TOO_OLD', ageMinutes: Math.round(ageMs / 60_000) };
   }
   if (SHADOW_REEVAL_MAX_AGE_MS > 0 && ageMs > SHADOW_REEVAL_MAX_AGE_MS) {
     return { eligible: false, reason: 'TOO_OLD', ageMinutes: Math.round(ageMs / 60_000) };
@@ -1350,6 +1356,7 @@ function isShadowEligibleForReeval(sh, markPrice, nowMs = Date.now()) {
     direction,
     origEntry,
     limitEntry,
+    isNearMiss: isNearMissShadow,
     ageMinutes: Math.round(ageMs / 60_000),
     progressToTpPct: +(progressToTp * 100).toFixed(1),
     adverseToSlPct: +(adverseToSl * 100).toFixed(1),
@@ -1531,6 +1538,7 @@ async function runShadowReevaluation() {
         const trade = await generateQuantitativeTrade(candidate, marketCtx, {
           isReeval: true,
           overrideEntryPrice: elig.limitEntry,
+          extraWinProbDeltaPct: elig.isNearMiss ? SHADOW_REEVAL_NEAR_MISS_WINPROB_DELTA_PCT : 0,
         });
         if (!trade) {
           await new Promise(r => setTimeout(r, 600));

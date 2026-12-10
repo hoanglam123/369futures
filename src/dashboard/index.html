@@ -412,8 +412,24 @@ function renderActiveTrades(active, pnlMap, tb) {
   tb.innerHTML = active.map(t => {
     const lv = pnlMap[t.id] || pnlMap[t.symbol] || {};
     const isPending = t.entryFilled === false || t.isPendingLimit === true || lv.isPendingLimit === true;
-    const unrealized = isPending ? 0 : lv.unrealizedPct;
-    const progress = isPending ? 0 : (lv.progress ?? 50);
+    const curr = lv.currentPrice ?? t.currentPrice ?? null;
+    const dirSign = (t.direction === 'LONG' || t.side === 'BUY') ? 1 : -1;
+    let unrealized = isPending ? 0 : lv.unrealizedPct;
+    if (!isPending && unrealized == null && curr > 0 && t.entryPrice > 0) {
+      unrealized = ((curr - t.entryPrice) / t.entryPrice) * 100 * dirSign;
+    }
+    const pnlUsd = isPending ? 0 : (lv.unrealizedPnlUsd != null ? lv.unrealizedPnlUsd : (typeof t.unrealizedPnlUsd === 'number' ? t.unrealizedPnlUsd : null));
+    let progress = isPending ? 0 : lv.progress;
+    if (!isPending && progress == null) {
+      if (unrealized != null && t.entryPrice > 0) {
+        const tpPct = t.targetPrice ? Math.abs((t.targetPrice - t.entryPrice) / t.entryPrice * 100) : 5;
+        const slPct = t.slPrice ? Math.abs((t.entryPrice - t.slPrice) / t.entryPrice * 100) : 3;
+        const range = tpPct + slPct;
+        progress = range > 0 ? Math.max(0, Math.min(100, ((unrealized + slPct) / range) * 100)) : 50;
+      } else {
+        progress = 50;
+      }
+    }
     const lev = t.leverage ? `×${t.leverage}` : '—';
     const status = !isPending ? '<span style="color:var(--green)">● Filled</span>' : '<span style="color:var(--yellow)">⏳ Chờ Limit</span>';
     const pendingBadge = isPending
@@ -426,9 +442,12 @@ function renderActiveTrades(active, pnlMap, tb) {
     const pbar = `<div class="pbar-wrap"><div class="pbar" data-pbar="${t.id}" style="width:${progress}%;background:${pbarColor}"></div></div><div class="pbar-labels"><span class="neg">SL</span><span class="pos">TP</span></div>`;
     const confBadge = t.confluenceScore != null ? ` <span style="font-size:9px;font-weight:700;padding:1px 5px;border-radius:4px;background:rgba(240,136,62,.12);color:var(--orange);border:1px solid rgba(240,136,62,.25)">${t.confluenceScore}đ</span>` : '';
     const slShield = t.slMovedToBreakeven ? ' <span title="SL đã dời về BE / Trailing">🛡</span>' : '';
+    const pnlText = unrealized != null
+      ? (pnlUsd != null ? `${fmt(unrealized,2)} <span style="font-size:10px;opacity:.85">(${fmtUsd(pnlUsd)})</span>` : fmt(unrealized,2))
+      : '—';
     const pnlCell = isPending
       ? `<td data-pnl="${t.id}" data-pending="1" style="color:var(--muted);font-size:11px">0.00% <span style="font-size:10px">(Chờ Limit)</span></td>`
-      : `<td data-pnl="${t.id}" class="${clr(unrealized)}" style="font-weight:600">${unrealized != null ? fmt(unrealized,2) : '—'}</td>`;
+      : `<td data-pnl="${t.id}" class="${clr(unrealized)}" style="font-weight:600">${pnlText}</td>`;
     let liqCell = '—';
     if (!isPending && t.entryPrice && t.leverage) {
       const liqPrice = t.direction === 'LONG' ? t.entryPrice * (1 - 1/t.leverage + 0.005) : t.entryPrice * (1 + 1/t.leverage - 0.005);
@@ -442,7 +461,7 @@ function renderActiveTrades(active, pnlMap, tb) {
       <td>${sideBadge(t.direction)}</td>
       <td>${lev}</td>
       <td>${fmtP(t.entryPrice)}</td>
-      <td data-price="${t.id}">${lv.currentPrice ? fmtP(lv.currentPrice) : '<span style="color:var(--muted)">—</span>'}</td>
+      <td data-price="${t.id}">${curr ? fmtP(curr) : '<span style="color:var(--muted)">—</span>'}</td>
       ${pnlCell}
       <td style="min-width:95px">${pbar}</td>
       <td class="pos">${t.targetPrice != null ? fmtP(t.targetPrice) : '—'}</td>
@@ -513,9 +532,23 @@ function renderShadowTrades(shadows, pnlMap) {
   tb.innerHTML = shadows.map(s => {
     const lv = pnlMap[s.id] || pnlMap[s.symbol] || {};
     const isPending = s.isFilled === false || s.shadowStatus === 'PENDING_LIMIT' || lv.isPendingLimit === true;
-    const curr = lv.currentPrice || s.currentPrice;
-    const unrealized = isPending ? 0 : (lv.unrealizedPct != null ? lv.unrealizedPct : null);
-    const progress = isPending ? 0 : (lv.progress ?? 50);
+    const curr = lv.currentPrice ?? s.currentPrice ?? null;
+    const sDirSign = (s.direction === 'LONG' || s.side === 'BUY') ? 1 : -1;
+    let unrealized = isPending ? 0 : (lv.unrealizedPct != null ? lv.unrealizedPct : null);
+    if (!isPending && unrealized == null && curr > 0 && s.entryPrice > 0) {
+      unrealized = ((curr - s.entryPrice) / s.entryPrice) * 100 * sDirSign;
+    }
+    let progress = isPending ? 0 : lv.progress;
+    if (!isPending && progress == null) {
+      if (unrealized != null && s.entryPrice > 0) {
+        const tpPct = s.targetPrice ? Math.abs((s.targetPrice - s.entryPrice) / s.entryPrice * 100) : 5;
+        const slPct = s.slPrice ? Math.abs((s.entryPrice - s.slPrice) / s.entryPrice * 100) : 3;
+        const range = tpPct + slPct;
+        progress = range > 0 ? Math.max(0, Math.min(100, ((unrealized + slPct) / range) * 100)) : 50;
+      } else {
+        progress = 50;
+      }
+    }
     const pbarColor = isPending ? '#8b949e' : (unrealized == null ? '#58a6ff' : unrealized >= 0 ? '#3fb950' : '#f85149');
     const pbar = `<div class="pbar-wrap"><div class="pbar" data-pbar="${s.id}" style="width:${progress}%;background:${pbarColor}"></div></div>`;
     const veto = s.vetoCategory ? ` <span style="font-size:10px;color:var(--muted)">[${esc(s.vetoCategory)}]</span>` : '';
@@ -704,7 +737,8 @@ function wsSetDot(state) {
 function wsConnect() {
   clearTimeout(_wsReconnTimer);
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  _ws = new WebSocket(`${proto}//${location.host}`);
+  const qs = _authToken ? `?token=${encodeURIComponent(_authToken)}` : '';
+  _ws = new WebSocket(`${proto}//${location.host}${qs}`);
   _ws.onopen = () => wsSetDot('ok');
   _ws.onmessage = (evt) => {
     let msg;
@@ -723,7 +757,11 @@ function wsConnect() {
         }
         const pnlEl = document.querySelector(`[data-pnl="${item.id}"]`);
         if (pnlEl && !pnlEl.dataset.pending && !item.isPendingLimit && item.unrealizedPct != null) {
-          pnlEl.textContent = fmt(item.unrealizedPct, 2);
+          if (!item.isShadow && item.unrealizedPnlUsd != null) {
+            pnlEl.innerHTML = `${fmt(item.unrealizedPct, 2)} <span style="font-size:10px;opacity:.85">(${fmtUsd(item.unrealizedPnlUsd)})</span>`;
+          } else {
+            pnlEl.textContent = fmt(item.unrealizedPct, 2);
+          }
           pnlEl.className = item.unrealizedPct >= 0 ? 'pos' : 'neg';
           pnlEl.style.fontWeight = '600';
         }

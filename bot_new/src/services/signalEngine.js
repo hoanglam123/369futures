@@ -491,14 +491,21 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
     scoreReasons: setup.reasons || []
   }, marketContext);
 
-  // Siết thêm ngưỡng AI WinProb (+6%) cho chiều ngược sóng hồi ở pha RECLAIM_EARLY tại Mốc To BTC
-  if (gateResult.isApproved && majorPolicy?.winProbDeltaPct > 0) {
+  // Siết thêm ngưỡng AI WinProb (+6% chiều ngược Mốc To BTC và/hoặc +3% khi đẩy từ CONFLUENCE_NEAR_MISS)
+  const extraNearMissWpDelta = (typeof options?.extraWinProbDeltaPct === 'number' && options.extraWinProbDeltaPct > 0)
+    ? options.extraWinProbDeltaPct
+    : 0;
+  const totalExtraWpDelta = (majorPolicy?.winProbDeltaPct || 0) + extraNearMissWpDelta;
+  if (gateResult.isApproved && totalExtraWpDelta > 0) {
     const baseThPct = typeof gateResult.approvalThresholdPct === 'number' ? gateResult.approvalThresholdPct : 48.0;
-    const tightenedThPct = baseThPct + majorPolicy.winProbDeltaPct;
+    const tightenedThPct = baseThPct + totalExtraWpDelta;
     const actualWpPct = parseFloat(((gateResult.winProbability || 0) * 100).toFixed(1));
     if (actualWpPct < tightenedThPct) {
       gateResult.isApproved = false;
-      gateResult.reason = `[BTC Mốc To Siết Ngược Sóng] WinProb ${actualWpPct.toFixed(1)}% < ${tightenedThPct.toFixed(1)}% (${majorPolicy.reason})`;
+      const tag = extraNearMissWpDelta > 0 && !(majorPolicy?.winProbDeltaPct > 0)
+        ? 'ShadowReEval Near-Miss Siết +3%'
+        : (extraNearMissWpDelta > 0 ? 'BTC Mốc To + Near-Miss Siết' : 'BTC Mốc To Siết Ngược Sóng');
+      gateResult.reason = `[${tag}] WinProb ${actualWpPct.toFixed(1)}% < ${tightenedThPct.toFixed(1)}%${majorPolicy?.reason ? ` (${majorPolicy.reason})` : ''}`;
     }
   }
 

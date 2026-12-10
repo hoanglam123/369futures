@@ -935,7 +935,8 @@ function wsSetDot(state) {
 function wsConnect() {
   clearTimeout(_wsReconnTimer);
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  _ws = new WebSocket(`${proto}//${location.host}`);
+  const qs = _authToken ? `?token=${encodeURIComponent(_authToken)}` : '';
+  _ws = new WebSocket(`${proto}//${location.host}${qs}`);
   _ws.onopen = () => wsSetDot('ok');
   _ws.onmessage = (evt) => {
     let msg;
