@@ -192,16 +192,23 @@ function getSymbolStepSizeSync(symbol) {
   return _stepSizesCache[symUsdt] || null;
 }
 
+function _getDefaultMinNotional(symUsdt) {
+  if (symUsdt === 'BTCUSDT') return 100;
+  if (symUsdt === 'ETHUSDT') return 20;
+  return parseFloat(process.env.MIN_NOTIONAL_USDT || '5') || 5;
+}
+
 function getSymbolTradeLimitsSync(symbol) {
   const symUsdt = symbol.toUpperCase().endsWith('USDT') ? symbol.toUpperCase() : `${symbol.toUpperCase()}USDT`;
   if (!_stepSizesCache[symUsdt] && !_minNotionalsCache[symUsdt]) {
     _loadFiltersFromDiskSync();
   }
+  const stepSize = _stepSizesCache[symUsdt] || null;
   return {
-    stepSize: _stepSizesCache[symUsdt] || null,
+    stepSize,
     tickSize: _tickSizesCache[symUsdt] || null,
-    minQty: _minQtysCache[symUsdt] || null,
-    minNotional: _minNotionalsCache[symUsdt] || null,
+    minQty: _minQtysCache[symUsdt] || stepSize || null,
+    minNotional: _minNotionalsCache[symUsdt] || _getDefaultMinNotional(symUsdt),
   };
 }
 
@@ -213,13 +220,19 @@ async function loadStepSizes(forceRefresh = false) {
       const isFresh = (Date.now() - stat.mtimeMs) < 12 * 3600 * 1000; // Tươi mới trong 12h
       const content = fs.readFileSync(FILE_PATH, 'utf8');
       const data = JSON.parse(content);
-      if (isFresh && data.stepSizes && data.tickSizes && Object.keys(data.stepSizes).length > 100) {
+      const hasMinFilters = data.minQtys && data.minNotionals
+        && Object.keys(data.minQtys).length > 100
+        && Object.keys(data.minNotionals).length > 100;
+      if (isFresh && hasMinFilters && data.stepSizes && data.tickSizes && Object.keys(data.stepSizes).length > 100) {
         _stepSizesCache = data.stepSizes;
         _tickSizesCache = data.tickSizes;
         _minQtysCache = data.minQtys || {};
         _minNotionalsCache = data.minNotionals || {};
-        log.system(`[Binance] Loaded step and tick sizes from existing file: ${Object.keys(data.stepSizes).length} symbols`);
+        log.system(`[Binance] Loaded step/tick/minNotional sizes from existing file: ${Object.keys(data.stepSizes).length} symbols`);
         return;
+      }
+      if (!hasMinFilters) {
+        log.system('[Binance] File step_sizes.json thiếu minQtys/minNotionals — đang tải lại từ Binance exchangeInfo...');
       }
     } catch (err) {
       log.warn(`[Binance] Lỗi đọc file step_sizes.json cũ: ${err.message}. Tiến hành tải mới.`);
@@ -348,24 +361,214 @@ function _getStepSizeCached(symbol) {
 }
 
 function calcQuantity(symbol, notional, price) {
-  if (!price || price <= 0) return { qty: 0, stepSize: 0.001 };
+  if (!price || price <= 0) return { qty: 0, stepSize: 0.001, reason: 'INVALID_PRICE' };
   const symUsdt = symbol.toUpperCase().endsWith('USDT') ? symbol.toUpperCase() : `${symbol.toUpperCase()}USDT`;
   const stepSize = _getStepSizeCached(symbol);
   const raw = notional / price;
-  const qty = Math.floor(raw / stepSize) * stepSize;
-  const dec = Math.max(0, Math.round(-Math.log10(stepSize)));
+  const qty = Math.floor(raw / stepSize + 1e-12) * stepSize;
+  const dec = stepSize < 1 ? Math.max(0, Math.round(-Math.log10(stepSize))) : 0;
   const finalQty = parseFloat(qty.toFixed(dec));
 
-  // Kiểm tra minQty và minNotional nếu có trong cache exchangeInfo
-  const minQty = _minQtysCache[symUsdt] || 0;
-  const minNotional = _minNotionalsCache[symUsdt] || 0;
-  if (minQty > 0 && finalQty < minQty) {
-    return { qty: 0, stepSize, reason: `BELOW_MIN_QTY (${finalQty} < ${minQty})` };
+  // Kiểm tra minQty và minNotional (ưu tiên exchangeInfo cache, fallback theo chuẩn Binance Futures)
+  const minQty = Math.max(_minQtysCache[symUsdt] || 0, stepSize);
+  const minNotional = _minNotionalsCache[symUsdt] || _getDefaultMinNotional(symUsdt);
+  if (finalQty < minQty) {
+    return { qty: 0, stepSize, reason: `BELOW_MIN_QTY (${finalQty} < ${minQty}, notional=$${Number(notional || 0).toFixed(2)})` };
   }
-  if (minNotional > 0 && finalQty * price < minNotional) {
-    return { qty: 0, stepSize, reason: `BELOW_MIN_NOTIONAL (${(finalQty * price).toFixed(2)} < ${minNotional})` };
+  if (minNotional > 0 && finalQty * price < minNotional - 1e-8) {
+    return { qty: 0, stepSize, reason: `BELOW_MIN_NOTIONAL ($${(finalQty * price).toFixed(2)} < $${minNotional})` };
   }
   return { qty: finalQty, stepSize };
+}
+
+/**
+ * Tính toán khối lượng (qty), đòn bẩy (leverage) và ký quỹ (margin) hợp lệ trên Binance Futures.
+ * Đồng bộ an toàn với bot-new: khi notional < minQty*price hoặc < MIN_NOTIONAL (VD BTCUSDT >= $100 & 0.001 BTC),
+ * ưu tiên nâng đòn bẩy trong giới hạn chống cháy trước SL (liqSafeCap), sau đó mới bù nhẹ margin nếu số dư đủ.
+ */
+function resolveOrderSizing({
+  symbol,
+  entryPrice,
+  margin,
+  leverage,
+  availableBalance = null,
+  slPct = null,
+  maxExchangeLeverage = null,
+  allowBump = true,
+  maxRiskLossUSD = null,
+  limitsOverride = null,
+}) {
+  const symBase = String(symbol || '').toUpperCase().replace(/USDT$/, '');
+  const symUsdt = `${symBase}USDT`;
+  const price = parseFloat(entryPrice);
+  if (!price || price <= 0 || !Number.isFinite(price)) {
+    return { ok: false, qty: 0, reason: 'INVALID_PRICE', error: `Giá vào lệnh không hợp lệ cho ${symBase}` };
+  }
+
+  if (!limitsOverride && !_stepSizesCache[symUsdt] && !_minNotionalsCache[symUsdt]) {
+    _loadFiltersFromDiskSync();
+  }
+
+  const stepSize = (limitsOverride?.stepSize > 0 ? limitsOverride.stepSize : null) || _getStepSizeCached(symBase) || 0.001;
+  const dec = stepSize < 1 ? Math.max(0, Math.round(-Math.log10(stepSize))) : 0;
+  const minQty = Math.max(
+    (limitsOverride?.minQty > 0 ? limitsOverride.minQty : 0) || _minQtysCache[symUsdt] || 0,
+    stepSize
+  );
+  const minNotional = (limitsOverride?.minNotional > 0 ? limitsOverride.minNotional : 0)
+    || _minNotionalsCache[symUsdt]
+    || _getDefaultMinNotional(symUsdt);
+
+  // Tính chính xác khối lượng tối thiểu hợp lệ trên sàn tại mức giá entryPrice (thỏa đồng thời minQty & minNotional)
+  let minValidQty = minQty;
+  if (minNotional > 0 && minValidQty * price < minNotional - 1e-8) {
+    const stepsNeeded = Math.ceil((minNotional / price) / stepSize - 1e-12);
+    minValidQty = parseFloat((Math.max(1, stepsNeeded) * stepSize).toFixed(dec));
+  }
+  while (minNotional > 0 && parseFloat((minValidQty * price).toFixed(8)) < minNotional) {
+    minValidQty = parseFloat((minValidQty + stepSize).toFixed(dec));
+  }
+  const minRequiredNotional = minValidQty * price;
+
+  const origMargin = Math.max(0, parseFloat(margin) || 0);
+  const origLev = Math.max(1, Math.floor(parseFloat(leverage) || 1));
+  const hasAvail = typeof availableBalance === 'number' && Number.isFinite(availableBalance) && availableBalance >= 0;
+  const availCap = hasAvail ? availableBalance * 0.95 : null;
+
+  let effMargin = availCap !== null ? Math.min(origMargin, availCap) : origMargin;
+  let effLev = origLev;
+  let bumpedLeverage = false;
+  let bumpedMargin = false;
+
+  if (effMargin <= 0) {
+    return {
+      ok: false,
+      qty: 0,
+      stepSize,
+      leverage: effLev,
+      margin: 0,
+      minValidQty,
+      minRequiredNotional: parseFloat(minRequiredNotional.toFixed(2)),
+      reason: 'INVALID_MARGIN',
+      error: `Ký quỹ không hợp lệ cho ${symBase} ($${effMargin.toFixed(2)})`,
+    };
+  }
+
+  let notional = effMargin * effLev;
+  let qty = parseFloat((Math.floor((notional / price) / stepSize + 1e-12) * stepSize).toFixed(dec));
+  const isInitialValid = qty >= minValidQty && (qty * price) >= minNotional - 1e-8;
+
+  if (!isInitialValid) {
+    if (!allowBump) {
+      return {
+        ok: false,
+        qty: 0,
+        stepSize,
+        leverage: effLev,
+        margin: parseFloat(effMargin.toFixed(2)),
+        minValidQty,
+        minRequiredNotional: parseFloat(minRequiredNotional.toFixed(2)),
+        reason: 'BELOW_MIN_NOTIONAL',
+        error: `Notional $${notional.toFixed(2)} nhỏ hơn mức tối thiểu của ${symBase} (${minValidQty} ${symBase} ≈ $${minRequiredNotional.toFixed(2)}, MIN_NOTIONAL=$${minNotional})`,
+      };
+    }
+
+    // Trần đòn bẩy an toàn: KHÔNG BAO GIỜ thanh lý trước SL: 1 / (1.5 * slPct + 1% MMR)
+    const hardCapLev = (symBase === 'BTC' || symBase === 'ETH') ? 25 : 15;
+    const liqSafeCap = (typeof slPct === 'number' && Number.isFinite(slPct) && slPct > 0)
+      ? Math.max(1, Math.floor(1.0 / (1.5 * (slPct / 100) + 0.01)))
+      : hardCapLev;
+    const exchCap = (typeof maxExchangeLeverage === 'number' && maxExchangeLeverage > 0)
+      ? Math.floor(maxExchangeLeverage)
+      : hardCapLev;
+    const maxSafeBumpLev = Math.max(1, Math.min(hardCapLev, liqSafeCap, exchCap));
+
+    const neededLev = Math.ceil(minRequiredNotional / Math.max(effMargin, 0.01));
+    if (neededLev <= maxSafeBumpLev) {
+      if (neededLev > effLev) {
+        effLev = neededLev;
+        bumpedLeverage = true;
+      }
+      qty = minValidQty;
+      notional = qty * price;
+    } else {
+      if (maxSafeBumpLev > effLev) {
+        effLev = maxSafeBumpLev;
+        bumpedLeverage = true;
+      }
+      const neededMargin = Math.ceil((minRequiredNotional / effLev) * 100) / 100;
+      if (availCap !== null && neededMargin > availCap) {
+        return {
+          ok: false,
+          qty: 0,
+          stepSize,
+          leverage: effLev,
+          margin: parseFloat(effMargin.toFixed(2)),
+          minValidQty,
+          minRequiredNotional: parseFloat(minRequiredNotional.toFixed(2)),
+          reason: 'INSUFFICIENT_BALANCE_FOR_MIN_ORDER',
+          error: `Không đủ số dư cho lệnh tối thiểu ${symBase} (${minValidQty} ${symBase} ≈ $${minRequiredNotional.toFixed(2)} Notional): cần ký quỹ tối thiểu $${neededMargin.toFixed(2)} ở đòn bẩy an toàn ${effLev}x (khả dụng $${availableBalance.toFixed(2)})`,
+        };
+      }
+      effMargin = neededMargin;
+      bumpedMargin = effMargin > origMargin + 0.005;
+      qty = minValidQty;
+      notional = qty * price;
+    }
+  }
+
+  const actualNotional = qty * price;
+  const finalMargin = parseFloat((actualNotional / effLev).toFixed(2));
+  const estSlLossUSD = (typeof slPct === 'number' && Number.isFinite(slPct) && slPct > 0)
+    ? parseFloat((actualNotional * (slPct / 100)).toFixed(2))
+    : null;
+
+  if (availCap !== null && finalMargin > availCap * 1.02) {
+    return {
+      ok: false,
+      qty: 0,
+      stepSize,
+      leverage: effLev,
+      margin: finalMargin,
+      minValidQty,
+      minRequiredNotional: parseFloat(minRequiredNotional.toFixed(2)),
+      reason: 'INSUFFICIENT_BALANCE',
+      error: `Ký quỹ yêu cầu sau làm tròn ($${finalMargin.toFixed(2)}) vượt quá số dư khả dụng ($${availableBalance.toFixed(2)}) cho ${symBase}`,
+    };
+  }
+
+  // Bảo vệ rủi ro cho AutoTrade tự động: nếu lệnh tối thiểu sau khi bump có lỗ SL vượt trần cho phép thì từ chối an toàn
+  if ((bumpedLeverage || bumpedMargin)
+    && typeof maxRiskLossUSD === 'number' && maxRiskLossUSD > 0
+    && estSlLossUSD !== null && estSlLossUSD > maxRiskLossUSD) {
+    return {
+      ok: false,
+      qty: 0,
+      stepSize,
+      leverage: effLev,
+      margin: finalMargin,
+      notional: parseFloat(actualNotional.toFixed(2)),
+      minValidQty,
+      minRequiredNotional: parseFloat(minRequiredNotional.toFixed(2)),
+      estSlLossUSD,
+      reason: 'BUMP_EXCEEDS_RISK_CAP',
+      error: `Lệnh tối thiểu ${symBase} (${qty} ${symBase} ≈ $${actualNotional.toFixed(2)}) có rủi ro SL ước tính $${estSlLossUSD.toFixed(2)} vượt trần rủi ro tự động $${maxRiskLossUSD.toFixed(2)} (SL ${slPct.toFixed(2)}%)`,
+    };
+  }
+
+  return {
+    ok: true,
+    qty,
+    stepSize,
+    leverage: effLev,
+    margin: finalMargin,
+    notional: parseFloat(actualNotional.toFixed(2)),
+    minValidQty,
+    minRequiredNotional: parseFloat(minRequiredNotional.toFixed(2)),
+    bumpedLeverage,
+    bumpedMargin,
+    estSlLossUSD,
+  };
 }
 
 // ─── Public client factory ────────────────────────────────────────────────────
@@ -688,6 +891,7 @@ function createClient(apiKey, secret) {
     },
 
     calcQuantity,
+    resolveOrderSizing,
   };
 }
 
@@ -696,6 +900,7 @@ module.exports = {
   loadStepSizes,
   loadLeverageBrackets,
   calcQuantity,
+  resolveOrderSizing,
   syncTimeOffset,
   getSymbolTickSizeSync,
   getSymbolStepSizeSync,

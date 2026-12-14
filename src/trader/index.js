@@ -17,6 +17,7 @@ module.exports = {
   loadStepSizes: binance.loadStepSizes,
   loadLeverageBrackets: binance.loadLeverageBrackets,
   calcQuantity: binance.calcQuantity,
+  resolveOrderSizing: binance.resolveOrderSizing,
   syncTimeOffset: binance.syncTimeOffset,
   getSymbolTickSizeSync: binance.getSymbolTickSizeSync,
   getSymbolStepSizeSync: binance.getSymbolStepSizeSync,

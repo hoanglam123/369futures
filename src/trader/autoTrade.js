@@ -13,7 +13,7 @@
 const path = require('path');
 const fs = require('fs');
 const axios = require('axios');
-const { createClient, loadStepSizes, loadLeverageBrackets, calcQuantity, getSymbolTickSizeSync, getSymbolTradeLimitsSync } = require('./binance');
+const { createClient, loadStepSizes, loadLeverageBrackets, calcQuantity, resolveOrderSizing, getSymbolTickSizeSync, getSymbolTradeLimitsSync } = require('./binance');
 const btcWaveHarvest = require('./btcWaveHarvest');
 const btcMajorLevelGuard = require('./btcMajorLevelGuard');
 const { isIpBanned } = require('./circuitBreaker');
@@ -2248,7 +2248,7 @@ async function startAutoTrade(coins) {
     const tpPrice = parseFloat(sh.tierTpPrice || 0);
     const slPrice = parseFloat(sh.tierSlPrice || sh.originalSlPrice || 0);
     const slPct = parseFloat(sh.slPct || (entryPrice > 0 ? Math.abs((slPrice - entryPrice) / entryPrice) * 100 : 3.0));
-    const leverage = Math.max(1, parseInt(sh.leverage || 5, 10));
+    const origLeverage = Math.max(1, parseInt(sh.leverage || 5, 10));
     const isTier1 = isTop50Symbol(sym);
     const envMargin = await getDynamicMargin(isTier1, client);
     const reqMargin = (typeof envMargin === 'number' && envMargin > 0) ? envMargin : parseFloat(sh.margin || 10);
@@ -2278,10 +2278,25 @@ async function startAutoTrade(coins) {
     if (!availBal || availBal < 5) {
       return { ok: false, error: `Số dư khả dụng không đủ ($${(availBal || 0).toFixed(2)} USDT)` };
     }
-    const actualMargin = Math.min(reqMargin, availBal * 0.95);
-    const q = calcQuantity(sym, actualMargin * leverage, entryPrice);
-    if (!q || !q.qty || q.qty <= 0) {
-      return { ok: false, error: `Không tính được khối lượng hợp lệ cho ${sym} (${q?.reason || 'qty=0'})` };
+    const maxExchangeLev = (typeof leverageInfo?.[sym] === 'number' ? leverageInfo[sym] : getLeverageCached(sym)) || 20;
+    const sizing = resolveOrderSizing({
+      symbol: sym,
+      entryPrice,
+      margin: reqMargin,
+      leverage: origLeverage,
+      availableBalance: availBal,
+      slPct,
+      maxExchangeLeverage: maxExchangeLev,
+      allowBump: true,
+    });
+    if (!sizing.ok || !sizing.qty || sizing.qty <= 0) {
+      return { ok: false, error: sizing.error || `Không tính được khối lượng hợp lệ cho ${sym} (${sizing.reason || 'qty=0'})` };
+    }
+    const leverage = sizing.leverage;
+    const actualMargin = sizing.margin;
+    const q = { qty: sizing.qty, stepSize: sizing.stepSize };
+    if (sizing.bumpedLeverage || sizing.bumpedMargin) {
+      log.system(`[AutoTrade] ⚡ [Manual Shadow Promote] Tự động điều chỉnh ${sym} để đạt lệnh tối thiểu sàn (${sizing.minValidQty} ${sym} ≈ $${sizing.minRequiredNotional}): Lev ${origLeverage}x -> ${leverage}x | Margin $${reqMargin.toFixed(2)} -> $${actualMargin.toFixed(2)} | Rủi ro SL ước tính: $${sizing.estSlLossUSD ?? 'N/A'}`);
     }
 
     const tickSize = getEffectiveTickSize(sym, entryPrice);
@@ -2371,6 +2386,11 @@ async function startAutoTrade(coins) {
       slPrice,
       beTriggerPrice,
       leverage,
+      origLeverage,
+      bumpedLeverage: Boolean(sizing.bumpedLeverage),
+      bumpedMargin: Boolean(sizing.bumpedMargin),
+      notional: sizing.notional,
+      estSlLossUSD: sizing.estSlLossUSD,
       margin: parseFloat(actualMargin.toFixed(2)),
     };
   });
@@ -4093,28 +4113,51 @@ async function startAutoTrade(coins) {
       inFlightReversals.add(sym);
       try {
         // 3. Kiểm tra balance
+        let revAvailBal = null;
+        let revNavBal = 0;
         if (!isShadowMode && client) {
           let balance = 0;
           try {
             balance = await client.getBalance();
+            revNavBal = typeof client.getWalletBalance === 'function' ? await client.getWalletBalance().catch(() => balance) : balance;
           } catch (_) { }
+          revAvailBal = balance;
           if (balance < (rev.margin || 10)) {
             log.warn(`[AutoTrade] Reversal auto-entry: ${sym} không đủ balance ($${balance.toFixed(2)} < $${rev.margin})`);
             continue;
           }
         }
 
-        // 4. Thực thi vào lệnh MARKET trên sàn
-        const effectiveLev = rev.leverage || 10;
+        // 4. Tính khối lượng & đòn bẩy hợp lệ theo sàn (tự nâng an toàn trong ngưỡng chống cháy nếu dưới MIN_NOTIONAL)
+        const revSlPct = rev.entryPrice > 0 && rev.slPrice > 0
+          ? Math.abs((rev.slPrice - rev.entryPrice) / rev.entryPrice) * 100
+          : 3.0;
+        const revMaxLev = (typeof leverageInfo?.[sym] === 'number' ? leverageInfo[sym] : getLeverageCached(sym)) || 20;
+        const revMaxRiskLoss = Math.max((rev.targetLossUSD || 3.0) * 2.5, revNavBal > 0 ? revNavBal * 0.05 : 5.0);
+        const revSizing = resolveOrderSizing({
+          symbol: sym,
+          entryPrice: currentPrice,
+          margin: rev.margin || 10,
+          leverage: rev.leverage || 10,
+          availableBalance: revAvailBal,
+          slPct: revSlPct,
+          maxExchangeLeverage: revMaxLev,
+          allowBump: true,
+          maxRiskLossUSD: revMaxRiskLoss,
+        });
+        if (!revSizing.ok || !revSizing.qty || revSizing.qty <= 0) {
+          log.warn(`[AutoTrade] Reversal auto-entry: ${sym} bỏ qua — ${revSizing.error || 'quantity <= 0'}`);
+          continue;
+        }
+        const effectiveLev = revSizing.leverage;
+        const qty = revSizing.qty;
+        if (revSizing.bumpedLeverage || revSizing.bumpedMargin) {
+          log.system(`[AutoTrade] ⚡ [Reversal Sizing] Tự nâng ${sym} đạt sàn tối thiểu: Lev ${rev.leverage || 10}x -> ${effectiveLev}x | Margin $${(rev.margin || 10).toFixed(2)} -> $${revSizing.margin.toFixed(2)} | Qty=${qty}`);
+        }
+        rev.leverage = effectiveLev;
+        rev.margin = revSizing.margin;
         if (!isShadowMode && client) {
           try { await client.setLeverage(sym, effectiveLev); } catch (_) { }
-        }
-
-        const currentNotional = (rev.margin || 10) * effectiveLev;
-        const { qty } = calcQuantity(sym, currentNotional, currentPrice);
-        if (qty <= 0) {
-          log.warn(`[AutoTrade] Reversal auto-entry: ${sym} quantity <= 0`);
-          continue;
         }
 
         const side = isLong ? 'BUY' : 'SELL';
@@ -5169,18 +5212,36 @@ async function startAutoTrade(coins) {
       }
       tierSetup = applyBorderlineCompactTp(tierSetup, sig.signal, sig.targetLevel, tickSize, aiEval);
 
-      const effectiveLeverage = tierSetup.leverage;
-      const actualTradeMargin = Number(tierSetup.margin.toFixed(2));
-      const currentNotional = actualTradeMargin * effectiveLeverage;
+      const availBalAuto = (!isShadowMode && client) ? await client.getBalance().catch(() => null) : null;
+      const navBalAuto = (!isShadowMode && client && typeof client.getWalletBalance === 'function')
+        ? await client.getWalletBalance().catch(() => availBalAuto || 0)
+        : (availBalAuto || 0);
+      const autoMaxRiskLoss = Math.max((targetLossUSD || 3.0) * 2.5, navBalAuto > 0 ? navBalAuto * 0.05 : 0);
+      const autoSizing = resolveOrderSizing({
+        symbol: sym,
+        entryPrice: sig.targetLevel,
+        margin: Number(tierSetup.margin.toFixed(2)),
+        leverage: tierSetup.leverage,
+        availableBalance: availBalAuto,
+        slPct: tierSetup.slPct,
+        maxExchangeLeverage: maxAllowed,
+        allowBump: true,
+        maxRiskLossUSD: autoMaxRiskLoss,
+      });
+      if (!autoSizing.ok || !autoSizing.qty || autoSizing.qty <= 0) {
+        log.warn(`[AutoTrade] ${sym}: ${autoSizing.error || 'quantity = 0 — không đủ khối lượng đặt lệnh'}`);
+        return;
+      }
+
+      const effectiveLeverage = autoSizing.leverage;
+      const actualTradeMargin = autoSizing.margin;
+      const qty = autoSizing.qty;
+      if (autoSizing.bumpedLeverage || autoSizing.bumpedMargin) {
+        log.system(`[AutoTrade] ⚡ [MinNotional Sizing] Tự điều chỉnh ${sym} đạt sàn tối thiểu (${autoSizing.minValidQty} ${sym} ≈ $${autoSizing.minRequiredNotional}): Lev ${tierSetup.leverage}x -> ${effectiveLeverage}x | Margin $${Number(tierSetup.margin).toFixed(2)} -> $${actualTradeMargin.toFixed(2)} | Rủi ro SL ~$${autoSizing.estSlLossUSD ?? 'N/A'}`);
+      }
 
       sig.leverage = effectiveLeverage;
       sig.margin = actualTradeMargin;
-
-      const { qty } = calcQuantity(sym, currentNotional, sig.targetLevel);
-      if (qty <= 0) {
-        log.warn(`[AutoTrade] ${sym}: quantity = 0 — không đủ khối lượng đặt lệnh`);
-        return;
-      }
 
       const side = sig.signal === 'LONG' ? 'BUY' : 'SELL';
 
@@ -6297,17 +6358,35 @@ async function checkH1RetestSignals(client, activeSymbols, leverageInfo = {}, ac
       }
       tierSetupRetest = applyBorderlineCompactTp(tierSetupRetest, signal, targetLevel, tickSizeRetest, aiEval);
 
-      const effectiveLeverageRetest = tierSetupRetest.leverage;
-      const actualTradeMarginRetest = Number(tierSetupRetest.margin.toFixed(2));
-      const notional = actualTradeMarginRetest * effectiveLeverageRetest;
-
-      const { qty } = calcQuantity(sym, notional, targetLevel);
+      const availBalRetest = (!isShadowMode && client) ? await client.getBalance().catch(() => null) : null;
+      const navBalRetest = (!isShadowMode && client && typeof client.getWalletBalance === 'function')
+        ? await client.getWalletBalance().catch(() => availBalRetest || 0)
+        : (availBalRetest || 0);
+      const retestMaxRiskLoss = Math.max((targetLossUSDRetest || 3.0) * 2.5, navBalRetest > 0 ? navBalRetest * 0.05 : 0);
+      const retestSizing = resolveOrderSizing({
+        symbol: sym,
+        entryPrice: targetLevel,
+        margin: Number(tierSetupRetest.margin.toFixed(2)),
+        leverage: tierSetupRetest.leverage,
+        availableBalance: availBalRetest,
+        slPct: tierSetupRetest.slPct,
+        maxExchangeLeverage: maxAllowedRetest,
+        allowBump: true,
+        maxRiskLossUSD: retestMaxRiskLoss,
+      });
       const dec = getDecimals(targetLevel);
 
-      if (qty <= 0) {
-        log.warn(`[H1Retest] ${sym}: quantity calculation <= 0 — bỏ qua không đặt limit`);
+      if (!retestSizing.ok || !retestSizing.qty || retestSizing.qty <= 0) {
+        log.warn(`[H1Retest] ${sym}: ${retestSizing.error || 'quantity calculation <= 0 — bỏ qua không đặt limit'}`);
         delete lowScoreWatchlist[sym];
         continue;
+      }
+
+      const effectiveLeverageRetest = retestSizing.leverage;
+      const actualTradeMarginRetest = retestSizing.margin;
+      const qty = retestSizing.qty;
+      if (retestSizing.bumpedLeverage || retestSizing.bumpedMargin) {
+        log.system(`[H1Retest] ⚡ [MinNotional Sizing] Tự điều chỉnh ${sym} đạt sàn tối thiểu: Lev ${tierSetupRetest.leverage}x -> ${effectiveLeverageRetest}x | Margin $${Number(tierSetupRetest.margin).toFixed(2)} -> $${actualTradeMarginRetest.toFixed(2)} | Qty=${qty}`);
       }
 
       // ── BƯỚC KIỂM SOÁT CHIẾN THUẬT: PRE-LIMIT GATEKEEPER CHO H1 RETEST ──
@@ -6854,13 +6933,32 @@ async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, ac
           continue;
         }
 
-        const effectiveLeverage = tierSetup.leverage;
-        const actualTradeMargin = Number(tierSetup.margin.toFixed(2));
-        const notional = actualTradeMargin * effectiveLeverage;
-        const { qty } = calcQuantity(sym, notional, limitEntry);
-        if (!qty || qty <= 0) {
+        const availBalReeval = (!isShadowMode && client) ? await client.getBalance().catch(() => null) : null;
+        const navBalReeval = (!isShadowMode && client && typeof client.getWalletBalance === 'function')
+          ? await client.getWalletBalance().catch(() => availBalReeval || 0)
+          : (availBalReeval || 0);
+        const reevalMaxRiskLoss = Math.max((riskProfile.targetLossUSD || 3.0) * 2.5, navBalReeval > 0 ? navBalReeval * 0.05 : 0);
+        const reevalSizing = resolveOrderSizing({
+          symbol: sym,
+          entryPrice: limitEntry,
+          margin: Number(tierSetup.margin.toFixed(2)),
+          leverage: tierSetup.leverage,
+          availableBalance: availBalReeval,
+          slPct: tierSetup.slPct,
+          maxExchangeLeverage: maxAllowedLev,
+          allowBump: true,
+          maxRiskLossUSD: reevalMaxRiskLoss,
+        });
+        if (!reevalSizing.ok || !reevalSizing.qty || reevalSizing.qty <= 0) {
+          log.warn(`[ShadowReEval] ⏭️ ${sym}: ${reevalSizing.error || 'quantity <= 0'}`);
           await new Promise(r => setTimeout(r, 600));
           continue;
+        }
+        const effectiveLeverage = reevalSizing.leverage;
+        const actualTradeMargin = reevalSizing.margin;
+        const qty = reevalSizing.qty;
+        if (reevalSizing.bumpedLeverage || reevalSizing.bumpedMargin) {
+          log.system(`[ShadowReEval] ⚡ [MinNotional Sizing] Tự điều chỉnh ${sym} đạt sàn tối thiểu: Lev ${tierSetup.leverage}x -> ${effectiveLeverage}x | Margin $${Number(tierSetup.margin).toFixed(2)} -> $${actualTradeMargin.toFixed(2)} | Qty=${qty}`);
         }
 
         // 10. Kiểm tra lần cuối lệnh đang mở trên sàn để tuyệt đối tránh đặt trùng

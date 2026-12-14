@@ -585,7 +585,10 @@ async function promoteShadow(shadowId, sym, dir, entry, tp, sl, lev, margin) {
   if (!confirm(`⚡ ĐẨY LỆNH LIMIT THẬT LÊN BINANCE (BOT-H4)?\n\n• Coin: ${sym} ${dir} (×${lev})${marginLine}\n• Entry Limit: $${fmtP(entry)}\n• TP: $${fmtP(tp)} | SL: $${fmtP(sl)}\n\nBot-H4 sẽ tự động treo TP/SL khi khớp, dời BE 50% TP và kéo Fractal Trailing SL.`)) return;
   const res = await post('/api/shadow-trades/promote', { shadowId });
   if (res && res.ok) {
-    alert(`✅ Đã đẩy lệnh LIMIT ${res.symbol} ${res.side || dir} @ $${res.entryPrice} thành công!\nOrder ID: ${res.orderId || 'OK'} | Qty: ${res.qty || ''} | Margin: $${res.margin || margin} USDT\nBot đang tự động theo dõi & quản lý TP/SL + BE/Fractal.`);
+    const adjNote = (res.bumpedLeverage || res.bumpedMargin)
+      ? `\n⚡ Tự điều chỉnh đạt mức tối thiểu sàn: ×${res.origLeverage || lev} → ×${res.leverage} | Margin: $${res.margin} USDT${res.estSlLossUSD != null ? ` (SL ước tính ~$${res.estSlLossUSD})` : ''}`
+      : '';
+    alert(`✅ Đã đẩy lệnh LIMIT ${res.symbol} ${res.side || dir} @ $${res.entryPrice} thành công!\nOrder ID: ${res.orderId || 'OK'} | Qty: ${res.qty || ''} | Lev: ×${res.leverage || lev} | Margin: $${res.margin || margin} USDT${adjNote}\nBot đang tự động theo dõi & quản lý TP/SL + BE/Fractal.`);
     await loadAll();
   } else {
     alert('❌ Không thể đẩy lệnh: ' + (res?.error || 'Lỗi không xác định'));

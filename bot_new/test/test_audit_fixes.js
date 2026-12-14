@@ -3204,6 +3204,134 @@ async function run() {
     assert.ok(newSrvSrc.includes('512 * 1024 : 1024 * 1024'), 'bot-new apiLogs phải dùng maxTailBytes 512KB/1MB');
   });
 
+  await test('BTC MIN_NOTIONAL & Shadow Promote sizing (bot-h4 + bot-new): tự nâng đòn bẩy an toàn theo liqSafeCap, chặn rủi ro AutoTrade & làm tròn ceil ở mọi giá BTC', async () => {
+    const binanceH4 = require('../../src/trader/binance');
+    const btcLimits = { stepSize: 0.001, minQty: 0.001, minNotional: 100 };
+
+    // 1. BTC $42,600 (dưới $50k cần 0.003 BTC = $127.80 >= $100): Margin $15, Lev 5x -> tự nâng Lev lên 9x (<= liqSafeCap 21x)
+    const r42k = binanceH4.resolveOrderSizing({
+      symbol: 'BTC',
+      entryPrice: 42600,
+      margin: 15,
+      leverage: 5,
+      availableBalance: 150,
+      slPct: 2.5,
+      maxExchangeLeverage: 150,
+      limitsOverride: btcLimits,
+    });
+    assert.strictEqual(r42k.ok, true, `BTC $42.6k phải hợp lệ, lỗi=${r42k.error}`);
+    assert.strictEqual(r42k.qty, 0.003, `BTC $42.6k cần 0.003 BTC để >= $100, thực tế=${r42k.qty}`);
+    assert.strictEqual(r42k.leverage, 9, `Lev phải tự nâng lên 9x, thực tế=${r42k.leverage}`);
+    assert.strictEqual(r42k.bumpedLeverage, true);
+    assert.strictEqual(r42k.bumpedMargin, false);
+    assert.ok(r42k.qty * 42600 >= 100, 'Notional thực tế phải >= $100');
+
+    // 2. BTC $68,000 (cần 0.002 BTC = $136 >= $100): Margin $10, Lev 5x, SL 2.0% -> nâng Lev lên 14x (<= liqSafeCap 25x)
+    const r68k = binanceH4.resolveOrderSizing({
+      symbol: 'BTC',
+      entryPrice: 68000,
+      margin: 10,
+      leverage: 5,
+      availableBalance: 120,
+      slPct: 2.0,
+      maxExchangeLeverage: 150,
+      limitsOverride: btcLimits,
+    });
+    assert.strictEqual(r68k.ok, true);
+    assert.strictEqual(r68k.qty, 0.002);
+    assert.strictEqual(r68k.leverage, 14);
+    assert.strictEqual(r68k.bumpedLeverage, true);
+
+    // 3. BTC $85,000 với SL rộng 5.0% (liqSafeCap = floor(1/(0.075+0.01)) = 11x):
+    //    - Manual Promote (maxRiskLossUSD=null): khóa trần Lev ở 11x (không cháy trước SL!), bù margin lên ~$15.45
+    const rManual = binanceH4.resolveOrderSizing({
+      symbol: 'BTC',
+      entryPrice: 85000,
+      margin: 10,
+      leverage: 3,
+      availableBalance: 80,
+      slPct: 5.0,
+      maxExchangeLeverage: 150,
+      limitsOverride: btcLimits,
+    });
+    assert.strictEqual(rManual.ok, true);
+    assert.strictEqual(rManual.qty, 0.002);
+    assert.strictEqual(rManual.leverage, 11, 'Tuyệt đối không vượt liqSafeCap=11x khi SL 5%');
+    assert.strictEqual(rManual.bumpedMargin, true);
+    assert.strictEqual(rManual.estSlLossUSD, 8.5);
+
+    //    - AutoTrade tự động có trần rủi ro $7.50 -> chặn an toàn thay vì vào lỗ SL $8.50
+    const rAutoCap = binanceH4.resolveOrderSizing({
+      symbol: 'BTC',
+      entryPrice: 85000,
+      margin: 10,
+      leverage: 3,
+      availableBalance: 80,
+      slPct: 5.0,
+      maxExchangeLeverage: 150,
+      maxRiskLossUSD: 7.5,
+      limitsOverride: btcLimits,
+    });
+    assert.strictEqual(rAutoCap.ok, false);
+    assert.strictEqual(rAutoCap.reason, 'BUMP_EXCEEDS_RISK_CAP');
+
+    // 4. Số dư khả dụng chỉ $10 khi BTC $85k SL 5% -> từ chối và báo rõ cần 0.002 BTC / $170 Notional
+    const rLowBal = binanceH4.resolveOrderSizing({
+      symbol: 'BTC',
+      entryPrice: 85000,
+      margin: 10,
+      leverage: 3,
+      availableBalance: 10,
+      slPct: 5.0,
+      maxExchangeLeverage: 150,
+      limitsOverride: btcLimits,
+    });
+    assert.strictEqual(rLowBal.ok, false);
+    assert.strictEqual(rLowBal.reason, 'INSUFFICIENT_BALANCE_FOR_MIN_ORDER');
+    assert.ok(rLowBal.error.includes('0.002 BTC') && rLowBal.error.includes('170.00'), `Thông báo lỗi phải rõ ràng: ${rLowBal.error}`);
+
+    // 5. Altcoin bình thường (SOL $140, minNotional $5) không bị thay đổi đòn bẩy/margin
+    const rAlt = binanceH4.resolveOrderSizing({
+      symbol: 'SOL',
+      entryPrice: 140,
+      margin: 10,
+      leverage: 3,
+      availableBalance: 100,
+      slPct: 3.0,
+      maxExchangeLeverage: 50,
+      limitsOverride: { stepSize: 0.01, minQty: 0.01, minNotional: 5 },
+    });
+    assert.strictEqual(rAlt.ok, true);
+    assert.strictEqual(rAlt.leverage, 3);
+    assert.strictEqual(rAlt.bumpedLeverage, false);
+    assert.strictEqual(rAlt.bumpedMargin, false);
+
+    // 6. calcQuantity cũ vẫn trả lý do rõ ràng (không còn rỗng qty=0 mù mờ)
+    const qOld = binanceH4.calcQuantity('BTC', 50, 68000);
+    assert.strictEqual(qOld.qty, 0);
+    assert.ok(qOld.reason && qOld.reason.includes('BELOW_MIN'), `calcQuantity phải có reason rõ ràng, nhận=${qOld.reason}`);
+
+    // 7. bot-new calcQty: BTC $42,600 với số dư khả dụng $12, Lev 5x, SL 3% -> tự tính minValidQty=0.003 BTC ($127.80) và nâng Lev lên 13x (<= liqSafeCap 18x)
+    const rNew = await binanceNew.calcQty(
+      'BTC',
+      42600,
+      5,
+      { stepSize: 0.001, minQty: 0.001, minNotional: 100, quantityPrecision: 3 },
+      10,
+      { availableBalance: 12, walletBalance: 12 },
+      3.0
+    );
+    assert.strictEqual(rNew.qty, 0.003, `bot-new calcQty tại BTC $42.6k phải trả 0.003 BTC, nhận=${rNew.qty}`);
+    assert.ok(rNew.qty * 42600 >= 100, 'bot-new BTC notional phải >= $100');
+    assert.ok(rNew.effectiveLeverage >= 11 && rNew.effectiveLeverage <= 18, `bot-new Lev phải nằm trong liqSafeCap <= 18x, nhận=${rNew.effectiveLeverage}`);
+
+    // 8. Source check: bot-h4 loadStepSizes bắt buộc kiểm tra minQtys & minNotionals, autoTrade dùng resolveOrderSizing
+    const binH4Src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'binance.js'), 'utf8');
+    const autoH4Src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    assert.ok(binH4Src.includes('hasMinFilters') && binH4Src.includes('Object.keys(data.minNotionals).length > 100'), 'loadStepSizes phải refresh khi thiếu minQtys/minNotionals');
+    assert.ok((autoH4Src.match(/resolveOrderSizing\(/g) || []).length >= 5, 'autoTrade.js phải dùng resolveOrderSizing cho cả Shadow Promote lẫn 4 luồng AutoTrade');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

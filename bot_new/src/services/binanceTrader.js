@@ -216,15 +216,28 @@ async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, 
   }
 
   const step = info?.stepSize || Math.pow(10, -(info?.quantityPrecision || 3));
+  const decimals = step < 1 ? Math.max(0, Math.round(-Math.log10(step))) : 0;
   const minQty = Math.max(info?.minQty || 0, step);
-  const minNotionalFilter = info?.minNotional || MIN_NOTIONAL_USDT;
-  const minRequiredNotional = Math.max(minNotionalFilter, minQty * entryPrice);
+  const symUpper = String(symbol || '').toUpperCase().replace(/USDT$/, '');
+  const defaultMinNotional = symUpper === 'BTC' ? 100 : (symUpper === 'ETH' ? 20 : MIN_NOTIONAL_USDT);
+  const minNotionalFilter = info?.minNotional || defaultMinNotional;
+
+  // Tính chính xác minValidQty thỏa đồng thời minQty và minNotionalFilter ở mọi vùng giá (VD BTC $42k -> 0.003 BTC = $126 >= $100)
+  let minValidQty = parseFloat(minQty.toFixed(decimals));
+  if (minNotionalFilter > 0 && (minValidQty * entryPrice) < minNotionalFilter - 1e-8) {
+    const stepsNeeded = Math.ceil((minNotionalFilter / entryPrice) / step - 1e-12);
+    minValidQty = parseFloat((Math.max(1, stepsNeeded) * step).toFixed(decimals));
+  }
+  while (minNotionalFilter > 0 && parseFloat((minValidQty * entryPrice).toFixed(8)) < minNotionalFilter) {
+    minValidQty = parseFloat((minValidQty + step).toFixed(decimals));
+  }
+  const minRequiredNotional = Math.max(minNotionalFilter, minValidQty * entryPrice);
 
   let effectiveLeverage = leverage;
   let notional = sizeUsdt * effectiveLeverage;
 
   if (notional < minRequiredNotional) {
-    const hardCapLev = (symbol === 'BTC' || symbol === 'ETH') ? 50 : 25;
+    const hardCapLev = (symUpper === 'BTC' || symUpper === 'ETH') ? 50 : 25;
     // Nếu biết slPct thực của lệnh -> khóa trần đòn bẩy chống thanh lý trước SL: 1 / (1.5 * slPct + 1% MMR)
     const liqSafeCap = (typeof slPct === 'number' && slPct > 0)
       ? Math.max(1, Math.floor(1.0 / (1.5 * (slPct / 100) + 0.01)))
@@ -249,18 +262,20 @@ async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, 
   }
 
   const rawQty = notional / entryPrice;
-  const floored = Math.floor(rawQty / step) * step;
-  // Tính số thập phân bằng -log10(step) để không lỗi khi step = 1e-7
-  const decimals = step < 1 ? Math.max(0, Math.round(-Math.log10(step))) : 0;
+  const floored = Math.floor(rawQty / step + 1e-12) * step;
   let qty = parseFloat(floored.toFixed(decimals));
 
-  if (qty < minQty) {
-    qty = parseFloat(minQty.toFixed(decimals));
+  if (qty < minValidQty) {
+    qty = minValidQty;
     notional = qty * entryPrice;
   }
 
-  if (qty > 0 && (qty * entryPrice) < minNotionalFilter) {
-    qty = parseFloat((qty + step).toFixed(decimals));
+  if (qty > 0 && minNotionalFilter > 0 && (qty * entryPrice) < minNotionalFilter - 1e-8) {
+    const stepsNeeded = Math.ceil((minNotionalFilter / entryPrice) / step - 1e-12);
+    qty = parseFloat((Math.max(1, stepsNeeded) * step).toFixed(decimals));
+    while (parseFloat((qty * entryPrice).toFixed(8)) < minNotionalFilter) {
+      qty = parseFloat((qty + step).toFixed(decimals));
+    }
     notional = qty * entryPrice;
   }
 
