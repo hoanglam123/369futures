@@ -374,7 +374,7 @@ function calcEMA(closes, period) {
 }
 
 function calcMACD(closes) {
-  if (closes.length < 35) return null;
+  if (!closes || closes.length < 35) return null;
   const k12 = 2/13, k26 = 2/27, k9 = 2/10;
   let e12 = closes.slice(0, 12).reduce((a, b) => a + b) / 12;
   let e26 = closes.slice(0, 26).reduce((a, b) => a + b) / 26;
@@ -395,14 +395,16 @@ function calcMACD(closes) {
     sigLine.push(sig);
   }
 
-  const n = macdLine.length - 1;
-  const currM = macdLine[n], currS = sigLine[n];
-  const prevM = macdLine[n - 1], prevS = sigLine[n - 1];
+  const nm = macdLine.length - 1;
+  const ns = sigLine.length - 1;
+  const currM = macdLine[nm], currS = sigLine[ns];
+  const prevM = nm >= 1 ? macdLine[nm - 1] : currM;
+  const prevS = ns >= 1 ? sigLine[ns - 1] : currS;
   return {
     macd: currM, signal: currS, histogram: currM - currS,
     trend: currM > currS ? 'BULLISH' : 'BEARISH',
-    crossover: prevM < prevS && currM >= currS ? 'GOLDEN_CROSS' :
-               prevM > prevS && currM <= currS ? 'DEATH_CROSS' : null,
+    crossover: (ns >= 1 && prevM < prevS && currM >= currS) ? 'GOLDEN_CROSS' :
+               (ns >= 1 && prevM > prevS && currM <= currS) ? 'DEATH_CROSS' : null,
   };
 }
 

@@ -3402,6 +3402,233 @@ async function run() {
     );
   });
 
+  await test('Giai đoạn 1 (6 Bug P0/P1 Dual-Bot): calcMACD đồng bộ 2 bot, sig369Stub +2đ Re-Eval, bỏ phạt kép PUNCTURE bot-h4, vá checkPendingAutoEntry & miễn trừ PAXG', async () => {
+    const h4Scorer = require('../../src/pp369/confluenceScorer');
+    const newTA = require('../src/collectors/technicalAnalysis');
+    const newCore = require('../src/pp369/core');
+    const aiReviewerH4 = require('../../src/pp369/aiReviewer');
+
+    // 1. calcMACD trên CẢ 2 bot: xu hướng tăng mạnh -> signal hữu hạn, trend === 'BULLISH' và khớp chính xác giữa 2 bot
+    const risingKlines = [];
+    for (let i = 0; i < 60; i++) {
+      const c = 100 + i * 1.5 + (i > 45 ? (i - 45) * 2.0 : 0);
+      risingKlines.push({ t: i * 14400000, o: c - 0.5, h: c + 1, l: c - 1, c, v: 1000 });
+    }
+    const taH4Rise = h4Scorer.calcTAFromKlines('TEST', risingKlines, risingKlines, null, null);
+    const taNewRise = newTA.calcTAFromKlines('TEST', risingKlines, risingKlines, null, null);
+    assert.ok(taH4Rise?.macd && Number.isFinite(taH4Rise.macd.signal), 'bot-h4 calcMACD.signal phải là số hữu hạn (không còn undefined)');
+    assert.ok(taNewRise?.macd && Number.isFinite(taNewRise.macd.signal), 'bot-new calcMACD.signal phải là số hữu hạn (không còn undefined)');
+    assert.strictEqual(taH4Rise.macd.trend, 'BULLISH', 'bot-h4 MACD xu hướng tăng phải là BULLISH');
+    assert.strictEqual(taNewRise.macd.trend, 'BULLISH', 'bot-new MACD xu hướng tăng phải là BULLISH');
+    assert.ok(Math.abs(taH4Rise.macd.signal - taNewRise.macd.signal) < 1e-9, 'bot-h4 và bot-new calcMACD phải cho kết quả giống hệt nhau');
+    assert.ok(taH4Rise.macd.histogram > 0 && taNewRise.macd.histogram > 0, 'Histogram xu hướng tăng phải dương');
+
+    // 1b. Tạo chuỗi giảm rồi đảo chiều tăng để xác nhận phát hiện GOLDEN_CROSS (trước đây luôn null)
+    const crossKlines = [];
+    let p = 200;
+    for (let i = 0; i < 60; i++) {
+      if (i < 42) p -= 1.2;
+      else if (i < 55) p += 0.3;
+      else p += 4.5;
+      crossKlines.push({ t: i * 14400000, o: p - 0.3, h: p + 0.8, l: p - 0.8, c: p, v: 1000 });
+    }
+    const taH4Cross = h4Scorer.calcTAFromKlines('TEST', crossKlines, crossKlines, null, null);
+    const taNewCross = newTA.calcTAFromKlines('TEST', crossKlines, crossKlines, null, null);
+    assert.strictEqual(taH4Cross.macd.trend, taNewCross.macd.trend, 'MACD trend giữa 2 bot phải trùng nhau');
+    assert.strictEqual(taH4Cross.macd.crossover, taNewCross.macd.crossover, 'MACD crossover giữa 2 bot phải trùng nhau');
+
+    // 2. bot-new sig369Stub trong Shadow Re-Eval 30p & 2H Pending Limit Re-Eval trả +2.0đ (không còn 0đ)
+    const s369 = newCore.score369Method({
+      symbol: 'ETH',
+      signal: 'LONG',
+      strength: 'strong',
+      touchCount: 0,
+      targetLevel: 2000,
+      condLevel: 1950,
+    }, 'LONG');
+    assert.strictEqual(s369.score, 2, 'score369Method với sig369Stub có strength=strong phải cộng +2đ');
+    assert.ok(!s369.reasons[0].includes('NaN'), `Reason không được chứa NaN: ${s369.reasons[0]}`);
+    const jobSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'job.js'), 'utf8');
+    assert.ok((jobSrc.match(/strength:\s*'strong',\s*\r?\n\s*touchCount:\s*0/g) || []).length >= 2, 'job.js phải gán strength=strong & touchCount=0 ở cả ShadowReEval 30p và PendingLimit 2H Re-Eval');
+    assert.ok(jobSrc.includes('aiRes?.gateResult?.keyFactors'), 'job.js 2H Re-Eval phải đọc aiRes?.gateResult?.keyFactors');
+
+    // 3. bot-h4 aiReviewer: KHÔNG phạt kép INTERACTION_H1_M15_PUNCTURED x INTERACTION_PUNCTURE_RUNAWAY
+    const aiH4Src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'pp369', 'aiReviewer.js'), 'utf8');
+    assert.ok(
+      aiH4Src.includes("riskInteraction === 'INTERACTION_PUNCTURE_RUNAWAY'") &&
+      aiH4Src.includes("skipForInteraction.set('puncture_interaction', riskInteraction)"),
+      'aiReviewer.js phải skip puncture_interaction khi có INTERACTION_PUNCTURE_RUNAWAY'
+    );
+    const evPuncture = aiReviewerH4.evaluateSignalWithAI({
+      symbol: 'SOL',
+      signal: 'LONG',
+      targetLevel: 100,
+      markPrice: 97.5,
+      step: 2.0,
+      slPct: 2.5,
+      leverage: 5,
+      marketCapRank: 6,
+      score: 9,
+    }, {
+      currH1: { open: 100.5, high: 100.8, low: 97.0, close: 97.5, volume: 1000 },
+      currM15: { open: 99.8, high: 100.0, low: 97.2, close: 97.5, volume: 300 },
+      markPrice: 97.5,
+      slPct: 2.5,
+      leverage: 5,
+    });
+    const evReason = String(evPuncture.reason || '');
+    const factors = Array.isArray(evPuncture.keyFactors) ? evPuncture.keyFactors : [];
+    const punctureHit = factors.filter(r =>
+      String(r).includes('INTERACTION_H1_M15_PUNCTURED') || String(r).includes('INTERACTION_PUNCTURE_RUNAWAY')
+    );
+    const activePunctureCount = punctureHit.filter(r => !String(r).includes('skip:')).length;
+    assert.ok(activePunctureCount <= 1, `Không được áp dụng đồng thời cả 2 phạt PUNCTURE (active=${activePunctureCount}, factors=${JSON.stringify(punctureHit)}, reason=${evReason})`);
+
+    // 4. bot-new tradeMonitor: miễn trừ PAXG/XAU/XAG khi WaveHarvest 1 chiều (SHORT) & vá 3 bug checkPendingAutoEntry
+    const tmSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'tradeMonitor.js'), 'utf8');
+    assert.ok(!tmSrc.includes('bestImprovePct'), 'tradeMonitor.js không được còn biến undefined bestImprovePct');
+    assert.ok(tmSrc.includes("flashStatus?.activeFlash") && tmSrc.includes("flashStatus.activeFlash === 'FLASH_DUMP'"), 'checkPendingAutoEntry phải dùng đúng schema flashStatus.activeFlash');
+    assert.ok(tmSrc.includes("cdRes === true || cdRes?.inCooldown"), 'checkPendingAutoEntry phải xử lý đúng boolean từ isSymbolInCooldown');
+    assert.ok(tmSrc.includes("exemptSymbols: new Set(['PAXG', 'XAU', 'XAG'])"), 'onFlashTrigger phải miễn trừ PAXG/XAU/XAG khi hủy pending limits');
+
+    const goldTrades = [
+      { id: 't_paxg', symbol: 'PAXG', direction: 'SHORT', status: 'active', entryFilled: true, entryPrice: 3000, targetPrice: 2850, slPrice: 3100, binanceQty: 0.1 },
+    ];
+    const whGoldRes = await tradeMonitorNew.executeWaveReversalHarvest({
+      triggered: true,
+      mode: 'harvest',
+      threatenedSide: 'SHORT',
+      isWhipsawStorm: false,
+      waveType: 'BIG_DUMP',
+      waveReason: 'test',
+      reversalReason: 'test',
+      breadthReason: 'test',
+    }, {
+      tradesList: goldTrades,
+      priceMap: { PAXG: 2900 },
+      trader: { isEnabled: () => false },
+      skipSave: true,
+      skipRecord: true,
+      silent: true,
+    });
+    assert.strictEqual(whGoldRes.harvestedPartial.length, 0, 'PAXG phải được miễn trừ khỏi WaveHarvest 1 chiều SHORT');
+    assert.strictEqual(whGoldRes.closedFull.length, 0, 'PAXG không được bị đóng trong WaveHarvest 1 chiều');
+
+    // 5. bot-h4 autoTrade.js: Reversal dùng .isLocked (+ miễn trừ vàng) & 2H Re-Eval log không nhân *100 hai lần
+    const autoH4Src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    assert.ok(!autoH4Src.includes('btcFlashRevCheck?.isBlocked'), 'bot-h4 Reversal không được dùng thuộc tính sai .isBlocked');
+    assert.ok(autoH4Src.includes('!BTC_FLASH_EXEMPT_SYMBOLS.has(sym) && btcFlashRevCheck?.isLocked'), 'bot-h4 Reversal phải kiểm tra btcFlashRevCheck?.isLocked kèm miễn trừ vàng');
+    assert.ok(autoH4Src.includes('rawWp <= 1 ? rawWp * 100 : rawWp') && autoH4Src.includes('aiEval.threshold'), 'bot-h4 2H Re-Eval phải format đúng winProbability (0-100) và aiEval.threshold');
+  });
+
+  await test('Giai đoạn 2 Dual-Bot: bot-h4 Weekly Pivot/SR 4H+1D/OI div/TP gọn 1.5-1.75R & bot-new Top50 chung/EconCalendar/MakerSnap/WS Near-Miss/maxRiskLossUSD', async () => {
+    const autoTradeH4 = require('../../src/trader/autoTrade');
+    const h4Scorer = require('../../src/pp369/confluenceScorer');
+    const newScorer = require('../src/services/confluenceScorer');
+    const rgNew = require('../src/services/riskGatekeeper');
+
+    // 1. bot-h4 Weekly Pivot đọc 0-weight từ data/w1_history_cache.json
+    const w1Btc = autoTradeH4.getCachedW1Candles('BTC');
+    assert.ok(Array.isArray(w1Btc) && w1Btc.length === 2, 'bot-h4 getCachedW1Candles(BTC) phải đọc được 2 nến W1 cuối từ cache đĩa');
+
+    // 2. bot-h4 S/R 4H trùng 1D (+3đ) & phân kỳ OI 24h (-2đ)
+    const mockTaH4 = {
+      price: 100,
+      rsi: { '4h': 45, '1d': 50 },
+      ema: { e7: 99, e25: 95, e99: 90, e200d: 85 },
+      ema1h: { e7: 99.5, e25: 98 },
+      aboveEMA200: true,
+      regime: 'TRENDING_UP',
+      support: [99.85],
+      supportTouches: [3],
+      support4h: [99.9],
+      support4hTouches: [2],
+      weeklyPivot: { low: 99.7, high: 110 },
+      bb: { bandwidth: 5.0, pctB: 50 },
+      volume: { ratio: 1.0 },
+    };
+    const scNoDiv = h4Scorer.scoreSetup('SOL', 'LONG', mockTaH4, {}, {}, null, null, null, null, null);
+    assert.ok(scNoDiv.reasons.some(r => r.includes('trùng 1D') && r.includes('(+3)')), `bot-h4 phải cộng +3đ khi S/R 4H trùng 1D: ${JSON.stringify(scNoDiv.reasons)}`);
+    assert.ok(scNoDiv.reasons.some(r => r.includes('Weekly Pivot') && r.includes('(+2)')), 'bot-h4 phải cộng +2đ khi sát Weekly Pivot');
+
+    const scWithOiDiv = h4Scorer.scoreSetup('SOL', 'LONG', mockTaH4, {}, { SOL: { oi: { trend: 'FALLING', changePct: -6.5 } } }, null, null, null, null, null);
+    assert.ok(scWithOiDiv.reasons.some(r => r.includes('phân kỳ dòng tiền (-2)')), `bot-h4 phải phạt -2đ phân kỳ OI khi LONG trên EMA25: ${JSON.stringify(scWithOiDiv.reasons)}`);
+
+    // 3. bot-h4 getDynamicRiskProfile TP gọn 1.50R / 1.60R / 1.75R
+    const rpS = autoTradeH4.getDynamicRiskProfile(5, 65.0, 9, 3.0);
+    const rpA = autoTradeH4.getDynamicRiskProfile(20, 50.0, 8, 3.0);
+    assert.ok(rpS.tpRatio <= 1.80 && rpS.tpRatio >= 1.70, `Grade S TP phải gọn quanh 1.75R, nhận=${rpS.tpRatio}`);
+    assert.ok(rpA.tpRatio <= 1.65 && rpA.tpRatio >= 1.55, `Grade A TP phải gọn quanh 1.60R, nhận=${rpA.tpRatio}`);
+
+    // 4. bot-h4 aiReviewer dedup INTERACTION_HIGH_VOLATILITY_WEAK_SETUP đồng bộ bot-new (skip m15_volatility + candle_momentum)
+    const aiH4Src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'pp369', 'aiReviewer.js'), 'utf8');
+    assert.ok(
+      aiH4Src.includes("skipForInteraction.set('m15_volatility', riskInteraction);") &&
+      aiH4Src.includes("skipForInteraction.set('candle_momentum', riskInteraction);"),
+      'bot-h4 aiReviewer phải đồng bộ dedup INTERACTION_HIGH_VOLATILITY_WEAK_SETUP như bot-new'
+    );
+
+    // 5. bot-new Top 50 MarketCap chung từ data/market_cap_top.json (không còn 2 list cứng 7/14 coin)
+    assert.strictEqual(newScorer.isTop50Symbol('BTC'), true);
+    assert.strictEqual(newScorer.isTop50Symbol('HYPE'), true, 'HYPE (#9) phải là Tier 1 Top 50 trên bot-new');
+    assert.strictEqual(newScorer.isTop50Symbol('ZEC'), true, 'ZEC (#10) phải là Tier 1 Top 50 trên bot-new');
+    assert.strictEqual(newScorer.isTop50Symbol('UNKNOWN_LOWCAP_XYZ'), false);
+    assert.strictEqual(newScorer.getMarketCapRank('BTC'), 1);
+    assert.ok(newScorer.getMarketCapRank('HYPE') <= 50, `Rank HYPE phải <= 50, nhận=${newScorer.getMarketCapRank('HYPE')}`);
+
+    // 6. bot-new Economic Calendar Blackout (FOMC 27/01/2027 19:00 UTC chặn, ngày thường 15/01/2027 không ảnh hưởng)
+    const ecoRed = rgNew.evaluateSignal(
+      { symbol: 'ETH', direction: 'LONG', entryPrice: 2500, score: 9.0, slPct: 2.0, tpPct: 4.0, leverage: 5, marketCapRank: 2 },
+      { nowMs: Date.UTC(2027, 0, 27, 19, 0, 0), spreadPct: 0.01, orderbookWall: 'CLEAR' }
+    );
+    assert.strictEqual(ecoRed.isApproved, false, 'FOMC blackout phải VETO lệnh trên bot-new');
+    assert.strictEqual(ecoRed.features?.economic_calendar, 'CALENDAR_RED_DANGER');
+
+    const ecoNormal = rgNew.evaluateSignal(
+      { symbol: 'ETH', direction: 'LONG', entryPrice: 2500, score: 9.0, slPct: 2.0, tpPct: 4.0, leverage: 5, marketCapRank: 2 },
+      { nowMs: Date.UTC(2027, 0, 15, 10, 0, 0), spreadPct: 0.01, orderbookWall: 'CLEAR' }
+    );
+    assert.strictEqual(ecoNormal.isApproved, true, 'Ngày thường không được bị Economic Calendar chặn');
+    assert.strictEqual(ecoNormal.features?.economic_calendar, undefined);
+
+    // 7. bot-new binanceTrader: đọc leverageBracket từ data/step_sizes.json + giới hạn exchLev + chặn maxRiskLossUSD
+    const btcMaxLev = binanceNew.getSharedMaxExchangeLeverage('BTC');
+    assert.ok(btcMaxLev >= 100, `BTC maxLeverage đọc từ step_sizes.json phải >= 100, nhận=${btcMaxLev}`);
+
+    const rRiskCap = await binanceNew.calcQty(
+      'BTC',
+      85000,
+      3,
+      { stepSize: 0.001, minQty: 0.001, minNotional: 100, quantityPrecision: 3, maxLeverage: 125 },
+      10,
+      { availableBalance: 80, walletBalance: 80 },
+      5.0,
+      1.0,
+      7.5 // 0.002 BTC = $170 * 5% = $8.50 > $7.50 -> chặn an toàn
+    );
+    assert.strictEqual(rRiskCap.qty, 0, 'AutoTrade bump vượt maxRiskLossUSD $7.50 phải bị từ chối');
+    assert.strictEqual(rRiskCap.reason, 'BUMP_EXCEEDS_RISK_CAP');
+
+    const rExchCap = await binanceNew.calcQty(
+      'SMALLCOIN',
+      10,
+      3,
+      { stepSize: 1, minQty: 1, minNotional: 100, quantityPrecision: 0, maxLeverage: 10 },
+      5,
+      { availableBalance: 50, walletBalance: 50 },
+      2.0
+    );
+    assert.ok(rExchCap.effectiveLeverage <= 10, `Đòn bẩy bump không được vượt maxLeverage sàn (10x), nhận=${rExchCap.effectiveLeverage}`);
+
+    // 8. Source check: Maker Guard Snap, WS Near-Miss Shadow & majorPolicy.minScoreDelta trong signalEngine & job
+    const seSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'signalEngine.js'), 'utf8');
+    const jobSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'job.js'), 'utf8');
+    assert.ok(!seSrc.includes("const FIXED_COINS ="), 'signalEngine.js không được còn list cứng 14 coin FIXED_COINS');
+    assert.ok(seSrc.includes('[Maker Guard Snap]'), 'signalEngine.js phải có Maker Guard Snap 0.05%');
+    assert.ok(seSrc.includes('majorPolElig.minScoreDelta'), 'processCandidateSetups phải áp dụng majorPolicy.minScoreDelta trước khi cắt Top-2');
+    assert.ok(jobSrc.includes('tryRegisterConfluenceNearMissShadow(candidateObj'), 'WS Tick 0ms trong job.js phải hỗ trợ Confluence Near-Miss Shadow');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

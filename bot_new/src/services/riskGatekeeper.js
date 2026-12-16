@@ -15,6 +15,8 @@ const fs = require('fs');
 const path = require('path');
 const { getStep } = require('./tierSLTP');
 const { log } = require('./logger');
+let _economicCalendar = null;
+try { _economicCalendar = require('../../../src/trader/economicCalendar'); } catch (_) {}
 
 function resolveSharedModelPath() {
   // Ưu tiên mô hình riêng của bot-new (bot_new/data/ai_rule_config.json) nếu đã train tách riêng,
@@ -416,9 +418,30 @@ function evaluateSignal(sig, marketContext = null) {
     'risk_interaction:INTERACTION_HIGH_VOLATILITY_WEAK_SETUP': 0.50,
     'risk_interaction:INTERACTION_PUNCTURE_RUNAWAY': 0.35,
     'risk_interaction:INTERACTION_BALANCED': 1.00,
+    'economic_calendar:CALENDAR_RED_DANGER': 0.10,
   };
 
   const features = extractGatekeeperFeatures(sig, marketContext || {});
+
+  // 🛡️ ECONOMIC CALENDAR BLACKOUT (±30p tin đỏ Mỹ CPI/FOMC/NFP — tái sử dụng lịch 2025-2027 dùng chung với bot-h4)
+  const ecoDisabled = process.env.DISABLE_ECONOMIC_BLACKOUT === 'true';
+  let ecoCheck = { isBlackout: false, eventName: null };
+  if (!ecoDisabled) {
+    if (typeof marketContext?.isEconomicBlackout === 'boolean') {
+      ecoCheck = { isBlackout: marketContext.isEconomicBlackout, eventName: marketContext.economicEventName || 'US Red News' };
+    } else if (_economicCalendar && typeof _economicCalendar.checkEconomicBlackout === 'function') {
+      try {
+        const resEco = _economicCalendar.checkEconomicBlackout(marketContext?.nowMs);
+        if (resEco && resEco.isBlackout) {
+          ecoCheck = { isBlackout: true, eventName: resEco.eventName || resEco.reason || 'US Red News' };
+        }
+      } catch (_) {}
+    }
+  }
+  const isEconomicRedCondition = Boolean(ecoCheck.isBlackout);
+  if (isEconomicRedCondition) {
+    features['economic_calendar'] = 'CALENDAR_RED_DANGER';
+  }
 
   // 🛡️ DOUBLE-COUNTING PREVENTION (Khử phạt kép chồng chéo đồng bộ bot-h4)
   const skip = new Map();
@@ -504,8 +527,8 @@ function evaluateSignal(sig, marketContext = null) {
     let mult = 1.0;
 
     // Ưu tiên 1: Trọng số đã huấn luyện từ data/ai_rule_config.json (featureWeights)
-    // Ngoại lệ: btc_flash / orderbook_wall / spread_slippage ưu tiên riskPenaltyProfile đã hiệu chỉnh
-    const useProfileFirst = (cat === 'btc_flash' || cat === 'spread_slippage' || cat === 'orderbook_wall');
+    // Ngoại lệ: btc_flash / orderbook_wall / spread_slippage / economic_calendar ưu tiên mức phạt an toàn cố định
+    const useProfileFirst = (cat === 'btc_flash' || cat === 'spread_slippage' || cat === 'orderbook_wall' || cat === 'economic_calendar');
     if (!useProfileFirst && weights[key] && typeof weights[key].multiplier === 'number') {
       mult = weights[key].multiplier;
     } else if (dynamicModifiers[key] !== undefined) {
@@ -710,6 +733,7 @@ function evaluateSignal(sig, marketContext = null) {
     features['btc_flash'] === 'BTC_FLASH_PUMP_ACTIVE';
   const hasBlockingRiskForBorderline =
     hasCriticalRisk ||
+    isEconomicRedCondition ||
     hasAnyVolatilityStorm ||
     hasAnyPunctureOrTrain ||
     isBtcFlashSevere ||

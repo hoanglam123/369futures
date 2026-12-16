@@ -25,7 +25,8 @@ const { getMajorLevelTradePolicy } = require('./btcMajorLevelGuard');
 const { registerShadowTrade, isShadowPositionActive } = require('./shadowTracker');
 const { getMarkPrice, getPrices } = require('../pp369/stream');
 const { fetchH1Historical, fetchH1Recent, fetchM15Recent } = require('./candleCache');
-const { getSymbolInfo, getUsdtBalance } = require('./binanceTrader');
+const { getSymbolInfo, getUsdtBalance, getBalanceInfo } = require('./binanceTrader');
+const { isTop50Symbol, getMarketCapRank } = require('./confluenceScorer');
 const { isIpBanned }              = require('./rateLimitGuard');
 const { log }                     = require('./logger');
 
@@ -88,9 +89,8 @@ async function fetchOrderbookMicrostructure(symbol, isLong) {
   return { spreadPct: parseFloat(spreadPct.toFixed(4)), orderbookWall };
 }
 
-const FIXED_COINS = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LINK', 'TON', 'SUI', 'APT', 'NEAR'];
-const MIN_SCORE_TIER1 = 7.0; // Tier 1: BTC, ETH, Top coin >= 7.0đ
-const MIN_SCORE_TIER2 = 8.0; // Tier 2: Altcoins >= 8.0đ
+const MIN_SCORE_TIER1 = parseFloat(process.env.MIN_CONFLUENCE_SCORE_TIER1 || '7.0'); // Tier 1: BTC, ETH, Top 50 >= 7.0đ
+const MIN_SCORE_TIER2 = parseFloat(process.env.MIN_CONFLUENCE_SCORE_TIER2 || '8.0'); // Tier 2: Altcoins >= 8.0đ
 const MAX_CONCURRENT_NEW_TRADES = 2; // Giới hạn tối đa 2 setup mới mỗi lượt quét
 
 const _loggedSignals = new Map();
@@ -181,7 +181,7 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
   const symbol = setup.symbol;
   const direction = setup.direction;
   const score = setup.total;
-  const isTier1 = FIXED_COINS.includes(symbol);
+  const isTier1 = isTop50Symbol(symbol);
   const rankTierLabel = isTier1 ? 'Tier 1 Top 50' : 'Tier 2 Altcoin';
 
   const majorPolicy = getMajorLevelTradePolicy(symbol, direction);
@@ -279,7 +279,7 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
   const effGridWidth = setup.gridWidthPct || (sig369?.step && currentPrice > 0 ? (sig369.step / currentPrice) * 100 : null);
   const realRank = setup.marketCapRank
     || marketData?.topCoins?.find(c => c.symbol === symbol)?.rank
-    || (isTier1 ? 20 : 180);
+    || getMarketCapRank(symbol);
   try {
     const symInfo = await getSymbolInfo(symbol).catch(() => null);
     symTickSize = symInfo?.tickSize || null;
@@ -295,16 +295,23 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
       }
     }
 
-    const tradeSizePct = parseFloat(process.env.TRADE_SIZE_PCT || '0');
+    // Đồng bộ 1 công thức Margin NAV (walletBalance clamped theo availableBalance * 0.95) giữa signalEngine và binanceTrader.calcQty
+    const tradeSizePct = parseFloat(process.env.TRADE_SIZE_PCT || '5');
     let customMargin = null;
     if (tradeSizePct > 0) {
       try {
-        const bal = await getUsdtBalance();
-        if (bal > 0) {
-          const raw = (bal * tradeSizePct) / 100;
+        const bInfo = typeof getBalanceInfo === 'function'
+          ? await getBalanceInfo()
+          : { availableBalance: await getUsdtBalance(), walletBalance: await getUsdtBalance() };
+        const navBal = bInfo.walletBalance > 0 ? bInfo.walletBalance : bInfo.availableBalance;
+        const availBal = bInfo.availableBalance || 0;
+        if (navBal > 0) {
+          const raw = (navBal * tradeSizePct) / 100;
           const minU = parseFloat(process.env.TRADE_MIN_USDT || '5');
           const maxU = parseFloat(process.env.TRADE_MAX_USDT || '200');
-          customMargin = Math.min(Math.max(raw, minU), maxU, bal);
+          const clamped = Math.min(Math.max(raw, minU), maxU);
+          customMargin = availBal > 0 ? Math.min(clamped, availBal * 0.95) : clamped;
+          customMargin = parseFloat(customMargin.toFixed(2));
         }
       } catch (_) {}
     }
@@ -458,7 +465,7 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
     }
   }
 
-  // Maker Guard: tránh đặt LIMIT BUY cao hơn markPrice > 0.15% (khớp ngay thành Taker khi cản đang vỡ)
+  // Maker Guard: chặn đặt LIMIT nếu giá đã đâm thủng > 0.15%, và tự snap 0.05% sau markPrice nếu 0 < punctured <= 0.15% (đồng bộ bot-h4 giữ phí Maker)
   if (liveMarkPrice && liveMarkPrice > 0) {
     const puncturedPct = direction === 'LONG'
       ? ((entryPrice - liveMarkPrice) / entryPrice) * 100
@@ -467,6 +474,28 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
       _engineScanStats.rejectGatekeeper++;
       log.system(`[AutoTrade] 🛑 [Maker Guard] ${symbol} (${direction}): Giá $${liveMarkPrice} đã đâm thủng mốc $${entryPrice} (${puncturedPct.toFixed(2)}% > 0.15%) — bỏ qua để tránh khớp Taker.`);
       return null;
+    } else if (puncturedPct > 0) {
+      const rawSnapped = direction === 'LONG' ? liveMarkPrice * 0.9995 : liveMarkPrice * 1.0005;
+      let snappedVal = null;
+      if (symTickSize && symTickSize > 0) {
+        const decTick = Math.min(8, Math.max(0, Math.round(-Math.log10(symTickSize))));
+        const rounded = direction === 'LONG'
+          ? Math.floor(rawSnapped / symTickSize) * symTickSize
+          : Math.ceil(rawSnapped / symTickSize) * symTickSize;
+        snappedVal = Number(rounded.toFixed(decTick));
+      } else {
+        const dec = entryPrice >= 100 ? 2 : (entryPrice >= 1 ? 4 : 6);
+        snappedVal = Number(rawSnapped.toFixed(dec));
+      }
+      const validSnap = snappedVal > 0 && (
+        direction === 'LONG'
+          ? (snappedVal > tierSetup.slPrice && snappedVal < tierSetup.tpPrice)
+          : (snappedVal < tierSetup.slPrice && snappedVal > tierSetup.tpPrice)
+      );
+      if (validSnap) {
+        log.system(`[AutoTrade] 🛡️ [Maker Guard Snap] ${symbol} (${direction}): Giá $${liveMarkPrice} vừa chớm qua mốc $${entryPrice} (${puncturedPct.toFixed(2)}% <= 0.15%) → Kéo Entry về $${snappedVal} giữ Maker.`);
+        entryPrice = snappedVal;
+      }
     }
   }
 
@@ -609,6 +638,7 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
     leverage: tierSetup.leverage,
     margin: finalMargin,
     marginMult: majorPolicy?.marginMult || 1.0,
+    targetLossUSD: tierSetup.targetLossUSD || 3.0,
     confluenceScore: score,
     confidence: setup.confidence || 75,
     rrRatio: tierSetup.rrRatio,
@@ -643,7 +673,7 @@ async function tryRegisterConfluenceNearMissShadow(setup, marketData = null) {
   const symbol = String(setup.symbol).replace('USDT', '').toUpperCase();
   const direction = String(setup.direction || setup.signal || 'LONG').toUpperCase();
   const score = Number(setup.total ?? setup.score ?? 0);
-  const isTier1 = FIXED_COINS.includes(symbol);
+  const isTier1 = isTop50Symbol(symbol);
   const rankTierLabel = isTier1 ? 'Tier 1 Top 50' : 'Tier 2 Altcoin';
 
   const majorPolicy = getMajorLevelTradePolicy(symbol, direction);
@@ -695,7 +725,7 @@ async function tryRegisterConfluenceNearMissShadow(setup, marketData = null) {
   const effGridWidth = setup.gridWidthPct || (sig369?.step && currentPrice > 0 ? (sig369.step / currentPrice) * 100 : null);
   const realRank = setup.marketCapRank
     || marketData?.topCoins?.find(c => c.symbol === symbol)?.rank
-    || (isTier1 ? 20 : 180);
+    || getMarketCapRank(symbol);
 
   let tierSetup = null;
   try {
@@ -806,10 +836,11 @@ async function processCandidateSetups(allScores, marketData = null, topCap = MAX
     } catch (_) {}
   }
 
-  // Ghi nhận log Confluence Filter và Pass tương tự bot-h4
+  // Ghi nhận log Confluence Filter và Pass tương tự bot-h4 (đồng bộ Top 50 + majorPolicy.minScoreDelta)
   for (const s of allScores.slice(0, 10)) {
-    const isTier1 = FIXED_COINS.includes(s.symbol);
-    const minRequired = isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2;
+    const isTier1 = isTop50Symbol(s.symbol);
+    const majorPolLog = getMajorLevelTradePolicy(s.symbol, s.direction);
+    const minRequired = (isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2) + (majorPolLog.minScoreDelta || 0);
     const rankTierLabel = isTier1 ? 'Tier 1 Top 50' : 'Tier 2 Altcoin';
     const marginStr = estMargin
       ? `$${estMargin.toFixed(2)}`
@@ -843,8 +874,9 @@ async function processCandidateSetups(allScores, marketData = null, topCap = MAX
     if (s.disqualified) return false;
     if (isShadowPositionActive(s.symbol, s.direction)) return false;
     if (_isVetoInCooldown(s.symbol, s.direction)) return false;
-    const isTier1 = FIXED_COINS.includes(s.symbol);
-    const minRequired = isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2;
+    const isTier1 = isTop50Symbol(s.symbol);
+    const majorPolElig = getMajorLevelTradePolicy(s.symbol, s.direction);
+    const minRequired = (isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2) + (majorPolElig.minScoreDelta || 0);
     return s.total >= minRequired;
   });
 
@@ -878,7 +910,7 @@ async function processCandidateSetups(allScores, marketData = null, topCap = MAX
         if (!s || s.disqualified) return false;
         if (isShadowPositionActive(s.symbol, s.direction)) return false;
         if (_isVetoInCooldown(s.symbol, s.direction)) return false;
-        const isTier1 = FIXED_COINS.includes(s.symbol);
+        const isTier1 = isTop50Symbol(s.symbol);
         const majorPol = getMajorLevelTradePolicy(s.symbol, s.direction);
         if (majorPol.blockToShadow) return false;
         const effMin = (isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2) + (majorPol.minScoreDelta || 0);
@@ -906,11 +938,11 @@ async function evaluatePendingLimitGatekeeper(trade, scoreObj, marketData = null
   const symbol = String(trade.symbol || '').toUpperCase().replace(/USDT$/, '');
   const direction = String(trade.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
   const entryPrice = Number(trade.entryPrice || 0);
-  const isTier1 = FIXED_COINS.includes(symbol);
+  const isTier1 = isTop50Symbol(symbol);
   const ta = marketData?.ta?.[symbol] || null;
   const realRank = trade.marketCapRank
     || marketData?.topCoins?.find(c => c.symbol === symbol)?.rank
-    || (isTier1 ? 20 : 180);
+    || getMarketCapRank(symbol);
 
   const symInfo = await getSymbolInfo(symbol).catch(() => null);
   const symTickSize = symInfo?.tickSize || null;

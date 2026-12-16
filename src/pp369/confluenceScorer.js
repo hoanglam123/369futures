@@ -190,7 +190,6 @@ function calcMACD(closes) {
   let e26 = closes.slice(0, 26).reduce((a, b) => a + b) / 26;
   for (let i = 12; i < 26; i++) {
     e12 = closes[i] * k12 + e12 * (1 - k12);
-    e26 = closes[i] * k26 + e26 * (1 - k26);
   }
 
   const macdLine = [];
@@ -208,14 +207,16 @@ function calcMACD(closes) {
     sigLine.push(sig);
   }
 
-  const n = macdLine.length - 1;
-  const currM = macdLine[n], currS = sigLine[n];
-  const prevM = macdLine[n - 1], prevS = sigLine[n - 1];
+  const nm = macdLine.length - 1;
+  const ns = sigLine.length - 1;
+  const currM = macdLine[nm], currS = sigLine[ns];
+  const prevM = nm >= 1 ? macdLine[nm - 1] : currM;
+  const prevS = ns >= 1 ? sigLine[ns - 1] : currS;
   return {
     macd: currM, signal: currS, histogram: currM - currS,
     trend: currM > currS ? 'BULLISH' : 'BEARISH',
-    crossover: prevM < prevS && currM >= currS ? 'GOLDEN_CROSS' :
-      prevM > prevS && currM <= currS ? 'DEATH_CROSS' : null,
+    crossover: (ns >= 1 && prevM < prevS && currM >= currS) ? 'GOLDEN_CROSS' :
+      (ns >= 1 && prevM > prevS && currM <= currS) ? 'DEATH_CROSS' : null,
   };
 }
 
@@ -434,7 +435,7 @@ function calcTAFromKlines(symbol, raw1h, raw4h, raw1d, raw1w) {
 // ─── TẦNG 3: BỘ CHẤM ĐIỂM HỢP LƯU ĐỊNH LƯỢNG (0 - 10đ) ─────────────────────────
 
 // 1. TA Scoring (Tối đa 3.5đ)
-function scoreTechnical(ta, direction) {
+function scoreTechnical(ta, direction, symDerivatives = null) {
   if (!ta) return { score: 0, reasons: [] };
   const isLong = direction === 'LONG';
   let score = 0;
@@ -598,7 +599,7 @@ function scoreTechnical(ta, direction) {
     }
   }
 
-  // S/R 4H cluster
+  // S/R 4H cluster (+1đ nếu trùng vùng S/R 1D <0.5%, đồng bộ bot-new)
   const sr4hLevels = isLong ? (ta.support4h || []) : (ta.resistance4h || []);
   const sr4hTouches = isLong ? (ta.support4hTouches || []) : (ta.resistance4hTouches || []);
   if (sr4hLevels.length && price) {
@@ -606,8 +607,10 @@ function scoreTechnical(ta, direction) {
     const distPct4h = Math.abs(price - closest4h) / price * 100;
     const touches4h = sr4hTouches[0] || 1;
     if (distPct4h < 0.3) {
-      score += 2;
-      reasons.push(`Tại S/R 4H (${distPct4h.toFixed(1)}%, ${touches4h}x test) (+2)`);
+      const same1d = srLevels.length && Math.abs(closest4h - srLevels[0]) / closest4h < 0.005;
+      const pts = same1d ? 3 : 2;
+      score += pts;
+      reasons.push(`Tại S/R 4H (${distPct4h.toFixed(1)}%, ${touches4h}x test${same1d ? ' + trùng 1D' : ''}) (+${pts})`);
     } else if (distPct4h < 0.8) {
       score += 1;
       reasons.push(`Gần S/R 4H (${distPct4h.toFixed(1)}%, ${touches4h}x test) (+1)`);
@@ -639,6 +642,14 @@ function scoreTechnical(ta, direction) {
     else if (!isLong && ta.bb.pctB > 85) { score += 1; reasons.push(`BB %B=${ta.bb.pctB.toFixed(0)}% overbought (+1)`); }
   }
 
+  // OI divergence penalty (đồng bộ bot-new): giá trên EMA25 nhưng OI giảm mạnh < -5% -> phân kỳ dòng tiền (-2đ)
+  const oiChgPct = (typeof ta.oi?.change24h === 'number')
+    ? ta.oi.change24h
+    : (typeof symDerivatives?.oi?.changePct === 'number' ? symDerivatives.oi.changePct : null);
+  if (isLong && oiChgPct != null && oiChgPct < -5 && ta.ema?.e25 && price > ta.ema.e25) {
+    score -= 2;
+    reasons.push(`OI giảm ${oiChgPct.toFixed(1)}% khi giá tăng → phân kỳ dòng tiền (-2)`);
+  }
 
   return { score, reasons };
 }
@@ -778,7 +789,7 @@ function scoreSetup(symbol, direction, ta, whaleData, derivatives, fundingRates,
   }
 
   // 2. Chấm từng nhóm
-  const taResult = scoreTechnical(ta, direction);
+  const taResult = scoreTechnical(ta, direction, derivatives?.[cleanSym] || null);
   const whaleResult = scoreWhale(cleanSym, direction, whaleData);
   const derivResult = scoreDerivatives(cleanSym, direction, derivatives);
   const sentResult = scoreSentiment(direction, fearGreed, social);

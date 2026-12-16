@@ -836,13 +836,20 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
     skipForInteraction.set('volume', riskInteraction);
     skipForInteraction.set('oi_change', riskInteraction);
   } else if (riskInteraction === 'INTERACTION_HIGH_VOLATILITY_WEAK_SETUP') {
-    // 🛡️ DE-DUPLICATE MULTI-PENALTY:
-    // Đã tính rủi ro biến động ở h1_volatility & m15_volatility riêng lẻ,
-    // bỏ qua INTERACTION_HIGH_VOLATILITY_WEAK_SETUP để triệt tiêu hoàn toàn cơ chế phạt kép 2-3 lần vào cùng một rủi ro!
-    skipForInteraction.set('risk_interaction', 'h1_m15_volatility');
+    // 🛡️ DE-DUPLICATE MULTI-PENALTY (đồng bộ bot-new):
+    // Volatility + Counter-train đã được gom vào risk_interaction (0.50),
+    // bỏ qua m15_volatility và candle_momentum (0.30) để không bóp oan 2x so với bot-new!
+    skipForInteraction.set('m15_volatility', riskInteraction);
+    skipForInteraction.set('candle_momentum', riskInteraction);
   } else if (riskInteraction === 'INTERACTION_STALE_BOUNCE_RUNAWAY') {
     // 🛡️ Khi đã có INTERACTION_STALE_BOUNCE_RUNAWAY tổng hợp, bỏ qua pre_entry_bounce riêng lẻ để tránh phạt âm 2 lần
     skipForInteraction.set('pre_entry_bounce', riskInteraction);
+  } else if (riskInteraction === 'INTERACTION_PUNCTURE_RUNAWAY') {
+    // 🛡️ Khử phạt kép (đồng bộ bot-new): INTERACTION_PUNCTURE_RUNAWAY đã bao trùm toàn bộ cụm đâm thủng H1/M15
+    skipForInteraction.set('puncture_interaction', riskInteraction);
+    skipForInteraction.set('h1_candle_geometry', riskInteraction);
+    skipForInteraction.set('m15_candle_geometry', riskInteraction);
+    skipForInteraction.set('candle_shape', riskInteraction);
   }
 
   // 🛡️ DOUBLE-COUNTING PREVENTION CHO THẾ NẾN:
@@ -850,7 +857,7 @@ function evaluateSignalWithAI(sig, rawMarketData = null) {
   // Khi một trạng thái đâm lụt/rút chân đã capture bởi puncture_interaction, bỏ qua
   // các feature thành phần để tránh nhân dồn phạt/thưởng tới 3-4 lần!
   const punctureInteraction = features['puncture_interaction'];
-  if (punctureInteraction && punctureInteraction !== 'INTERACTION_PUNCTURE_NORMAL') {
+  if (punctureInteraction && punctureInteraction !== 'INTERACTION_PUNCTURE_NORMAL' && !skipForInteraction.has('puncture_interaction')) {
     skipForInteraction.set('h1_candle_geometry', punctureInteraction);
     skipForInteraction.set('m15_candle_geometry', punctureInteraction);
     skipForInteraction.set('candle_shape', punctureInteraction);

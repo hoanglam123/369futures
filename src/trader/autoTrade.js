@@ -799,6 +799,40 @@ async function getBinanceFundingRates() {
 let _lastBtcTA = null;
 let _lastBtcTATime = 0;
 
+// Tái sử dụng 0-weight file data/w1_history_cache.json (chỉ giữ 2 nến W1 gần nhất/coin trong RAM < 20KB) cho Weekly Pivot
+const W1_CACHE_FILE_H4 = path.join(process.cwd(), 'data', 'w1_history_cache.json');
+let _w1TailCache = new Map();
+let _w1CacheMtimeMs = 0;
+let _w1CacheLastCheckMs = 0;
+
+function getCachedW1Candles(sym) {
+  const cleanSym = String(sym || '').toUpperCase().replace(/USDT$/, '');
+  if (!cleanSym) return null;
+  const now = Date.now();
+  if (now - _w1CacheLastCheckMs >= 5 * 60 * 1000 || _w1TailCache.size === 0) {
+    _w1CacheLastCheckMs = now;
+    try {
+      if (fs.existsSync(W1_CACHE_FILE_H4)) {
+        const stat = fs.statSync(W1_CACHE_FILE_H4);
+        if (stat.mtimeMs !== _w1CacheMtimeMs) {
+          const parsed = JSON.parse(fs.readFileSync(W1_CACHE_FILE_H4, 'utf8'));
+          const items = parsed?.items && typeof parsed.items === 'object' ? parsed.items : parsed;
+          const nextMap = new Map();
+          for (const [k, v] of Object.entries(items || {})) {
+            const arr = Array.isArray(v?.candles) ? v.candles : (Array.isArray(v) ? v : null);
+            if (arr && arr.length >= 2) {
+              nextMap.set(k.toUpperCase().replace(/USDT$/, ''), arr.slice(-2));
+            }
+          }
+          _w1TailCache = nextMap;
+          _w1CacheMtimeMs = stat.mtimeMs;
+        }
+      }
+    } catch (_) {}
+  }
+  return _w1TailCache.get(cleanSym) || null;
+}
+
 async function getBtcTA() {
   const now = Date.now();
   if (_lastBtcTA && (now - _lastBtcTATime < 3 * 60 * 1000)) {
@@ -811,7 +845,8 @@ async function getBtcTA() {
       fetchBinanceKlines('BTC', '1d', null, 220).catch(() => null),
     ]);
     if (k4h && k4h.length >= 20) {
-      _lastBtcTA = calcTAFromKlines('BTC', k1h, k4h, k1d, null);
+      const k1w = getCachedW1Candles('BTC');
+      _lastBtcTA = calcTAFromKlines('BTC', k1h, k4h, k1d, k1w);
       _lastBtcTATime = now;
       try { btcMajorLevelGuard.updateFromBtcH4Candles(k4h, { btcTA: _lastBtcTA }); } catch (_) {}
       return _lastBtcTA;
@@ -837,7 +872,8 @@ async function getSymbolTA(sym) {
       fetchBinanceKlines(sym, '1d', null, 220).catch(() => null),
     ]);
     if (k4h && k4h.length >= 20) {
-      const ta = calcTAFromKlines(sym, k1h, k4h, k1d, null);
+      const k1w = getCachedW1Candles(sym);
+      const ta = calcTAFromKlines(sym, k1h, k4h, k1d, k1w);
       if (_symbolTACache.size > 200) {
         const firstKey = _symbolTACache.keys().next().value;
         if (firstKey) _symbolTACache.delete(firstKey);
@@ -920,12 +956,15 @@ function getDynamicRiskProfile(rank, winProb, score = null, baseLossUSD = 7.5) {
   let tpRatio = baseRr;
   let grade = 'B (Solid Quality)';
 
-  // Phân hạng động theo mức độ vượt trội của tín hiệu so với ngưỡng chuẩn AI:
+  // Phân hạng động theo mức độ vượt trội của tín hiệu so với ngưỡng chuẩn AI
+  // Cân chỉnh TP gọn thực dụng (1.50R–1.75R thay vì kéo xa 2.0R dễ quay đầu về BE như bot-new đang chốt hiệu quả)
+  const gradeSTp = parseFloat(process.env.DYNAMIC_TP_GRADE_S || '1.75');
+  const gradeATp = parseFloat(process.env.DYNAMIC_TP_GRADE_A || '1.60');
   if (wp >= optTh + 5.0 || (rk <= 10 && wp >= optTh + 2.0)) {
-    tpRatio = Math.max(baseRr, 2.0);
+    tpRatio = Math.max(baseRr, gradeSTp);
     grade = 'S (Super Sniper)';
   } else if (wp >= optTh + 2.0 || (rk <= 50 && wp >= optTh + 1.0)) {
-    tpRatio = Math.max(baseRr, 1.75);
+    tpRatio = Math.max(baseRr, gradeATp);
     grade = 'A (High Quality)';
   } else if (wp >= optTh) {
     tpRatio = Math.max(baseRr, 1.50);
@@ -3601,8 +3640,12 @@ async function startAutoTrade(coins) {
                     }
                     activeTradesMetadata[sym] = targetMeta;
                     saveActiveTradesMetadata();
-                    const winPct = aiEval && typeof aiEval.winProbability === 'number' ? (aiEval.winProbability * 100).toFixed(1) : '?';
-                    const thPct = aiEval && typeof aiEval.approvalThreshold === 'number' ? (aiEval.approvalThreshold * 100).toFixed(1) : '50.0';
+                    const rawWp = aiEval && typeof aiEval.winProbability === 'number' ? aiEval.winProbability : null;
+                    const winPct = rawWp !== null ? (rawWp <= 1 ? rawWp * 100 : rawWp).toFixed(1) : '?';
+                    const rawTh = aiEval && typeof aiEval.threshold === 'number'
+                      ? aiEval.threshold
+                      : (aiEval && typeof aiEval.approvalThreshold === 'number' ? aiEval.approvalThreshold : null);
+                    const thPct = rawTh !== null ? (rawTh <= 1 ? rawTh * 100 : rawTh).toFixed(1) : '47.0';
                     log.system(`[AutoTrade] ♻️ [PendingLimit Re-Eval 2H] ${sym} (${direction}) ĐẠT CHUẨN (Score ${reevalScore.toFixed(1)}đ >= ${minRequiredScore}đ | AI ${winPct}% [ngưỡng ${thPct}%]) → Giữ tiếp LIMIT @ $${reevalEntry} (lần ${targetMeta.pendingReevalCount}, chờ ${waitHoursStr}h)`);
                   } else {
                     // Kiểm tra lần cuối xem vị thế đã kịp khớp trong lúc fetch dữ liệu không
@@ -4108,7 +4151,7 @@ async function startAutoTrade(coins) {
       if (isRealTradingSuspended()?.isSuspended) continue;
       if (btcWaveHarvest.checkWhipsawEntryFreeze(sym)?.blocked) continue;
       const btcFlashRevCheck = checkBtcFlashGatekeeper(rev.direction);
-      if (btcFlashRevCheck?.isBlocked) continue;
+      if (!BTC_FLASH_EXEMPT_SYMBOLS.has(sym) && btcFlashRevCheck?.isLocked) continue;
 
       inFlightReversals.add(sym);
       try {
@@ -9036,4 +9079,5 @@ module.exports = {
   msUntilNextHalfHourSlot,
   applyBorderlineCompactTp,
   checkTrailingSL,
+  getCachedW1Candles,
 };

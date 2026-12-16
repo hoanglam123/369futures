@@ -989,14 +989,17 @@ async function checkPendingAutoEntry(prices) {
     const isLong = t.direction === 'LONG';
 
     // Chốt chặn rủi ro đầy đủ trước khi bắn MARKET
+    const cleanSym = String(t.symbol || '').toUpperCase().replace(/USDT$/i, '');
+    const isCommodityExempt = cleanSym === 'PAXG' || cleanSym === 'XAU' || cleanSym === 'XAG';
     if (isDirectionLocked && isDirectionLocked(t.direction)?.isLocked) continue;
-    if (isSymbolInCooldown && isSymbolInCooldown(t.symbol)?.inCooldown) continue;
+    const cdRes = isSymbolInCooldown ? isSymbolInCooldown(t.symbol) : false;
+    if (cdRes === true || cdRes?.inCooldown) continue;
     if (isLevelBounceCooldown && isLevelBounceCooldown(t.symbol, t.targetLevel || t.entryPrice)) continue;
     if (btcWaveHarvest.checkWhipsawEntryFreeze(t.symbol)?.blocked) continue;
     try { if (require('./btcMajorLevelGuard').getMajorLevelTradePolicy(t.symbol, t.direction)?.blockToShadow) continue; } catch (_) {}
-    if (flashStatus?.active) {
-      if (isLong && flashStatus.isLongLocked) continue;
-      if (!isLong && flashStatus.isShortLocked) continue;
+    if (!isCommodityExempt && flashStatus?.activeFlash) {
+      if (isLong && flashStatus.activeFlash === 'FLASH_DUMP') continue;
+      if (!isLong && flashStatus.activeFlash === 'FLASH_PUMP') continue;
     }
 
     // Điều kiện 1: giá không được xấu hơn entry khuyến nghị
@@ -1069,7 +1072,7 @@ async function checkPendingAutoEntry(prices) {
       slLine +
       `💵 Balance còn: <b>${result.balance.toFixed(2)} USDT</b>\n` +
       `━━━━━━━━━━━━━━━━\n` +
-      `<i>${bestImprovePct > 0 ? `Giá tốt hơn entry ${bestImprovePct.toFixed(2)}%` : `Giá đúng vùng entry`} — vào MARKET thay lệnh chờ (Dual Bracket on-exchange)</i>`,
+      `<i>${bestDistPct > 0 ? `Giá tốt hơn entry ${bestDistPct.toFixed(2)}%` : `Giá đúng vùng entry`} — vào MARKET thay lệnh chờ (Dual Bracket on-exchange)</i>`,
     ], 1500, NEWS_CHAT_ID).catch(() => {});
   } else {
     // Lỗi API tạm thời (network, timeout...) → KHÔNG set marketEntryFailed, sẽ retry lần sau
@@ -3856,8 +3859,9 @@ try {
       btcWaveHarvest.recordBtcFlashEvent(evt);
     } catch (_) {}
     if (evt?.directionToCancel) {
-      cancelPendingLimitsForFlash(evt.directionToCancel, evt.reason || evt.activeFlash)
-        .catch(e => log.warn(`[BTC Flash Guard] Lỗi hủy pending limits: ${e.message}`));
+      cancelPendingLimitsForFlash(evt.directionToCancel, evt.reason || evt.activeFlash, {
+        exemptSymbols: new Set(['PAXG', 'XAU', 'XAG']),
+      }).catch(e => log.warn(`[BTC Flash Guard] Lỗi hủy pending limits: ${e.message}`));
     }
     if (activeTrades.some(t => t.status === 'active')) {
       checkAndRunBigBtcWaveHarvest({ forceBtcFetch: true })
@@ -3978,7 +3982,7 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
     errors: [],
   };
 
-  // 1. Hủy toàn bộ lệnh LIMIT chờ khớp (cùng chiều bị đe dọa, hoặc CẢ 2 CHIỀU khi WHIPSAW_STORM)
+  // 1. Hủy toàn bộ lệnh LIMIT chờ khớp (cùng chiều bị đe dọa, hoặc CẢ 2 CHIỀU khi WHIPSAW_STORM; luôn miễn trừ PAXG/XAU/XAG)
   const cancelRes = await cancelPendingLimitsForFlash(
     threatenedSide,
     `${isWhipsaw ? 'WHIPSAW_STORM' : 'WAVE_REVERSAL'} (${evalResult.reversalReason})`,
@@ -3987,17 +3991,16 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
       client: traderEnabled ? trader : null,
       skipSave: Boolean(opts.skipSave),
       silent: true,
-      exemptSymbols: isWhipsaw ? WHIPSAW_EXEMPT : null,
+      exemptSymbols: WHIPSAW_EXEMPT,
     }
   );
   summary.canceledLimits = cancelRes?.cancelled || [];
 
   const filledSide = list.filter(t => {
     if (!t || t.status !== 'active' || t.entryFilled === false) return false;
-    if (threatenedSide === 'BOTH') {
-      const cleanSym = String(t.symbol || '').toUpperCase().replace(/USDT$/i, '');
-      return !WHIPSAW_EXEMPT.has(cleanSym);
-    }
+    const cleanSym = String(t.symbol || '').toUpperCase().replace(/USDT$/i, '');
+    if (WHIPSAW_EXEMPT.has(cleanSym)) return false;
+    if (threatenedSide === 'BOTH') return true;
     return t.direction === threatenedSide;
   });
 

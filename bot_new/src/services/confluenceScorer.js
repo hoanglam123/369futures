@@ -12,14 +12,66 @@
  * không tự tính toán lại (tránh hallucination số liệu).
  */
 
+const fs = require('fs');
+const path = require('path');
 const { score369Method } = require('../pp369');
 let _btcMajorGuard = null;
 try { _btcMajorGuard = require('./btcMajorLevelGuard'); } catch (_) {}
 
-// ─── Leverage calculator ──────────────────────────────────────────────────────
+// ─── Unified Top 50 MarketCap Tier (đồng bộ 100% với bot-h4 qua data/market_cap_top.json) ───
 
 const BTC_ETH = new Set(['BTC', 'ETH']);
-const TOP20   = new Set(['BNB', 'SOL', 'XRP', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LINK', 'TON', 'DOT', 'SUI', 'APT', 'ATOM', 'NEAR', 'ICP']);
+const CORE_TOP50_SYMBOLS = new Set([
+  'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LINK',
+  'SUI', 'APT', 'NEAR', 'ICP', 'SHIB', 'DOT', 'BCH', 'UNI', 'LTC', 'PEPE',
+  'FET', 'POL', 'RENDER', 'XLM', 'AAVE', 'TAO', 'TIA', 'INJ', 'SEI', 'STX',
+  'FIL', 'ARB', 'OP', 'KAS', 'ATOM', 'WIF', 'BONK', 'FLOKI', 'RUNE', 'FTM',
+  'MKR', 'IMX', 'GRT', 'ALGO', 'SAND', 'MANA', 'THETA', 'JUP', 'ENA', 'PENDLE',
+]);
+
+const SHARED_MARKET_CAP_FILE = path.resolve(__dirname, '..', '..', '..', 'data', 'market_cap_top.json');
+let _mcRankMap = null;
+let _mcMtimeMs = 0;
+let _mcLastCheckMs = 0;
+
+function _loadMarketCapRanks() {
+  const now = Date.now();
+  if (_mcRankMap && (now - _mcLastCheckMs < 5 * 60 * 1000)) return _mcRankMap;
+  _mcLastCheckMs = now;
+  try {
+    if (fs.existsSync(SHARED_MARKET_CAP_FILE)) {
+      const stat = fs.statSync(SHARED_MARKET_CAP_FILE);
+      if (!_mcRankMap || stat.mtimeMs !== _mcMtimeMs) {
+        const parsed = JSON.parse(fs.readFileSync(SHARED_MARKET_CAP_FILE, 'utf8'));
+        const rankMap = parsed?.rankMap && typeof parsed.rankMap === 'object' ? parsed.rankMap : {};
+        _mcRankMap = rankMap;
+        _mcMtimeMs = stat.mtimeMs;
+      }
+    }
+  } catch (_) {}
+  return _mcRankMap || {};
+}
+
+function getMarketCapRank(symbol) {
+  if (!symbol) return 999;
+  const cleanSym = String(symbol).toUpperCase().replace(/USDT$/, '');
+  const map = _loadMarketCapRanks();
+  const rk = Number(map[cleanSym]);
+  if (Number.isFinite(rk) && rk > 0) return rk;
+  if (cleanSym === 'BTC') return 1;
+  if (cleanSym === 'ETH') return 2;
+  if (CORE_TOP50_SYMBOLS.has(cleanSym)) return 35;
+  return 999;
+}
+
+function isTop50Symbol(symbol) {
+  if (!symbol) return false;
+  const cleanSym = String(symbol).toUpperCase().replace(/USDT$/, '');
+  if (BTC_ETH.has(cleanSym) || CORE_TOP50_SYMBOLS.has(cleanSym)) return true;
+  return getMarketCapRank(cleanSym) <= 50;
+}
+
+// ─── Leverage calculator ──────────────────────────────────────────────────────
 
 /**
  * Tính max leverage dựa trên ATR (volatility thực tế), tier coin, verdict và regime.
@@ -35,14 +87,15 @@ const TOP20   = new Set(['BNB', 'SOL', 'XRP', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LIN
  *   2.5-4%   → 3x
  *   > 4%     → 2x (altcoin biến động mạnh)
  *
- * Coin tier cap (hard ceiling bất kể ATR):
- *   BTC/ETH → 10x | Top 20 → 5x | Altcoin → 3x
+ * Coin tier cap (hard ceiling bất kể ATR, đồng bộ bot-h4):
+ *   BTC/ETH → 10x | Tier 1 Top 50 → 7x | Altcoin → 3x
  *
  * Điều chỉnh thêm:
  *   Regime VOLATILE → hard cap 2x
  *   Verdict CAUTIOUS → giảm thêm 2x
  */
 function calcMaxLeverage(ta, verdict, symbol) {
+  const cleanSym = String(symbol || '').toUpperCase().replace(/USDT$/, '');
   const atrPct = ta?.atrPct;
 
   // Base từ ATR
@@ -54,10 +107,10 @@ function calcMaxLeverage(ta, verdict, symbol) {
   else if (atrPct < 4)        maxLev = 3;
   else                         maxLev = 2;
 
-  // Coin tier hard ceiling
-  if (BTC_ETH.has(symbol))      maxLev = Math.min(maxLev, 10);
-  else if (TOP20.has(symbol))   maxLev = Math.min(maxLev, 5);
-  else                           maxLev = Math.min(maxLev, 3);
+  // Coin tier hard ceiling (đồng bộ bot-h4 & tierSLTP.js)
+  if (BTC_ETH.has(cleanSym))       maxLev = Math.min(maxLev, 10);
+  else if (isTop50Symbol(cleanSym)) maxLev = Math.min(maxLev, 7);
+  else                              maxLev = Math.min(maxLev, 3);
 
   // Regime VOLATILE → không quá 2x (giá có thể spike xuyên SL)
   if (ta?.regime === 'VOLATILE') maxLev = Math.min(maxLev, 2);
@@ -546,4 +599,11 @@ function formatScoresForPrompt(scores) {
   return lines.join('\n');
 }
 
-module.exports = { scoreSetup, scoreAllSetups, formatScoresForPrompt };
+module.exports = {
+  scoreSetup,
+  scoreAllSetups,
+  formatScoresForPrompt,
+  isTop50Symbol,
+  getMarketCapRank,
+  CORE_TOP50_SYMBOLS,
+};

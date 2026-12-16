@@ -21,7 +21,7 @@ const { analyzeMarket } = require('./services/aiAnalysis');
 const { sendMessages, sendErrorAlert } = require('./services/telegram');
 const { buildMarketMessage, buildAnalysisMessage } = require('./formatters/message');
 const { parseTrades, addTrades, registerPromotedTrade, getActiveTrades, setPendingLimitReevalHandler, pruneMonitorCaches } = require('./services/tradeMonitor');
-const { generateQuantitativeTrade, evaluatePendingLimitGatekeeper, processCandidateSetups, consumeEngineScanStats, pruneSignalEngineCaches, MIN_SCORE_TIER1, MIN_SCORE_TIER2 } = require('./services/signalEngine');
+const { generateQuantitativeTrade, tryRegisterConfluenceNearMissShadow, evaluatePendingLimitGatekeeper, processCandidateSetups, consumeEngineScanStats, pruneSignalEngineCaches, MIN_SCORE_TIER1, MIN_SCORE_TIER2 } = require('./services/signalEngine');
 const { pruneExpiredCandleCaches } = require('./services/candleCache');
 const { getAllActiveFuturesSymbols, filterSymbolsByGrid } = require('./services/dynamicUniverse');
 const { parseFundingTrades, addFundingTrades } = require('./services/fundingTracker');
@@ -32,7 +32,7 @@ const { getBTCOnchain } = require('./collectors/onchain');
 const { getRedditSentiment } = require('./collectors/socialSentiment');
 const { log } = require('./services/logger');
 const { getRecentHistoryText } = require('./services/tradeStats');
-const { scoreSetup, scoreAllSetups, formatScoresForPrompt } = require('./services/confluenceScorer');
+const { scoreSetup, scoreAllSetups, formatScoresForPrompt, isTop50Symbol, getMarketCapRank } = require('./services/confluenceScorer');
 const pp369 = require('./pp369');
 pp369.setLogger(log); // dùng logger của project (ghi file data/logs/)
 const {
@@ -923,13 +923,14 @@ async function run369AlertScan() {
             if (s.score.disqualified) {
               _scanWindowStats.rejectHardFilter++;
             } else if (!isSameDir) {
-              const reqMin = isOppositeDir ? MIN_SCORE_REVERSAL : (FIXED_COINS.includes(s.symbol) ? 7.0 : 8.0);
+              const reqMin = isOppositeDir ? MIN_SCORE_REVERSAL : (isTop50Symbol(s.symbol) ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2);
               if (s.score.total < reqMin) _scanWindowStats.rejectScore++;
             }
             return {
               symbol: s.symbol,
               direction: s.signal,
               targetLevel: s.targetLevel || s.price,
+              marketCapRank: getMarketCapRank(s.symbol),
               total: s.score.total,
               verdict: s.score.verdict,
               confidence: s.score.confidence,
@@ -1035,20 +1036,36 @@ async function processSingleSymbolSignal(sym, price) {
     }
 
     const isReversal = activeDir && activeDir !== sig.signal;
-    const minScore = isReversal ? 9.0 : (FIXED_COINS.includes(sym) ? 7.0 : 8.0);
+    const majorPolicyWs = btcMajorLevelGuard.getMajorLevelTradePolicy(sym, sig.signal);
+    const baseMinScore = isTop50Symbol(sym) ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2;
+    const minScore = isReversal ? MIN_SCORE_REVERSAL : (baseMinScore + (majorPolicyWs.minScoreDelta || 0));
     if (score.disqualified) { _scanWindowStats.rejectHardFilter++; return; }
-    if (score.total < minScore) { _scanWindowStats.rejectScore++; return; }
 
-    const candidates = [{
+    const candidateObj = {
       symbol: sym,
       direction: sig.signal,
       targetLevel: sig.targetLevel || price,
+      marketCapRank: getMarketCapRank(sym),
       total: score.total,
       verdict: score.verdict,
       confidence: score.confidence,
       reasons: score.reasons || [],
       disqualified: false
-    }];
+    };
+
+    if (score.total < minScore) {
+      _scanWindowStats.rejectScore++;
+      // Bật Confluence Near-Miss Shadow trên WS Tick 0ms (đồng bộ bot-h4) khi thiếu <= CONFLUENCE_NEAR_MISS_GAP (1.0đ)
+      const rawNearGap = parseFloat(process.env.CONFLUENCE_NEAR_MISS_GAP || '1.0');
+      const nearGap = (Number.isFinite(rawNearGap) && rawNearGap > 0) ? rawNearGap : 0;
+      const gap = minScore - Number(score.total ?? 0);
+      if (!isReversal && !majorPolicyWs.blockToShadow && nearGap > 0 && gap > 0 && gap <= nearGap + 1e-9) {
+        await tryRegisterConfluenceNearMissShadow(candidateObj, { ..._lastMarketData, signals369: { [sym]: sig } }).catch(() => {});
+      }
+      return;
+    }
+
+    const candidates = [candidateObj];
 
     const quantTrades = await processCandidateSetups(candidates, { ..._lastMarketData, signals369: { [sym]: sig } }, 1);
     if (quantTrades.length > 0) {
@@ -1499,7 +1516,10 @@ async function runShadowReevaluation() {
         const sig369Stub = {
           symbol: sym,
           signal: direction,
+          strength: 'strong',
+          touchCount: 0,
           targetLevel: elig.limitEntry,
+          condLevel: cachedLvl?.condLevel || elig.limitEntry,
           currentPrice: markPrice,
           step: cachedLvl?.step || null,
           decimals: cachedLvl?.decimals || null,
@@ -1519,7 +1539,7 @@ async function runShadowReevaluation() {
           sig369Stub
         );
 
-        const isTier1 = FIXED_COINS.includes(sym);
+        const isTier1 = isTop50Symbol(sym);
         const majorPolicyReeval = btcMajorLevelGuard.getMajorLevelTradePolicy(sym, direction);
         if (majorPolicyReeval.blockToShadow) {
           log.system(`[ShadowReEval] ⏭️ ${sym} (${direction}, ${elig.ageMinutes}p): Khóa ngược sóng hồi Mốc To BTC (${majorPolicyReeval.phase})`);
@@ -1681,7 +1701,10 @@ async function reevaluatePendingLimitTrade(trade, currentPrice) {
     const sig369Stub = {
       symbol: sym,
       signal: direction,
+      strength: 'strong',
+      touchCount: 0,
       targetLevel: entryPrice,
+      condLevel: cachedLvl?.condLevel || entryPrice,
       currentPrice: currentPrice || ta.price || entryPrice,
       step: cachedLvl?.step || null,
       decimals: cachedLvl?.decimals || null,
@@ -1701,7 +1724,7 @@ async function reevaluatePendingLimitTrade(trade, currentPrice) {
       sig369Stub
     );
 
-    const isTier1 = FIXED_COINS.includes(sym);
+    const isTier1 = isTop50Symbol(sym);
     const minRequired = isTier1 ? MIN_SCORE_TIER1 : MIN_SCORE_TIER2;
     const totalScore = typeof score?.total === 'number' ? score.total : 0;
 
@@ -1732,7 +1755,7 @@ async function reevaluatePendingLimitTrade(trade, currentPrice) {
         score: totalScore,
         scoreReasons: score?.reasons || [],
         winProbability: aiRes?.winProbability,
-        keyFactors: aiRes?.keyFactors || [],
+        keyFactors: aiRes?.gateResult?.keyFactors || aiRes?.keyFactors || [],
         reason: `AI VETO: ${aiRes?.reason || 'LOW_PROB'}`
       };
     }

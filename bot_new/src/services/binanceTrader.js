@@ -103,8 +103,44 @@ async function api(method, path, params = {}, attempt = 0) {
 // Trả về null nếu symbol không tồn tại trên Binance Futures (đã bị hủy niêm yết, v.v.)
 // BUG FIX: chỉ cache symbol baseAsset+USDT (vd BTCUSDT) để tránh overwrite bởi
 // các contract khác cùng baseAsset (BTCUSD1, BTCUSDT_260626) có precision khác nhau.
+const fs = require('fs');
+const path = require('path');
+
+// Đọc leverageBracket thật từ data/step_sizes.json dùng chung với bot-h4 (0 weight API, cache mtime 5p)
+const SHARED_STEP_SIZES_FILE = path.resolve(__dirname, '../../../data/step_sizes.json');
+let _sharedLevInfo = null;
+let _sharedLevMtime = 0;
+let _sharedLevCheckedAt = 0;
+
+function getSharedMaxExchangeLeverage(symbol) {
+  const sym = String(symbol || '').toUpperCase().replace(/USDT$/, '');
+  if (!sym) return null;
+  const now = Date.now();
+  if (!_sharedLevInfo || (now - _sharedLevCheckedAt >= 5 * 60 * 1000)) {
+    _sharedLevCheckedAt = now;
+    try {
+      if (fs.existsSync(SHARED_STEP_SIZES_FILE)) {
+        const stat = fs.statSync(SHARED_STEP_SIZES_FILE);
+        if (!_sharedLevInfo || stat.mtimeMs !== _sharedLevMtime) {
+          const parsed = JSON.parse(fs.readFileSync(SHARED_STEP_SIZES_FILE, 'utf8'));
+          _sharedLevInfo = parsed?.leverageInfo || {};
+          _sharedLevMtime = stat.mtimeMs;
+        }
+      }
+    } catch (_) {}
+  }
+  const lev = Number(_sharedLevInfo?.[sym]);
+  return (Number.isFinite(lev) && lev > 0) ? Math.floor(lev) : null;
+}
+
 async function getSymbolInfo(symbol) {
-  if (symbolInfoCache.has(symbol)) return symbolInfoCache.get(symbol);
+  if (symbolInfoCache.has(symbol)) {
+    const cached = symbolInfoCache.get(symbol);
+    if (cached && !cached.maxLeverage) {
+      cached.maxLeverage = getSharedMaxExchangeLeverage(symbol) || 20;
+    }
+    return cached;
+  }
   const { data } = await axios.get(`${BASE_URL}/fapi/v1/exchangeInfo`, { timeout: 10000 });
   for (const s of data.symbols) {
     if (s.symbol !== `${s.baseAsset}USDT`) continue;
@@ -118,6 +154,7 @@ async function getSymbolInfo(symbol) {
       minQty:            lotSize ? parseFloat(lotSize.minQty) : null,
       minNotional:       notionalFilter ? parseFloat(notionalFilter.notional || notionalFilter.minNotional || 0) : null,
       tickSize:          priceFilter ? parseFloat(priceFilter.tickSize) : null,
+      maxLeverage:       getSharedMaxExchangeLeverage(s.baseAsset) || 20,
     });
   }
   return symbolInfoCache.get(symbol) || null;
@@ -185,7 +222,7 @@ function roundPrice(price, info) {
 // - Ưu tiên TRADE_SIZE_PCT % Wallet Balance (NAV) để mọi lệnh đều cỡ nhau, vẫn chặn trần theo availableBalance
 // - Capped trong [TRADE_MIN_USDT, TRADE_MAX_USDT] hoặc targetMargin
 // - Bảo vệ giá thanh lý: khi có slPct, TUYỆT ĐỐI không đẩy đòn bẩy vượt quá ngưỡng cháy trước SL
-async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, overrideBalance = null, slPct = null, marginMult = 1.0) {
+async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, overrideBalance = null, slPct = null, marginMult = 1.0, maxRiskLossUSD = null) {
   let balance;
   let navBalance;
   if (overrideBalance !== null && overrideBalance !== undefined) {
@@ -202,17 +239,20 @@ async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, 
     navBalance = bInfo.walletBalance > 0 ? bInfo.walletBalance : bInfo.availableBalance;
   }
 
+  // Đệm an toàn 95% số dư khả dụng (đồng bộ bot-h4) chống lỗi -2019 Margin is insufficient do phí/làm tròn
+  const availCap = balance > 0 ? balance * 0.95 : 0;
+
   let sizeUsdt;
   if (navBalance > BALANCE_THRESHOLD && TRADE_SIZE_PCT > 0) {
     const rawSize = (navBalance * TRADE_SIZE_PCT) / 100;
-    sizeUsdt = Math.min(Math.max(rawSize, TRADE_MIN_USDT), TRADE_MAX_USDT, balance);
+    sizeUsdt = Math.min(Math.max(rawSize, TRADE_MIN_USDT), TRADE_MAX_USDT, availCap);
   } else if (typeof targetMargin === 'number' && targetMargin > 0) {
-    sizeUsdt = Math.min(targetMargin, balance);
+    sizeUsdt = Math.min(targetMargin, availCap);
   } else {
-    sizeUsdt = Math.min(FLAT_TRADE_USDT, balance);
+    sizeUsdt = Math.min(FLAT_TRADE_USDT, availCap);
   }
   if (typeof marginMult === 'number' && marginMult > 0 && marginMult < 1.0) {
-    sizeUsdt = Math.min(balance, Math.max(Math.min(5, sizeUsdt), parseFloat((sizeUsdt * marginMult).toFixed(2))));
+    sizeUsdt = Math.min(availCap, Math.max(Math.min(5, sizeUsdt), parseFloat((sizeUsdt * marginMult).toFixed(2))));
   }
 
   const step = info?.stepSize || Math.pow(10, -(info?.quantityPrecision || 3));
@@ -235,23 +275,30 @@ async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, 
 
   let effectiveLeverage = leverage;
   let notional = sizeUsdt * effectiveLeverage;
+  let wasBumped = false;
 
   if (notional < minRequiredNotional) {
-    const hardCapLev = (symUpper === 'BTC' || symUpper === 'ETH') ? 50 : 25;
-    // Nếu biết slPct thực của lệnh -> khóa trần đòn bẩy chống thanh lý trước SL: 1 / (1.5 * slPct + 1% MMR)
+    // Khóa trần an toàn đồng bộ bot-h4: 25x (BTC/ETH) / 15x (Alt), kết hợp liqSafeCap & maxExchangeLeverage thật của sàn
+    const hardCapLev = (symUpper === 'BTC' || symUpper === 'ETH') ? 25 : 15;
     const liqSafeCap = (typeof slPct === 'number' && slPct > 0)
       ? Math.max(1, Math.floor(1.0 / (1.5 * (slPct / 100) + 0.01)))
       : hardCapLev;
-    const maxSafeBumpLev = Math.min(hardCapLev, liqSafeCap);
+    const exchLev = (typeof info?.maxLeverage === 'number' && info.maxLeverage > 0)
+      ? Math.floor(info.maxLeverage)
+      : (getSharedMaxExchangeLeverage(symUpper) || hardCapLev);
+    const maxSafeBumpLev = Math.max(1, Math.min(hardCapLev, liqSafeCap, exchLev));
     const neededLeverage = Math.ceil(minRequiredNotional / Math.max(sizeUsdt, 0.01));
 
     if (neededLeverage <= maxSafeBumpLev) {
+      if (neededLeverage > effectiveLeverage) wasBumped = true;
       effectiveLeverage = Math.max(effectiveLeverage, neededLeverage);
       notional = sizeUsdt * effectiveLeverage;
     } else {
+      if (maxSafeBumpLev > effectiveLeverage) wasBumped = true;
       effectiveLeverage = Math.max(effectiveLeverage, maxSafeBumpLev);
       const neededMargin = Math.ceil((minRequiredNotional / effectiveLeverage) * 100) / 100;
-      if (neededMargin <= balance) {
+      if (neededMargin <= availCap) {
+        if (neededMargin > sizeUsdt + 0.005) wasBumped = true;
         sizeUsdt = neededMargin;
         notional = sizeUsdt * effectiveLeverage;
       } else {
@@ -268,6 +315,7 @@ async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, 
   if (qty < minValidQty) {
     qty = minValidQty;
     notional = qty * entryPrice;
+    wasBumped = true;
   }
 
   if (qty > 0 && minNotionalFilter > 0 && (qty * entryPrice) < minNotionalFilter - 1e-8) {
@@ -277,13 +325,23 @@ async function calcQty(symbol, entryPrice, leverage, info, targetMargin = null, 
       qty = parseFloat((qty + step).toFixed(decimals));
     }
     notional = qty * entryPrice;
+    wasBumped = true;
   }
 
-  // Hậu kiểm: sau khi bump qty cho minNotionalFilter, bảo đảm margin yêu cầu không vượt quá balance
+  // Hậu kiểm: sau khi bump qty cho minNotionalFilter, bảo đảm margin yêu cầu không vượt quá 95% balance khả dụng
   const finalRequiredMargin = (qty * entryPrice) / Math.max(1, effectiveLeverage);
-  if (qty > 0 && finalRequiredMargin > balance * 1.02) {
-    log.warn(`calcQty: sau làm tròn minNotional, margin yêu cầu $${finalRequiredMargin.toFixed(2)} > số dư $${balance.toFixed(2)} cho ${symbol} — từ chối`);
+  if (qty > 0 && finalRequiredMargin > availCap * 1.02) {
+    log.warn(`calcQty: sau làm tròn minNotional, margin yêu cầu $${finalRequiredMargin.toFixed(2)} > 95% số dư $${balance.toFixed(2)} cho ${symbol} — từ chối`);
     return { qty: 0, sizeUsdt, balance, effectiveLeverage };
+  }
+
+  // Bảo vệ rủi ro cho AutoTrade tự động (đồng bộ bot-h4): chặn nếu bump minNotional làm lỗ SL vượt trần rủi ro cho phép
+  if (wasBumped && qty > 0 && typeof maxRiskLossUSD === 'number' && maxRiskLossUSD > 0 && typeof slPct === 'number' && slPct > 0) {
+    const estSlLossUSD = parseFloat(((qty * entryPrice) * (slPct / 100)).toFixed(2));
+    if (estSlLossUSD > maxRiskLossUSD) {
+      log.warn(`calcQty: lệnh tối thiểu ${symbol} (${qty} ${symbol} ≈ $${(qty * entryPrice).toFixed(2)}) có rủi ro SL ước tính $${estSlLossUSD.toFixed(2)} > trần rủi ro tự động $${maxRiskLossUSD.toFixed(2)} — từ chối an toàn`);
+      return { qty: 0, sizeUsdt, balance, effectiveLeverage, reason: 'BUMP_EXCEEDS_RISK_CAP', estSlLossUSD };
+    }
   }
 
   return { qty, sizeUsdt, balance, effectiveLeverage };
@@ -309,10 +367,20 @@ async function placeNewTrade(trade) {
       return { symbolNotSupported: true };
     }
 
-    // 1. Tính qty (truyền trade.slPct để KHÓA TRẦN đòn bẩy an toàn, không bao giờ cháy trước SL)
+    // 1. Tính qty (truyền trade.slPct để KHÓA TRẦN đòn bẩy an toàn + trần rủi ro tự động maxRiskLossUSD cho AutoTrade)
     const slPctEst = trade.slPct || (slPrice && entryPrice ? Math.abs(entryPrice - slPrice) / entryPrice * 100 : null);
-    const { qty, sizeUsdt, balance, effectiveLeverage } = await calcQty(symbol, entryPrice, leverage, info, trade.margin, null, slPctEst, trade.marginMult || 1.0);
+    let autoMaxRiskLoss = null;
+    if (trade.source !== 'manual_shadow_promote') {
+      const bInfoEst = await getBalanceInfo().catch(() => ({ walletBalance: 0, availableBalance: 0 }));
+      const navEst = bInfoEst.walletBalance > 0 ? bInfoEst.walletBalance : bInfoEst.availableBalance;
+      const baseTargetLoss = Math.max(3.0, Number(trade.targetLossUSD || 0));
+      autoMaxRiskLoss = Math.max(baseTargetLoss * 2.5, navEst > 0 ? navEst * 0.05 : 0);
+    }
+    const { qty, sizeUsdt, balance, effectiveLeverage, reason: qtyFailReason } = await calcQty(symbol, entryPrice, leverage, info, trade.margin, null, slPctEst, trade.marginMult || 1.0, autoMaxRiskLoss);
     if (qty <= 0) {
+      if (qtyFailReason === 'BUMP_EXCEEDS_RISK_CAP') {
+        return null;
+      }
       const minStep = info?.minQty || info?.stepSize || 0.001;
       const minLotCost = ((minStep * entryPrice) / leverage).toFixed(2);
       log.warn(`BINANCE: balance không đủ cho ${symbol} — balance=${balance.toFixed(2)} USDT, cần tối thiểu margin ~$${minLotCost} USDT (x${leverage})`);
@@ -1093,6 +1161,7 @@ module.exports = {
   getRealizedIncome,
   calcQty,
   getSymbolInfo,
+  getSharedMaxExchangeLeverage,
   placeNewTrade,
   placeMarketTrade,
   placeSLAfterFill,
