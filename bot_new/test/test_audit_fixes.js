@@ -3332,6 +3332,76 @@ async function run() {
     assert.ok((autoH4Src.match(/resolveOrderSizing\(/g) || []).length >= 5, 'autoTrade.js phải dùng resolveOrderSizing cho cả Shadow Promote lẫn 4 luồng AutoTrade');
   });
 
+  await test('bot-h4 checkTrailingSL: truyền & dọn đúng activeOrdersMap/activePositionsMap khi vị thế đóng (vá ReferenceError activeOrdersMap is not defined)', async () => {
+    const autoTradeH4 = require('../../src/trader/autoTrade');
+    assert.strictEqual(typeof autoTradeH4.checkTrailingSL, 'function', 'checkTrailingSL phải được export để kiểm thử');
+
+    const activeSyms = new Set(['TEST_CLOSE_MAP']);
+    const activeOrders = new Map([['TEST_CLOSE_MAP', 'LONG']]);
+    const activePos = new Map([['TEST_CLOSE_MAP', { direction: 'LONG', positionAmt: 1, entryPrice: 100 }]]);
+    const isolatedMeta = {};
+    let phase = 1;
+    const cancelledSyms = [];
+
+    const mockClient = {
+      getOpenPositions: async () => (phase === 1
+        ? [{ symbol: 'TEST_CLOSE_MAPUSDT', positionAmt: '1', entryPrice: '100', leverage: '5', unRealizedProfit: '0', markPrice: '100' }]
+        : []),
+      getOpenOrders: async () => [],
+      getAllOpenOrders: async () => [],
+      getAllOpenAlgoOrders: async () => [],
+      cancelAllOpenOrders: async (s) => { cancelledSyms.push(s); },
+      getOpenAlgoOrders: async () => [],
+      cancelAlgoOrder: async () => {},
+    };
+
+    // Lượt 1: Nạp TEST_CLOSE_MAP vào lastActivePositions
+    await autoTradeH4.checkTrailingSL(mockClient, 5, {}, activeSyms, activeOrders, activePos, { skipNotify: true, skipSave: true, metadataMap: isolatedMeta });
+    assert.strictEqual(activeSyms.has('TEST_CLOSE_MAP'), true);
+
+    // Lượt 2: Vị thế đã đóng trên sàn -> phải dọn sạch cả 3 map KHÔNG ném ReferenceError
+    phase = 2;
+    await autoTradeH4.checkTrailingSL(mockClient, 5, {}, activeSyms, activeOrders, activePos, { skipNotify: true, skipSave: true, metadataMap: isolatedMeta });
+    assert.strictEqual(activeOrders.has('TEST_CLOSE_MAP'), false, 'activeOrdersMap phải được dọn sạch');
+    assert.strictEqual(activePos.has('TEST_CLOSE_MAP'), false, 'activePositionsMap phải được dọn sạch');
+    assert.strictEqual(activeSyms.has('TEST_CLOSE_MAP'), false, 'activeSymbols phải được dọn sạch');
+    assert.deepStrictEqual(cancelledSyms, ['TEST_CLOSE_MAP'], 'Phải gọi cancelAllOpenOrders cho vị thế vừa đóng');
+
+    // Lượt 3: Nhánh OrphanReconcile (filled metadata mồ côi) -> cũng dọn sạch cả 3 map không throw
+    const orphanMeta = {
+      ORPHAN_COIN: { side: 'BUY', isFilled: true, entryPrice: 50, qty: 2, leverage: 3, fillTime: Date.now() - 120_000 },
+    };
+    activeSyms.add('ORPHAN_COIN');
+    activeOrders.set('ORPHAN_COIN', 'LONG');
+    activePos.set('ORPHAN_COIN', { direction: 'LONG', positionAmt: 2, entryPrice: 50 });
+    await autoTradeH4.checkTrailingSL(mockClient, 3, {}, activeSyms, activeOrders, activePos, { skipNotify: true, skipSave: true, metadataMap: orphanMeta });
+    assert.strictEqual(Boolean(orphanMeta.ORPHAN_COIN), false, 'Orphan metadata phải bị xóa');
+    assert.strictEqual(activeOrders.has('ORPHAN_COIN'), false, 'Orphan activeOrdersMap phải bị xóa');
+    assert.strictEqual(activePos.has('ORPHAN_COIN'), false, 'Orphan activePositionsMap phải bị xóa');
+    assert.strictEqual(activeSyms.has('ORPHAN_COIN'), false, 'Orphan activeSymbols phải bị xóa');
+
+    // Lượt 4: Khi không truyền activeOrdersMap/activePositionsMap (null) vẫn không được throw
+    phase = 1;
+    activeSyms.add('TEST_CLOSE_NULL');
+    const mockClientNull = {
+      ...mockClient,
+      getOpenPositions: async () => (phase === 1
+        ? [{ symbol: 'TEST_CLOSE_NULLUSDT', positionAmt: '1', entryPrice: '50', leverage: '3', unRealizedProfit: '0', markPrice: '50' }]
+        : []),
+    };
+    await autoTradeH4.checkTrailingSL(mockClientNull, 3, {}, activeSyms, null, null, { skipNotify: true, skipSave: true, metadataMap: {} });
+    phase = 2;
+    await autoTradeH4.checkTrailingSL(mockClientNull, 3, {}, activeSyms, null, null, { skipNotify: true, skipSave: true, metadataMap: {} });
+    assert.strictEqual(activeSyms.has('TEST_CLOSE_NULL'), false, 'activeSymbols vẫn phải được dọn sạch khi 2 map phụ là null');
+
+    // Kiểm tra lời gọi thực tế trong startAutoTrade đã truyền đủ 6 tham số
+    const autoSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    assert.ok(
+      autoSrc.includes('checkTrailingSL(client, leverage, leverageInfo, activeSymbols, activeOrdersMap, activePositionsMap)'),
+      'trailingSlTimer phải truyền activeOrdersMap và activePositionsMap vào checkTrailingSL'
+    );
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

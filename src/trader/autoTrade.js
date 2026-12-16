@@ -5497,7 +5497,7 @@ async function startAutoTrade(coins) {
 
   // Luồng 2: Kiểm tra vị thế đang mở và dịch chuyển Stop Loss (Mỗi 3s)
   const trailingSlTimer = setInterval(() => {
-    checkTrailingSL(client, leverage, leverageInfo, activeSymbols).catch(err => {
+    checkTrailingSL(client, leverage, leverageInfo, activeSymbols, activeOrdersMap, activePositionsMap).catch(err => {
       log.warn(`[AutoTrade] Lỗi luồng Trailing SL: ${err.message}`);
     });
   }, TRAILING_SL_INTERVAL_MS);
@@ -7124,12 +7124,16 @@ async function closeRealPositionMarket(client, sym, oppositeSide, absAmt, openAl
 
 let isCheckingTrailingSL = false;
 
-async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymbols) {
+async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymbols, activeOrdersMap = null, activePositionsMap = null, opts = {}) {
   if (isIpBanned() || isCheckingTrailingSL) return;
   isCheckingTrailingSL = true;
   try {
+    const metadataMap = opts.metadataMap || activeTradesMetadata;
+    const persistMetadata = () => {
+      if (!opts.skipSave) saveActiveTradesMetadata();
+    };
     // ── KIỂM TRA SAFETY BRAKE & ĐỐI CHIẾU VỊ THẾ ĐÃ ĐÓNG ──
-    const filledMetaEntries = Object.entries(activeTradesMetadata)
+    const filledMetaEntries = Object.entries(metadataMap)
       .filter(([, meta]) => meta && meta.isFilled === true && !meta.isClosed);
 
     // Không thoát sớm nếu vẫn còn lastActivePositions hoặc metadata filled cần đối chiếu đóng lệnh cuối cùng
@@ -7184,20 +7188,20 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
         }).catch(() => { });
 
         // Get metadata before deleting
-        const meta = activeTradesMetadata[prevSym];
+        const meta = metadataMap[prevSym];
 
         // Xóa metadata của vị thế đã đóng
-        if (activeTradesMetadata[prevSym]) {
-          delete activeTradesMetadata[prevSym];
-          saveActiveTradesMetadata();
+        if (metadataMap[prevSym]) {
+          delete metadataMap[prevSym];
+          persistMetadata();
         }
-        activeOrdersMap.delete(prevSym);
-        activePositionsMap.delete(prevSym);
-        activeSymbols.delete(prevSym);
+        if (activeOrdersMap) activeOrdersMap.delete(prevSym);
+        if (activePositionsMap) activePositionsMap.delete(prevSym);
+        if (activeSymbols) activeSymbols.delete(prevSym);
 
         if (justClosedByBot.has(prevSym)) {
           justClosedByBot.delete(prevSym); // Bỏ qua vì bot đã chủ động gửi thông báo Virtual TP/SL rồi
-        } else {
+        } else if (!opts.skipNotify) {
           notifyRealClose(client, prevSym, prevPos, meta).catch(() => { });
         }
       }
@@ -7205,7 +7209,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
 
     // Dọn dẹp & đối chiếu các vị thế filled mồ côi còn sót trong active_trades.json nhưng không còn trên Binance
     for (const [orphanSym, orphanMeta] of orphanedFilledEntries) {
-      if (!activeTradesMetadata[orphanSym]) continue;
+      if (!metadataMap[orphanSym]) continue;
       partialClosedSymbols.delete(orphanSym);
       client.cancelAllOpenOrders(orphanSym).catch(() => { });
       client.getOpenAlgoOrders(orphanSym).then(algos => {
@@ -7221,16 +7225,16 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
         amt: (isLongOrphan ? 1 : -1) * Math.abs(Number(orphanMeta.qty || 0)),
         isLong: isLongOrphan,
       };
-      delete activeTradesMetadata[orphanSym];
-      activeOrdersMap.delete(orphanSym);
-      activePositionsMap.delete(orphanSym);
-      activeSymbols.delete(orphanSym);
-      saveActiveTradesMetadata();
+      delete metadataMap[orphanSym];
+      if (activeOrdersMap) activeOrdersMap.delete(orphanSym);
+      if (activePositionsMap) activePositionsMap.delete(orphanSym);
+      if (activeSymbols) activeSymbols.delete(orphanSym);
+      persistMetadata();
 
       log.warn(`[AutoTrade] [OrphanReconcile] Phát hiện ${orphanSym} còn sót trong active_trades.json nhưng không còn vị thế trên Binance — đã tự động dọn sạch & đối chiếu thoát lệnh.`);
       if (justClosedByBot.has(orphanSym)) {
         justClosedByBot.delete(orphanSym);
-      } else {
+      } else if (!opts.skipNotify) {
         notifyRealClose(client, orphanSym, syntheticPrevPos, orphanMeta).catch(() => { });
       }
     }
@@ -9031,4 +9035,5 @@ module.exports = {
   resolveTradeDatasetId,
   msUntilNextHalfHourSlot,
   applyBorderlineCompactTp,
+  checkTrailingSL,
 };
