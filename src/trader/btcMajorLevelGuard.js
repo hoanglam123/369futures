@@ -63,6 +63,7 @@ let _state = {
   levelStep: 3000,
   isSuperMajor: false,
   approachAt: 0,
+  approachClose: null,
   reclaimAt: 0,
   reclaimExtreme: null,
   reclaimBaseExtreme: null,
@@ -122,6 +123,7 @@ function resetMajorLevelState(opts = {}) {
     levelStep: 3000,
     isSuperMajor: false,
     approachAt: 0,
+    approachClose: null,
     reclaimAt: 0,
     reclaimExtreme: null,
     reclaimBaseExtreme: null,
@@ -512,6 +514,48 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
         return getMajorLevelStatus(nowMs);
       }
 
+      // Chuyển thẳng APPROACH -> BREAKOUT_CONFIRMED khi:
+      // (a) Cây nến liền trước (prev) đã là cây V-Reclaim hợp lệ (tự phục hồi nếu trước đó kẹt ở APPROACH) và cây hiện tại giữ cấu trúc + bứt >= +2.5% hoặc vượt cực trị prev
+      // (b) Hoặc cây hiện tại đóng nến thuận bias, có volume thật, giữ cấu trúc, bứt >= +2.5% khỏi Mốc To VÀ vượt giá đóng cây APPROACH (chặn nến hồi yếu giữa không trung như 05/12!)
+      const distFromLevelPct = isLongBias
+        ? ((c - lvlHigh) / lvlHigh) * 100
+        : ((lvlLow - c) / lvlLow) * 100;
+      const structureHeld = isLongBias
+        ? (c > lvlHigh && (_state.reclaimBaseExtreme == null || l > _state.reclaimBaseExtreme))
+        : (c < lvlLow && (_state.reclaimBaseExtreme == null || h < _state.reclaimBaseExtreme));
+      const prevTouched = isLongBias
+        ? (prevL <= lvlHigh * (1 + APPROACH_BAND_PCT / 100))
+        : (prevH >= lvlLow * (1 - APPROACH_BAND_PCT / 100));
+      const prevHasRealVol = prevVolRatio >= 1.0 && (prevVolRatio >= RECLAIM_VOL_MIN || prevBodyPct >= 1.5);
+      const prevWasReclaim = prevTouched && prevHasRealVol && (isLongBias
+        ? (prevC > prevO && prevC > lvlHigh)
+        : (prevC < prevO && prevC < lvlLow));
+      const brokePrevExtreme = isLongBias ? (c > prevH) : (c < prevL);
+      const isBiasCandle = isLongBias ? (c > o && c > lvlHigh) : (c < o && c < lvlLow);
+      const refApproachClose = _state.approachClose != null ? _state.approachClose : prevC;
+      const passedApproachClose = isLongBias ? (c > refApproachClose) : (c < refApproachClose);
+
+      const breakoutAfterPrevReclaim = prevWasReclaim && structureHeld && (distFromLevelPct >= BREAKOUT_DIST_PCT || brokePrevExtreme);
+      const strongDirectBreakout = !prevWasReclaim && structureHeld && isBiasCandle && hasRealVol &&
+        distFromLevelPct >= BREAKOUT_DIST_PCT && passedApproachClose;
+
+      if (breakoutAfterPrevReclaim || strongDirectBreakout) {
+        _state.phase = 'BREAKOUT_CONFIRMED';
+        _state.reclaimAt = _state.reclaimAt || (prevWasReclaim ? barOpenTime : barCloseTime);
+        _state.reclaimExtreme = _state.reclaimExtreme ?? (isLongBias ? Math.max(prevH, h) : Math.min(prevL, l));
+        const peakCandidate = isLongBias
+          ? Math.max(_state.peakAfterReclaim ?? -Infinity, prevWasReclaim ? prevH : h, h)
+          : Math.min(_state.peakAfterReclaim ?? Infinity, prevWasReclaim ? prevL : l, l);
+        _state.peakAfterReclaim = peakCandidate;
+        _state.targetMinorReached = isLongBias ? (peakCandidate >= lvlHigh + step) : (peakCandidate <= lvlLow - step);
+        _state.breakoutAt = barCloseTime;
+        _state.reason = `BTC xác nhận BREAKOUT ${isLongBias ? 'TĂNG' : 'GIẢM'} rời Mốc To $${lvlLow}–$${lvlHigh} (tier ${_state.levelTier}, đóng H4 $${c.toFixed(0)}, cách mốc ${distFromLevelPct >= 0 ? '+' : ''}${distFromLevelPct.toFixed(2)}%)`;
+        _state.lastClosedBarTime = barOpenTime;
+        _notifyTransition(prevPhase, _state);
+        if (!opts.skipSave) _savePersistedState();
+        return getMajorLevelStatus(nowMs);
+      }
+
       // Nếu giá rời xa Mốc To > 6.0% mà không reclaim (hoặc quá 48h ở APPROACH) → trả về NORMAL (KHÔNG gán cooldown lastEndedTier vì chưa hoàn tất chu kỳ)
       const farAway = isLongBias
         ? ((c - lvlHigh) / lvlHigh) * 100 > 6.0
@@ -570,7 +614,15 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
     const { lvl, bias } = detected;
     const isSameRecentEnded = _state.lastEndedTier === lvl.tier && (barCloseTime - _state.lastEndedAt) < REARM_COOLDOWN_MS;
     if (!isSameRecentEnded) {
-      _state.phase = 'APPROACH';
+      const isLongBias = bias === 'LONG';
+      const touchedOnThisBar = isLongBias
+        ? (l <= lvl.upper * (1 + APPROACH_BAND_PCT / 100))
+        : (h >= lvl.lower * (1 - APPROACH_BAND_PCT / 100));
+      const hasRealVol = volRatio >= 1.0 && (volRatio >= RECLAIM_VOL_MIN || bodyPct >= 1.5);
+      const isVReclaimOnFirstBar = touchedOnThisBar && hasRealVol && (isLongBias
+        ? (c > o && c > lvl.upper)
+        : (c < o && c < lvl.lower));
+
       _state.biasDirection = bias;
       _state.levelTier = lvl.tier;
       _state.levelLower = lvl.lower;
@@ -578,13 +630,25 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
       _state.levelStep = lvl.step;
       _state.isSuperMajor = lvl.isSuperMajor;
       _state.approachAt = barCloseTime;
-      _state.reclaimAt = 0;
-      _state.reclaimExtreme = null;
-      _state.reclaimBaseExtreme = bias === 'LONG' ? l : h;
+      _state.approachClose = c;
+      _state.reclaimBaseExtreme = isLongBias ? l : h;
       _state.breakoutAt = 0;
-      _state.peakAfterReclaim = null;
-      _state.targetMinorReached = false;
-      _state.reason = `BTC tiếp cận Mốc To ${lvl.isSuperMajor ? 'SIÊU LỚN (±30k)' : '(±15k)'} $${lvl.lower}–$${lvl.upper} (tier ${lvl.tier}, kỳ vọng đảo chiều ${bias}) — Chờ nến H4 xác nhận Reclaim`;
+
+      if (isVReclaimOnFirstBar) {
+        _state.phase = 'RECLAIM_EARLY';
+        _state.reclaimAt = barCloseTime;
+        _state.reclaimExtreme = isLongBias ? h : l;
+        _state.peakAfterReclaim = isLongBias ? h : l;
+        _state.targetMinorReached = isLongBias ? (h >= lvl.upper + lvl.step) : (l <= lvl.lower - lvl.step);
+        _state.reason = `BTC vừa chạm Mốc To ${lvl.isSuperMajor ? 'SIÊU LỚN (±30k)' : '(±15k)'} $${lvl.lower}–$${lvl.upper} (tier ${lvl.tier}) vừa đóng nến H4 RECLAIM ${isLongBias ? 'XANH trên' : 'ĐỎ dưới'} mốc (C=$${c.toFixed(0)}, Vol ${volRatio.toFixed(1)}x Med20)`;
+      } else {
+        _state.phase = 'APPROACH';
+        _state.reclaimAt = 0;
+        _state.reclaimExtreme = null;
+        _state.peakAfterReclaim = null;
+        _state.targetMinorReached = false;
+        _state.reason = `BTC tiếp cận Mốc To ${lvl.isSuperMajor ? 'SIÊU LỚN (±30k)' : '(±15k)'} $${lvl.lower}–$${lvl.upper} (tier ${lvl.tier}, kỳ vọng đảo chiều ${bias}) — Chờ nến H4 xác nhận Reclaim`;
+      }
       _state.lastClosedBarTime = barOpenTime;
       _notifyTransition(prevPhase, _state);
       if (!opts.skipSave) _savePersistedState();

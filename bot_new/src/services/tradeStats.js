@@ -188,13 +188,24 @@ function recordTradeResult({ trade, exitReason, result, closePrice, pnlPct }) {
     if (!isDefensiveManualCut) {
       const dirCB = require('./directionalCircuitBreaker');
       if (dirCB && typeof dirCB.recordDirectionalTradeExit === 'function') {
+        const rawPctNum = Number(pnlPct ?? 0);
+        const qtyNum = Number(trade?.binanceQty || 0);
+        const entryNum = Number(trade?.entryPrice || 0);
+        const levNum = Math.max(1, Number(trade?.leverage || 1));
+        const marginNum = Number(trade?.margin || 0);
+        const fallbackMargin = Math.max(1, parseFloat(process.env.BINANCE_ORDER_SIZE_USDT || '10') || 10);
+        const notionalUsd = (qtyNum > 0 && entryNum > 0)
+          ? (qtyNum * entryNum)
+          : ((marginNum > 0 ? marginNum : fallbackMargin) * levNum);
+        const estPnlUsd = Number.isFinite(rawPctNum) ? (notionalUsd * (rawPctNum / 100)) : 0;
+
         dirCB.recordDirectionalTradeExit({
           symbol: trade.symbol,
           side: trade.direction,
           isWin: isProfitOrBE,
           exitType: isRealLoss ? 'SL' : (exitReason === 'tp' ? 'TP' : 'BE'),
           pnlPercent: pnlPct ?? 0,
-          pnlUsd: (pnlPct ?? 0) * 0.5
+          pnlUsd: parseFloat(estPnlUsd.toFixed(4))
         });
       }
 

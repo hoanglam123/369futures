@@ -50,6 +50,7 @@ const MAX_HOT_RAM_COINS = parseInt(process.env.CANDLE_RAM_MAX_COINS || '60', 10)
 const STALE_MS_H1 = 45 * 60 * 1000;    // 45 phút (đảm bảo nến H1 vừa đóng luôn tươi cho Fractal Trailing SL)
 const STALE_MS_H4 = 6 * 3600 * 1000;   // 6 giờ
 const STALE_MS_D1 = 30 * 3600 * 1000;  // 30 giờ
+const H4_MS       = 4 * 3600 * 1000;   // 4 giờ (biên đóng nến H4 chuẩn UTC: 00/04/08/12/16/20 UTC)
 const M15_TTL_MS  = 3 * 60 * 1000;     // 3 phút cache RAM cho M15
 
 const _diskIndexes = {};     // filePath -> Map<sym, { start, len }>
@@ -79,7 +80,9 @@ function compactCandle(c) {
  */
 function putHotCache(targetCache, sym, entry) {
   if (!targetCache || !sym || !entry) return;
-  entry._lastAccess = Date.now();
+  const now = Date.now();
+  entry._lastAccess = now;
+  if (!entry.fetchedAt) entry.fetchedAt = now;
   targetCache[sym] = entry;
   const keys = Object.keys(targetCache);
   if (keys.length > MAX_HOT_RAM_COINS) {
@@ -201,9 +204,9 @@ function buildDiskByteIndex(filePath) {
 /**
  * Khởi tạo hoặc cập nhật chỉ mục byte khi file đĩa dùng chung (bot-h4 ghi) có mtimeMs mới hơn
  */
-function refreshDiskIndexIfNewer(filePath, force = false) {
+function refreshDiskIndexIfNewer(filePath, force = false, bypassThrottle = false) {
   const now = Date.now();
-  if (!force && _lastDiskCheck[filePath] && (now - _lastDiskCheck[filePath] < DISK_RELOAD_THROTTLE_MS)) {
+  if (!force && !bypassThrottle && _lastDiskCheck[filePath] && (now - _lastDiskCheck[filePath] < DISK_RELOAD_THROTTLE_MS)) {
     return false;
   }
   _lastDiskCheck[filePath] = now;
@@ -225,10 +228,10 @@ function refreshDiskIndexIfNewer(filePath, force = false) {
 /**
  * Đọc và JSON.parse đúng 1 coin (~30-40KB) trực tiếp từ file cache đĩa bằng byte-index (0.3ms, 0 REST weight)
  */
-function readSymbolFromDiskIndex(filePath, symbol, maxCount) {
+function readSymbolFromDiskIndex(filePath, symbol, maxCount, bypassThrottle = false) {
   const cleanSym = String(symbol || '').toUpperCase().replace(/USDT$/, '');
   if (!cleanSym) return null;
-  refreshDiskIndexIfNewer(filePath, false);
+  refreshDiskIndexIfNewer(filePath, false, bypassThrottle);
   const idx = _diskIndexes[filePath];
   if (!idx) return null;
   const loc = idx.get(cleanSym);
@@ -249,6 +252,7 @@ function readSymbolFromDiskIndex(filePath, symbol, maxCount) {
       yearStart: val.yearStart || 0,
       candles: candles.slice(-maxCount).map(compactCandle),
       cursor: val.cursor || (diskLastTs + 60000),
+      fetchedAt: _fileMtimes[filePath] || Date.now(),
       _lastAccess: Date.now(),
     };
   } catch (_) {
@@ -264,15 +268,22 @@ function readSymbolFromDiskIndex(filePath, symbol, maxCount) {
 /**
  * Làm mới duy nhất 1 coin từ file cache đĩa nếu đĩa có dữ liệu mới/đầy đủ hơn RAM (không parse cả file 14MB)
  */
-function loadSingleSymbolFromDisk(filePath, symbol, maxCount, targetCache) {
+function loadSingleSymbolFromDisk(filePath, symbol, maxCount, targetCache, bypassThrottle = false) {
   const cleanSym = String(symbol || '').toUpperCase().replace(/USDT$/, '');
-  const diskEntry = readSymbolFromDiskIndex(filePath, cleanSym, maxCount);
+  const diskEntry = readSymbolFromDiskIndex(filePath, cleanSym, maxCount, bypassThrottle);
   if (!diskEntry || !diskEntry.candles.length) return false;
 
   const existing = targetCache[cleanSym]?.candles;
   const existLastTs = existing?.length ? existing[existing.length - 1].openTime : 0;
+  const existFetchedAt = targetCache[cleanSym]?.fetchedAt || 0;
   const diskLastTs  = diskEntry.candles[diskEntry.candles.length - 1].openTime || 0;
-  if (!existing || diskLastTs > existLastTs || diskEntry.candles.length > existing.length) {
+  const diskFetchedAt = diskEntry.fetchedAt || 0;
+  if (
+    !existing ||
+    diskLastTs > existLastTs ||
+    diskEntry.candles.length > existing.length ||
+    (diskLastTs === existLastTs && diskFetchedAt > existFetchedAt)
+  ) {
     putHotCache(targetCache, cleanSym, diskEntry);
     return true;
   }
@@ -304,6 +315,25 @@ function isCacheStale(candles, maxAgeMs, nowMs = Date.now()) {
   if (!lastTs || lastTs <= 0) return false; // Mock test data không dùng epoch timestamp thật -> không coi là stale
   if (lastTs < 1_000_000_000_000) return false; // Timestamp dạng index nhỏ (test mock)
   return (nowMs - lastTs) > maxAgeMs;
+}
+
+/**
+ * Kiểm tra độ tươi chuẩn theo biên đóng nến H4 cho BTC (00/04/08/12/16/20 UTC = 07/11/15/19/23/03 VN).
+ * Ngăn chặn triệt để lỗi STALE_MS_H4 = 6h khiến bot-new bỏ lỡ cây nến H4 vừa đóng hoặc dùng nhầm
+ * bản chụp nến chưa đóng cửa cho btcMajorLevelGuard (ưu tiên đọc file đĩa của bot-h4 với 0 REST weight).
+ */
+function isBtcH4BarBoundaryStale(entry, nowMs = Date.now()) {
+  const candles = entry?.candles;
+  if (!Array.isArray(candles) || candles.length === 0) return true;
+  const last = candles[candles.length - 1];
+  const lastTs = last?.openTime || 0;
+  if (!lastTs || lastTs <= 0 || lastTs < 1_000_000_000_000) return false; // Mock test data
+  const currentH4Start = Math.floor(nowMs / H4_MS) * H4_MS;
+  const prevClosedH4Open = currentH4Start - H4_MS;
+  if (lastTs < prevClosedH4Open) return true; // Thiếu cây H4 vừa đóng
+  const fetchedAt = Number(entry?.fetchedAt || 0);
+  if (fetchedAt < currentH4Start) return true; // Dữ liệu nạp trước khi nến H4 đóng (có thể là nến đang chạy chưa chốt OHLC)
+  return false;
 }
 
 /**
@@ -394,20 +424,24 @@ function scheduleSaveDiskCache(key, filePath, maxCount, sourceMap) {
   }, 1500);
 }
 
-async function fetchHistoricalWithFreshness(symbol, interval, cacheMap, diskFile, cacheKey, maxCount, minLen, staleMs) {
+async function fetchHistoricalWithFreshness(symbol, interval, cacheMap, diskFile, cacheKey, maxCount, minLen, staleMs, opts = {}) {
   const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
+  const isStaleEntry = typeof opts.isStaleFn === 'function'
+    ? (e) => opts.isStaleFn(e)
+    : (e) => isCacheStale(e?.candles, staleMs);
+  const bypassDiskThrottle = Boolean(opts.bypassDiskThrottle);
 
   // 1. Nếu chưa có trên RAM nóng hoặc đã cũ -> đọc đúng 1 coin (~30KB) từ byte-index file đĩa (0.3ms, 0 REST weight, 0-OOM)
   let entry = cacheMap[cleanSym];
-  if (!entry || entry.candles.length < minLen || isCacheStale(entry.candles, staleMs)) {
-    loadSingleSymbolFromDisk(diskFile, cleanSym, maxCount, cacheMap);
+  if (!entry || entry.candles.length < minLen || isStaleEntry(entry)) {
+    loadSingleSymbolFromDisk(diskFile, cleanSym, maxCount, cacheMap, bypassDiskThrottle);
     entry = cacheMap[cleanSym];
   } else {
     entry._lastAccess = Date.now();
   }
 
   // 2. Nếu vẫn tươi và đủ nến -> trả ngay (0ms, 0 weight)
-  if (entry?.candles?.length >= minLen && !isCacheStale(entry.candles, staleMs)) {
+  if (entry?.candles?.length >= minLen && !isStaleEntry(entry)) {
     return entry.candles;
   }
 
@@ -425,7 +459,7 @@ async function fetchHistoricalWithFreshness(symbol, interval, cacheMap, diskFile
   const raw = await fetchBinanceKlines(cleanSym, interval, fetchStart, fetchLimit);
   if (raw && raw.length > 0) {
     const merged = fetchStart ? mergeCandles(existing, raw, maxCount) : raw.slice(-maxCount);
-    putHotCache(cacheMap, cleanSym, { candles: merged });
+    putHotCache(cacheMap, cleanSym, { candles: merged, fetchedAt: Date.now() });
     scheduleSaveDiskCache(cacheKey, diskFile, maxCount, cacheMap);
     return merged;
   }
@@ -438,7 +472,11 @@ async function fetchH1Historical(symbol) {
 }
 
 async function fetchH4Historical(symbol) {
-  return fetchHistoricalWithFreshness(symbol, '4h', _h4HistCache, HIST_CACHE_FILE_H4, 'H4', CACHE_MAX_H4, 15, STALE_MS_H4);
+  const cleanSym = String(symbol || '').toUpperCase().replace(/USDT$/, '');
+  const opts = cleanSym === 'BTC'
+    ? { isStaleFn: (e) => isBtcH4BarBoundaryStale(e), bypassDiskThrottle: true }
+    : {};
+  return fetchHistoricalWithFreshness(symbol, '4h', _h4HistCache, HIST_CACHE_FILE_H4, 'H4', CACHE_MAX_H4, 15, STALE_MS_H4, opts);
 }
 
 async function fetchD1Historical(symbol) {
@@ -641,6 +679,7 @@ module.exports = {
   findSwingPoints,
   getRecentFractalSwing,
   isCacheStale,
+  isBtcH4BarBoundaryStale,
   mergeCandles,
   getDiskH1CandlesSync,
   buildDiskByteIndex,

@@ -23,6 +23,9 @@ const STEP_SIZES_CANDIDATES = [
   path.join(BOT_NEW_DATA_DIR, 'step_sizes.json'),
 ];
 const STATE_FILE = path.join(BOT_NEW_DATA_DIR, 'btc_major_level_state.json');
+const SHARED_H4_STATE_FILE = path.join(BOT_H4_DATA_DIR, 'btc_major_level_state.json');
+const SHARED_SYNC_THROTTLE_MS = 30_000;       // Tối đa 1 statSync mỗi 30 giây (~0.02ms)
+const SHARED_STATE_MAX_AGE_MS = 6 * 3600_000; // File bot-h4 còn tươi trong vòng 6h gần nhất
 
 const EXEMPT_COMMODITIES = new Set(['PAXG', 'XAU', 'XAG']);
 const MAJOR_COINS = new Set(['BTC', 'ETH']);
@@ -43,6 +46,9 @@ const H4_MS                   = 4 * 3600_000;
 let _anchorCache = null;
 let _anchorLoadedAt = 0;
 let _anchorOverride = null;
+let _sharedStateFileOverride = undefined; // undefined = dùng SHARED_H4_STATE_FILE; null = tắt sync; string = đường dẫn test
+let _lastSharedCheckAt = 0;
+let _lastSharedMtimeMs = 0;
 
 let _state = {
   phase: 'NORMAL',
@@ -53,6 +59,7 @@ let _state = {
   levelStep: 3000,
   isSuperMajor: false,
   approachAt: 0,
+  approachClose: null,
   reclaimAt: 0,
   reclaimExtreme: null,
   reclaimBaseExtreme: null,
@@ -100,7 +107,106 @@ function _savePersistedState() {
   } catch (_) {}
 }
 
+function _resolveSharedStateFile(opts = {}) {
+  if (opts && opts.sharedStateFile !== undefined) return opts.sharedStateFile;
+  if (_sharedStateFileOverride !== undefined) return _sharedStateFileOverride;
+  if (_anchorOverride) return null; // Cách ly hoàn toàn khi unit test đang mock anchor
+  return SHARED_H4_STATE_FILE;
+}
+
+/**
+ * Kế thừa trực tiếp trạng thái Mốc To BTC (chỉ đọc) từ `data/btc_major_level_state.json` của bot-h4.
+ * - Hiệu năng: 0 REST weight, tối đa 1 statSync/30s (~0.02ms), chỉ đọc file ~0.6KB khi mtimeMs đổi (~4h/lần).
+ * - An toàn: nếu bot-h4 tắt hoặc file cũ > 6h, trả về { synced: false } để bot-new tự fallback sang bộ tự tính.
+ */
+function syncFromBotH4State(nowMs = Date.now(), opts = {}) {
+  const filePath = _resolveSharedStateFile(opts);
+  if (!filePath) return { synced: false, reason: 'disabled' };
+
+  const force = Boolean(opts.force);
+  if (!force && _lastSharedCheckAt > 0 && (nowMs - _lastSharedCheckAt) < SHARED_SYNC_THROTTLE_MS) {
+    return { synced: false, reason: 'throttled' };
+  }
+  _lastSharedCheckAt = nowMs;
+
+  try {
+    if (!fs.existsSync(filePath)) return { synced: false, reason: 'missing' };
+    const stat = fs.statSync(filePath);
+    if (!force && _lastSharedMtimeMs > 0 && stat.mtimeMs <= _lastSharedMtimeMs) {
+      return { synced: false, reason: 'unchanged' };
+    }
+
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!raw || typeof raw !== 'object') return { synced: false, reason: 'invalid' };
+
+    const updatedAt = Number(raw.updatedAt || stat.mtimeMs || 0);
+    if (updatedAt <= 0 || (nowMs - updatedAt) > SHARED_STATE_MAX_AGE_MS) {
+      _lastSharedMtimeMs = stat.mtimeMs;
+      return { synced: false, reason: 'stale' };
+    }
+
+    let changed = false;
+    const prevPhase = _state.phase;
+    const prevBias = _state.biasDirection;
+
+    const sh = raw.state;
+    if (sh && typeof sh === 'object' && sh.phase) {
+      const shBar = Number(sh.lastClosedBarTime || 0);
+      const localBar = Number(_state.lastClosedBarTime || 0);
+      const isNewYearReset = Number(sh.anchorYearStart || 0) > Number(_state.anchorYearStart || 0);
+      if ((shBar > 0 && shBar >= localBar) || isNewYearReset) {
+        const phaseChanged = sh.phase !== _state.phase || sh.biasDirection !== _state.biasDirection;
+        const barAdvanced = shBar > localBar
+          || Number(sh.breakoutAt || 0) !== Number(_state.breakoutAt || 0)
+          || Number(sh.reclaimAt || 0) !== Number(_state.reclaimAt || 0);
+        if (phaseChanged || barAdvanced || isNewYearReset) {
+          _state = {
+            ..._state,
+            ...sh,
+            _syncedFromBotH4At: nowMs,
+          };
+          changed = true;
+        }
+      }
+    }
+
+    const shManual = raw.manualBias && raw.manualBias.expiresAt > nowMs ? raw.manualBias : null;
+    if (shManual) {
+      const shSetAt = Number(shManual.setAt || updatedAt);
+      const localSetAt = Number(_manualBias?.setAt || 0);
+      if (!_manualBias || shSetAt > localSetAt || (_manualBias._fromBotH4 && shManual.direction !== _manualBias.direction)) {
+        _manualBias = { ...shManual, _fromBotH4: true };
+        changed = true;
+      }
+    } else if (_manualBias && _manualBias._fromBotH4) {
+      _manualBias = null;
+      changed = true;
+    }
+
+    _lastSharedMtimeMs = stat.mtimeMs;
+
+    if (changed) {
+      if (prevPhase !== _state.phase || prevBias !== _state.biasDirection) {
+        log.system(`[BtcMajorLevel] 🔗 Đồng bộ từ bot-h4: ${prevPhase} → ${_state.phase} (${_state.biasDirection || 'NONE'}) — ${_state.reason}`);
+      }
+      if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
+    }
+
+    return { synced: true, changed, updatedAt, phase: _state.phase, biasDirection: _state.biasDirection };
+  } catch (_) {
+    // Có thể bot-h4 đang ghi đè đúng tích tắc đọc -> bỏ qua an toàn, thử lại sau 30s
+    return { synced: false, reason: 'read_error' };
+  }
+}
+
+function setSharedH4StateFileForTest(filePathOrNull) {
+  _sharedStateFileOverride = filePathOrNull;
+  _lastSharedCheckAt = 0;
+  _lastSharedMtimeMs = 0;
+}
+
 _loadPersistedState();
+syncFromBotH4State(Date.now(), { force: true });
 
 function resetMajorLevelState(opts = {}) {
   _state = {
@@ -112,6 +218,7 @@ function resetMajorLevelState(opts = {}) {
     levelStep: 3000,
     isSuperMajor: false,
     approachAt: 0,
+    approachClose: null,
     reclaimAt: 0,
     reclaimExtreme: null,
     reclaimBaseExtreme: null,
@@ -125,10 +232,13 @@ function resetMajorLevelState(opts = {}) {
     anchorYearStart: null,
   };
   _manualBias = null;
+  _lastSharedCheckAt = 0;
+  _lastSharedMtimeMs = 0;
   if (!opts.keepAnchor) {
     _anchorOverride = null;
     _anchorCache = null;
     _anchorLoadedAt = 0;
+    _sharedStateFileOverride = undefined;
   }
   if (!opts.skipSave) _savePersistedState();
 }
@@ -259,6 +369,9 @@ function _normCandle(bar) {
 function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
   if (!isEnabled()) return getMajorLevelStatus(opts.nowMs);
   const nowMs = opts.nowMs || Date.now();
+  if (!opts.forceReeval) {
+    syncFromBotH4State(nowMs, { skipSave: opts.skipSave });
+  }
   const anchor = opts.anchor || loadBtcYearlyAnchor();
   if (!anchor || !Array.isArray(btcH4Candles) || btcH4Candles.length < 6) {
     return getMajorLevelStatus(nowMs);
@@ -288,7 +401,7 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
       _state.anchorYearStart = anchor.yearStart;
       _state.reason = `Chuyển sang Mốc To BTC năm mới ${newYearStr} (Open $${anchor.openPrice} / Close $${anchor.closePrice}) → Reset NORMAL`;
       if (prevPhaseYear !== 'NORMAL') _notifyTransition(prevPhaseYear, _state);
-      if (!opts.skipSave) _savePersistedState();
+      if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
     } else if (!_state.anchorYearStart) {
       _state.anchorYearStart = anchor.yearStart;
     }
@@ -367,7 +480,7 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
     if (breachPctNow > BROKEN_1BAR_PCT || (breachPctNow > BROKEN_2BAR_PCT && breachPctPrev > BROKEN_2BAR_PCT)) {
       endState(`Mốc To $${lvlLow}–$${lvlHigh} (tier ${_state.levelTier}) BỊ PHÁ VỠ (đóng H4 lệch ${breachPctNow.toFixed(2)}%) → Trả về NORMAL`);
       _notifyTransition(prevPhase, _state);
-      if (!opts.skipSave) _savePersistedState();
+      if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
       return getMajorLevelStatus(nowMs);
     }
 
@@ -389,7 +502,7 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
       if (_state.breakoutAt > 0 && (barCloseTime - _state.breakoutAt) >= BREAKOUT_MAX_MS) {
         endState(`Hết thời hạn ${Math.round(BREAKOUT_MAX_MS / 3600_000)}h sau BREAKOUT tại Mốc To tier ${_state.levelTier} → Ổn định NORMAL`);
         _notifyTransition(prevPhase, _state);
-        if (!opts.skipSave) _savePersistedState();
+        if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
         return getMajorLevelStatus(nowMs);
       }
 
@@ -402,7 +515,7 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
       if (_state.targetMinorReached && noNewExtreme2Bars && twoCalmBars) {
         endState(`BTC đã chạy vượt 1 mốc bé (±$${step}) từ Mốc To tier ${_state.levelTier} và hạ nhiệt 2 nến H4 (body ${prevBodyPct.toFixed(2)}%/${bodyPct.toFixed(2)}%, Vol ${prevVolRatio.toFixed(1)}x/${volRatio.toFixed(1)}x) → Ổn định NORMAL`);
         _notifyTransition(prevPhase, _state);
-        if (!opts.skipSave) _savePersistedState();
+        if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
         return getMajorLevelStatus(nowMs);
       }
 
@@ -417,7 +530,7 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
       if (_state.targetMinorReached && emaSynced && regimeSynced) {
         endState(`EMA7/EMA25 H4 & Regime (${btcTA.regime}) đã bắt kịp sóng hồi từ Mốc To tier ${_state.levelTier} → Bàn giao lại bộ lọc chuẩn NORMAL`);
         _notifyTransition(prevPhase, _state);
-        if (!opts.skipSave) _savePersistedState();
+        if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
         return getMajorLevelStatus(nowMs);
       }
     }
@@ -426,7 +539,7 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
       if (_state.reclaimAt > 0 && (barCloseTime - _state.reclaimAt) >= RECLAIM_MAX_MS) {
         endState(`Quá ${Math.round(RECLAIM_MAX_MS / 3600_000)}h ở RECLAIM_EARLY tại Mốc To tier ${_state.levelTier} không bứt phá → Trả về NORMAL`);
         _notifyTransition(prevPhase, _state);
-        if (!opts.skipSave) _savePersistedState();
+        if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
         return getMajorLevelStatus(nowMs);
       }
 
@@ -446,7 +559,7 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
         _state.reason = `BTC xác nhận BREAKOUT ${isLongBias ? 'TĂNG' : 'GIẢM'} rời Mốc To $${lvlLow}–$${lvlHigh} (tier ${_state.levelTier}, đóng H4 $${c.toFixed(0)}, cách mốc ${distFromLevelPct >= 0 ? '+' : ''}${distFromLevelPct.toFixed(2)}%)`;
         _state.lastClosedBarTime = barOpenTime;
         _notifyTransition(prevPhase, _state);
-        if (!opts.skipSave) _savePersistedState();
+        if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
         return getMajorLevelStatus(nowMs);
       }
     }
@@ -469,7 +582,49 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
         _state.reason = `BTC đóng nến H4 RECLAIM ${isLongBias ? 'XANH trên' : 'ĐỎ dưới'} Mốc To $${lvlLow}–$${lvlHigh} (tier ${_state.levelTier}, C=$${c.toFixed(0)}, Vol ${volRatio.toFixed(1)}x Med20)`;
         _state.lastClosedBarTime = barOpenTime;
         _notifyTransition(prevPhase, _state);
-        if (!opts.skipSave) _savePersistedState();
+        if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
+        return getMajorLevelStatus(nowMs);
+      }
+
+      // Chuyển thẳng APPROACH -> BREAKOUT_CONFIRMED khi:
+      // (a) Cây nến liền trước (prev) đã là cây V-Reclaim hợp lệ (tự phục hồi nếu trước đó kẹt ở APPROACH) và cây hiện tại giữ cấu trúc + bứt >= +2.5% hoặc vượt cực trị prev
+      // (b) Hoặc cây hiện tại đóng nến thuận bias, có volume thật, giữ cấu trúc, bứt >= +2.5% khỏi Mốc To VÀ vượt giá đóng cây APPROACH (chặn nến hồi yếu giữa không trung như 05/12!)
+      const distFromLevelPct = isLongBias
+        ? ((c - lvlHigh) / lvlHigh) * 100
+        : ((lvlLow - c) / lvlLow) * 100;
+      const structureHeld = isLongBias
+        ? (c > lvlHigh && (_state.reclaimBaseExtreme == null || l > _state.reclaimBaseExtreme))
+        : (c < lvlLow && (_state.reclaimBaseExtreme == null || h < _state.reclaimBaseExtreme));
+      const prevTouched = isLongBias
+        ? (prevL <= lvlHigh * (1 + APPROACH_BAND_PCT / 100))
+        : (prevH >= lvlLow * (1 - APPROACH_BAND_PCT / 100));
+      const prevHasRealVol = prevVolRatio >= 1.0 && (prevVolRatio >= RECLAIM_VOL_MIN || prevBodyPct >= 1.5);
+      const prevWasReclaim = prevTouched && prevHasRealVol && (isLongBias
+        ? (prevC > prevO && prevC > lvlHigh)
+        : (prevC < prevO && prevC < lvlLow));
+      const brokePrevExtreme = isLongBias ? (c > prevH) : (c < prevL);
+      const isBiasCandle = isLongBias ? (c > o && c > lvlHigh) : (c < o && c < lvlLow);
+      const refApproachClose = _state.approachClose != null ? _state.approachClose : prevC;
+      const passedApproachClose = isLongBias ? (c > refApproachClose) : (c < refApproachClose);
+
+      const breakoutAfterPrevReclaim = prevWasReclaim && structureHeld && (distFromLevelPct >= BREAKOUT_DIST_PCT || brokePrevExtreme);
+      const strongDirectBreakout = !prevWasReclaim && structureHeld && isBiasCandle && hasRealVol &&
+        distFromLevelPct >= BREAKOUT_DIST_PCT && passedApproachClose;
+
+      if (breakoutAfterPrevReclaim || strongDirectBreakout) {
+        _state.phase = 'BREAKOUT_CONFIRMED';
+        _state.reclaimAt = _state.reclaimAt || (prevWasReclaim ? barOpenTime : barCloseTime);
+        _state.reclaimExtreme = _state.reclaimExtreme ?? (isLongBias ? Math.max(prevH, h) : Math.min(prevL, l));
+        const peakCandidate = isLongBias
+          ? Math.max(_state.peakAfterReclaim ?? -Infinity, prevWasReclaim ? prevH : h, h)
+          : Math.min(_state.peakAfterReclaim ?? Infinity, prevWasReclaim ? prevL : l, l);
+        _state.peakAfterReclaim = peakCandidate;
+        _state.targetMinorReached = isLongBias ? (peakCandidate >= lvlHigh + step) : (peakCandidate <= lvlLow - step);
+        _state.breakoutAt = barCloseTime;
+        _state.reason = `BTC xác nhận BREAKOUT ${isLongBias ? 'TĂNG' : 'GIẢM'} rời Mốc To $${lvlLow}–$${lvlHigh} (tier ${_state.levelTier}, đóng H4 $${c.toFixed(0)}, cách mốc ${distFromLevelPct >= 0 ? '+' : ''}${distFromLevelPct.toFixed(2)}%)`;
+        _state.lastClosedBarTime = barOpenTime;
+        _notifyTransition(prevPhase, _state);
+        if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
         return getMajorLevelStatus(nowMs);
       }
 
@@ -482,7 +637,7 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
         _state.reason = `BTC rời vùng APPROACH Mốc To tier ${_state.levelTier} không tạo Reclaim → Trả về NORMAL`;
         _state.lastClosedBarTime = barOpenTime;
         _notifyTransition(prevPhase, _state);
-        if (!opts.skipSave) _savePersistedState();
+        if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
         return getMajorLevelStatus(nowMs);
       }
     }
@@ -524,7 +679,15 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
     const { lvl, bias } = detected;
     const isSameRecentEnded = _state.lastEndedTier === lvl.tier && (barCloseTime - _state.lastEndedAt) < REARM_COOLDOWN_MS;
     if (!isSameRecentEnded) {
-      _state.phase = 'APPROACH';
+      const isLongBias = bias === 'LONG';
+      const touchedOnThisBar = isLongBias
+        ? (l <= lvl.upper * (1 + APPROACH_BAND_PCT / 100))
+        : (h >= lvl.lower * (1 - APPROACH_BAND_PCT / 100));
+      const hasRealVol = volRatio >= 1.0 && (volRatio >= RECLAIM_VOL_MIN || bodyPct >= 1.5);
+      const isVReclaimOnFirstBar = touchedOnThisBar && hasRealVol && (isLongBias
+        ? (c > o && c > lvl.upper)
+        : (c < o && c < lvl.lower));
+
       _state.biasDirection = bias;
       _state.levelTier = lvl.tier;
       _state.levelLower = lvl.lower;
@@ -532,16 +695,28 @@ function updateFromBtcH4Candles(btcH4Candles, opts = {}) {
       _state.levelStep = lvl.step;
       _state.isSuperMajor = lvl.isSuperMajor;
       _state.approachAt = barCloseTime;
-      _state.reclaimAt = 0;
-      _state.reclaimExtreme = null;
-      _state.reclaimBaseExtreme = bias === 'LONG' ? l : h;
+      _state.approachClose = c;
+      _state.reclaimBaseExtreme = isLongBias ? l : h;
       _state.breakoutAt = 0;
-      _state.peakAfterReclaim = null;
-      _state.targetMinorReached = false;
-      _state.reason = `BTC tiếp cận Mốc To ${lvl.isSuperMajor ? 'SIÊU LỚN (±30k)' : '(±15k)'} $${lvl.lower}–$${lvl.upper} (tier ${lvl.tier}, kỳ vọng đảo chiều ${bias}) — Chờ nến H4 xác nhận Reclaim`;
+
+      if (isVReclaimOnFirstBar) {
+        _state.phase = 'RECLAIM_EARLY';
+        _state.reclaimAt = barCloseTime;
+        _state.reclaimExtreme = isLongBias ? h : l;
+        _state.peakAfterReclaim = isLongBias ? h : l;
+        _state.targetMinorReached = isLongBias ? (h >= lvl.upper + lvl.step) : (l <= lvl.lower - lvl.step);
+        _state.reason = `BTC vừa chạm Mốc To ${lvl.isSuperMajor ? 'SIÊU LỚN (±30k)' : '(±15k)'} $${lvl.lower}–$${lvl.upper} (tier ${lvl.tier}) vừa đóng nến H4 RECLAIM ${isLongBias ? 'XANH trên' : 'ĐỎ dưới'} mốc (C=$${c.toFixed(0)}, Vol ${volRatio.toFixed(1)}x Med20)`;
+      } else {
+        _state.phase = 'APPROACH';
+        _state.reclaimAt = 0;
+        _state.reclaimExtreme = null;
+        _state.peakAfterReclaim = null;
+        _state.targetMinorReached = false;
+        _state.reason = `BTC tiếp cận Mốc To ${lvl.isSuperMajor ? 'SIÊU LỚN (±30k)' : '(±15k)'} $${lvl.lower}–$${lvl.upper} (tier ${lvl.tier}, kỳ vọng đảo chiều ${bias}) — Chờ nến H4 xác nhận Reclaim`;
+      }
       _state.lastClosedBarTime = barOpenTime;
       _notifyTransition(prevPhase, _state);
-      if (!opts.skipSave) _savePersistedState();
+      if (!opts.skipSave && _sharedStateFileOverride === undefined) _savePersistedState();
       return getMajorLevelStatus(nowMs);
     }
   }
@@ -618,6 +793,7 @@ function getMajorLevelTradePolicy(symbol, direction, nowMs = Date.now()) {
   };
 
   if (!isEnabled()) return neutral;
+  syncFromBotH4State(nowMs);
   _checkTimeExpiry(nowMs, true);
 
   const cleanSym = String(symbol || '').toUpperCase().replace(/USDT$/i, '');
@@ -741,6 +917,7 @@ function getMajorLevelTradePolicy(symbol, direction, nowMs = Date.now()) {
 }
 
 function getMajorLevelStatus(nowMs = Date.now()) {
+  syncFromBotH4State(nowMs);
   _checkTimeExpiry(nowMs, true);
   const anchor = loadBtcYearlyAnchor();
   return {
@@ -770,6 +947,8 @@ module.exports = {
   setManualBias,
   setTransitionHook,
   setBtcYearlyAnchorForTest,
+  setSharedH4StateFileForTest,
+  syncFromBotH4State,
   resetMajorLevelState,
   MAJOR_TIER_MOD,
   APPROACH_BAND_PCT,

@@ -3629,6 +3629,199 @@ async function run() {
     assert.ok(jobSrc.includes('tryRegisterConfluenceNearMissShadow(candidateObj'), 'WS Tick 0ms trong job.js phải hỗ trợ Confluence Near-Miss Shadow');
   });
 
+  await test('Post-Stage2 Fix: BTC H4 boundary freshness (candleCache) + 1-bar V-Reclaim & APPROACH->BREAKOUT recovery (both bots) + DirectionalCB real USD PnL', async () => {
+    const cc = require('../src/services/candleCache');
+    const guardH4 = require('../../src/trader/btcMajorLevelGuard');
+    const guardNew = require('../src/services/btcMajorLevelGuard');
+    const H4 = 4 * 3600_000;
+
+    // 1. candleCache.isBtcH4BarBoundaryStale: phát hiện chính xác biên đóng nến H4 (không bị trễ 6h)
+    const t1600 = Date.UTC(2026, 11, 16, 16, 0, 0); // 23:00 VN (biên đóng nến 12:00Z = 19:00–23:00 VN)
+    const t1200 = t1600 - H4;
+    const t0800 = t1200 - H4;
+    const nowAt1601 = t1600 + 60_000; // 23:01 VN
+
+    // 1a. Thiếu cây 12:00Z vừa đóng -> STALE
+    assert.strictEqual(
+      cc.isBtcH4BarBoundaryStale({ candles: [{ openTime: t0800 }], fetchedAt: t1600 + 30_000 }, nowAt1601),
+      true,
+      'Thiếu cây H4 vừa đóng phải báo stale'
+    );
+    // 1b. Có cây 12:00Z nhưng fetchedAt = 15:50Z (trước khi nến đóng lúc 16:00Z -> bản chụp chưa chốt OHLC!) -> STALE
+    assert.strictEqual(
+      cc.isBtcH4BarBoundaryStale({ candles: [{ openTime: t1200 }], fetchedAt: t1600 - 10 * 60_000 }, nowAt1601),
+      true,
+      'Nến 12:00Z chụp lúc 15:50Z (trước 16:00Z) phải báo stale để nạp bản đóng cửa cuối'
+    );
+    // 1c. Đọc từ đĩa bot-h4 (chỉ chứa nến đã đóng 12:00Z) với mtimeMs = 16:00:25Z (>= 16:00Z) -> FRESH (0 REST weight)
+    assert.strictEqual(
+      cc.isBtcH4BarBoundaryStale({ candles: [{ openTime: t1200 }], fetchedAt: t1600 + 25_000 }, nowAt1601),
+      false,
+      'Cache đĩa bot-h4 có nến 12:00Z chốt lúc 16:00:25Z phải là FRESH'
+    );
+    // 1d. Nạp delta từ Binance lúc 16:00:05Z (chứa cả nến live 16:00Z) -> FRESH trong suốt khung 16:00–19:59Z
+    assert.strictEqual(
+      cc.isBtcH4BarBoundaryStale({ candles: [{ openTime: t1200 }, { openTime: t1600 }], fetchedAt: t1600 + 5_000 }, t1600 + 3 * 3600_000),
+      false,
+      'Cache nạp sau 16:00Z phải tươi suốt 4 giờ tiếp theo'
+    );
+    // 1e. Vừa qua biên 20:00Z (03:00 VN) -> bản chụp từ 16:00:05Z lập tức STALE
+    assert.strictEqual(
+      cc.isBtcH4BarBoundaryStale({ candles: [{ openTime: t1200 }, { openTime: t1600 }], fetchedAt: t1600 + 5_000 }, t1600 + H4 + 5_000),
+      true,
+      'Qua biên H4 kế tiếp (20:00Z) phải lập tức báo stale'
+    );
+    // 1f. Mock test data (openTime nhỏ) -> không stale
+    assert.strictEqual(
+      cc.isBtcH4BarBoundaryStale({ candles: [{ openTime: 100 }], fetchedAt: 0 }, nowAt1601),
+      false
+    );
+
+    // 2. btcMajorLevelGuard (CẢ 2 BOT): 1-bar V-Reclaim (NORMAL -> RECLAIM_EARLY) + Breakout tiếp theo + tự phục hồi APPROACH -> BREAKOUT
+    const anchor2026 = { openPrice: 87608.3, closePrice: 87824.6, lowerPrice: 87608.3, upperPrice: 87824.6, step: 3000 };
+    const baseT = Date.now() - 20 * H4;
+    const warmDrop = Array.from({ length: 12 }, (_, i) => ({
+      openTime: baseT + i * H4,
+      open: 46500 - i * 180,
+      high: 46700 - i * 180,
+      low: 46100 - i * 180,
+      close: 46300 - i * 180,
+      volume: 60000,
+    }));
+    // Cây V-Reclaim (mô phỏng đêm 16/12 23:00–03:00 VN: râu quét $42,488 chạm Mốc To $42,608-$42,824 rồi đóng xanh $43,775, Vol 2.1x)
+    const vReclaimBar = {
+      openTime: baseT + 12 * H4,
+      open: 42800, high: 43850, low: 42488, close: 43775, volume: 126000,
+    };
+    // Cây breakout sáng 17/12 03:00–07:00 VN (đóng $44,020 = +2.79% trên $42,824.6, vol nhẹ 0.7x)
+    const breakoutBar = {
+      openTime: baseT + 13 * H4,
+      open: 43775, high: 44150, low: 43550, close: 44020, volume: 42000,
+    };
+
+    for (const [label, g, useShort] of [
+      ['bot-h4', guardH4, false],
+      ['bot-new', guardNew, true],
+    ]) {
+      const toFmt = (arr) => useShort
+        ? arr.map(b => ({ t: b.openTime, o: b.open, h: b.high, l: b.low, c: b.close, v: b.volume }))
+        : arr;
+
+      // 2a. NORMAL -> RECLAIM_EARLY trong 1 cây V-Reclaim -> BREAKOUT_CONFIRMED ở cây kế tiếp
+      g.resetMajorLevelState({ skipSave: true });
+      g.setBtcYearlyAnchorForTest(anchor2026);
+      try {
+        const st1 = g.updateFromBtcH4Candles(toFmt([...warmDrop, vReclaimBar]), { nowMs: vReclaimBar.openTime + H4, skipSave: true });
+        assert.strictEqual(st1.state.phase, 'RECLAIM_EARLY', `${label}: Cây V-Reclaim chạm Mốc To + đóng xanh Vol 2.1x phải lên thẳng RECLAIM_EARLY, thực tế=${st1.state.phase}`);
+        assert.strictEqual(st1.state.biasDirection, 'LONG');
+
+        const st2 = g.updateFromBtcH4Candles(toFmt([...warmDrop, vReclaimBar, breakoutBar]), { nowMs: breakoutBar.openTime + H4, skipSave: true });
+        assert.strictEqual(st2.state.phase, 'BREAKOUT_CONFIRMED', `${label}: Cây kế tiếp đóng $44,020 (+2.79%) phải xác nhận BREAKOUT_CONFIRMED, thực tế=${st2.state.phase}`);
+
+        // 2b. Tự phục hồi từ APPROACH kẹt khi nến kế tiếp bứt phá mạnh rời mốc mà không chạm lại vùng mốc (touchedOnThisBar=false):
+        // Tạo APPROACH trước bằng 1 cây đỏ chạm mốc rồi sang 1 cây xanh mạnh mở/thấp hẳn trên mốc (low 43350 > 42824.6*1.008) đóng +2.86%
+        g.resetMajorLevelState({ skipSave: true, keepAnchor: true });
+        const redApproachBar = { openTime: baseT + 12 * H4, open: 44300, high: 44400, low: 42550, close: 42800, volume: 110000 };
+        const strongBreakBar = { openTime: baseT + 13 * H4, open: 43400, high: 44250, low: 43350, close: 44050, volume: 130000 };
+        const stApp = g.updateFromBtcH4Candles(toFmt([...warmDrop, redApproachBar]), { nowMs: redApproachBar.openTime + H4, skipSave: true });
+        assert.strictEqual(stApp.state.phase, 'APPROACH', `${label}: Cây đỏ chạm mốc phải dừng ở APPROACH`);
+        const stDirect = g.updateFromBtcH4Candles(toFmt([...warmDrop, redApproachBar, strongBreakBar]), { nowMs: strongBreakBar.openTime + H4, skipSave: true });
+        assert.strictEqual(stDirect.state.phase, 'BREAKOUT_CONFIRMED', `${label}: Cây xanh mạnh Vol 2.1x đóng +2.86% vượt approachClose phải thoát kẹt APPROACH lên BREAKOUT_CONFIRMED, thực tế=${stDirect.state.phase}`);
+      } finally {
+        g.resetMajorLevelState({ skipSave: true });
+      }
+    }
+
+    // 3. tradeStats.js: tính pnlUsd cho DirectionalCB theo notional thực (binanceQty * entryPrice), không hardcode * 0.5
+    const tsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'tradeStats.js'), 'utf8');
+    assert.ok(!tsSrc.includes('pnlUsd: (pnlPct ?? 0) * 0.5'), 'tradeStats.js không được còn hardcode pnlUsd = pnlPct * 0.5');
+    assert.ok(tsSrc.includes('qtyNum * entryNum'), 'tradeStats.js phải tính notionalUsd từ binanceQty * entryPrice');
+
+    // 4. bot-new kế thừa trực tiếp trạng thái Mốc To BTC từ data/btc_major_level_state.json của bot-h4 (+ fallback khi cũ > 6h)
+    const os = require('os');
+    const tmpH4State = path.join(os.tmpdir(), `test_btc_major_h4_state_${Date.now()}.json`);
+    try {
+      const nowSync = Date.now();
+      const bar2000 = Math.floor(nowSync / H4) * H4 - H4;
+
+      // 4a. bot-new đang NORMAL -> bot-h4 ghi BREAKOUT_CONFIRMED (LONG) -> bot-new tự động nhận BREAKOUT_CONFIRMED + khóa SHORT altcoin
+      guardNew.resetMajorLevelState({ skipSave: true });
+      guardNew.setBtcYearlyAnchorForTest(anchor2026);
+      guardNew.setSharedH4StateFileForTest(tmpH4State);
+
+      fs.writeFileSync(tmpH4State, JSON.stringify({
+        state: {
+          phase: 'BREAKOUT_CONFIRMED',
+          biasDirection: 'LONG',
+          levelTier: -15,
+          levelLower: 42608.3,
+          levelUpper: 42824.6,
+          levelStep: 3000,
+          isSuperMajor: false,
+          approachAt: nowSync - 8 * 3600_000,
+          reclaimAt: nowSync - 4 * 3600_000,
+          breakoutAt: nowSync - 30 * 60_000,
+          lastClosedBarTime: bar2000,
+          reason: 'BTC xác nhận BREAKOUT TĂNG rời Mốc To $42608.3–$42824.6',
+        },
+        manualBias: null,
+        updatedAt: nowSync - 5 * 60_000,
+      }), 'utf8');
+
+      const pShortSynced = guardNew.getMajorLevelTradePolicy('SOL', 'SHORT', nowSync);
+      assert.strictEqual(pShortSynced.phase, 'BREAKOUT_CONFIRMED', 'bot-new phải kế thừa thẳng BREAKOUT_CONFIRMED từ bot-h4');
+      assert.strictEqual(pShortSynced.blockToShadow, true, 'bot-new phải tự khóa Altcoin SHORT sang Shadow theo trạng thái bot-h4');
+      const pLongSynced = guardNew.getMajorLevelTradePolicy('SOL', 'LONG', nowSync);
+      assert.strictEqual(pLongSynced.scoreBonus, 1.0, 'bot-new phải thưởng +1.0đ LONG theo BREAKOUT_CONFIRMED của bot-h4');
+
+      // 4b. Gọi lại trong vòng < 30s -> bị throttle (không đọc đĩa lại)
+      const resThrottled = guardNew.syncFromBotH4State(nowSync + 5_000, { skipSave: true });
+      assert.strictEqual(resThrottled.reason, 'throttled', 'Trong cửa sổ 30s phải throttle 0 disk I/O');
+
+      // 4c. bot-h4 gõ /bias short 12 -> sau 35s bot-new tự đồng bộ manualBias
+      fs.writeFileSync(tmpH4State, JSON.stringify({
+        state: {
+          phase: 'NORMAL',
+          biasDirection: null,
+          lastClosedBarTime: bar2000 + H4,
+          reason: 'Ổn định NORMAL',
+        },
+        manualBias: {
+          direction: 'SHORT',
+          setAt: nowSync + 31_000,
+          expiresAt: nowSync + 12 * 3600_000,
+          hours: 12,
+          reason: 'Ghi đè thủ công /bias SHORT (12h)',
+        },
+        updatedAt: nowSync + 31_000,
+      }), 'utf8');
+      const nextMtime = new Date(nowSync + 35_000);
+      fs.utimesSync(tmpH4State, nextMtime, nextMtime);
+
+      const pLongManual = guardNew.getMajorLevelTradePolicy('SOL', 'LONG', nowSync + 35_000);
+      assert.strictEqual(pLongManual.phase, 'MANUAL_BIAS', 'bot-new phải đồng bộ /bias thủ công từ bot-h4');
+      assert.strictEqual(pLongManual.biasDirection, 'SHORT');
+      assert.strictEqual(pLongManual.blockToShadow, true);
+
+      // 4d. Nếu file bot-h4 cũ > 6h (bot-h4 tắt) -> bỏ qua sync (stale), không ghi đè trạng thái tự tính của bot-new
+      guardNew.resetMajorLevelState({ skipSave: true });
+      guardNew.setBtcYearlyAnchorForTest(anchor2026);
+      guardNew.setSharedH4StateFileForTest(tmpH4State);
+      fs.writeFileSync(tmpH4State, JSON.stringify({
+        state: { phase: 'BREAKOUT_CONFIRMED', biasDirection: 'SHORT', lastClosedBarTime: bar2000 },
+        manualBias: null,
+        updatedAt: nowSync - 8 * 3600_000, // cũ 8h > 6h!
+      }), 'utf8');
+      const resStale = guardNew.syncFromBotH4State(nowSync, { force: true, skipSave: true });
+      assert.strictEqual(resStale.synced, false);
+      assert.strictEqual(resStale.reason, 'stale', 'File bot-h4 cũ > 6h phải bị bỏ qua để bot-new tự tính độc lập');
+      assert.strictEqual(guardNew.getMajorLevelStatus(nowSync).state.phase, 'NORMAL');
+    } finally {
+      guardNew.resetMajorLevelState({ skipSave: true });
+      try { if (fs.existsSync(tmpH4State)) fs.unlinkSync(tmpH4State); } catch (_) {}
+    }
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
