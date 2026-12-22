@@ -296,14 +296,15 @@ function scoreTechnical(ta, direction) {
     }
   }
 
-  // Weekly pivot proximity (mạnh nhất — institution reference)
+  // Weekly pivot proximity (mạnh nhất — institution reference; chỉ thưởng khi giá vẫn giữ đúng phía bảo vệ của mốc)
   if (ta.weeklyPivot && price) {
     const wp = isLong ? ta.weeklyPivot.low : ta.weeklyPivot.high;
-    const distPct = Math.abs(price - wp) / price * 100;
-    if (distPct < 0.8) {
+    const onValidSide = wp > 0 && (isLong ? (price >= wp * 0.997) : (price <= wp * 1.003));
+    const distPct = wp > 0 ? Math.abs(price - wp) / price * 100 : 999;
+    if (onValidSide && distPct < 0.8) {
       score += 2;
       reasons.push(`Tại Weekly Pivot ${isLong ? 'Low' : 'High'} (${distPct.toFixed(1)}%) (+2)`);
-    } else if (distPct < 2.0) {
+    } else if (onValidSide && distPct < 2.0) {
       score += 1;
       reasons.push(`Gần Weekly Pivot (${distPct.toFixed(1)}%) (+1)`);
     }

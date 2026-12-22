@@ -181,9 +181,15 @@ function recordTradeResult({ trade, exitReason, result, closePrice, pnlPct }) {
       exitReason === 'manual_close' &&
       /^manual_market_(wave_reversal|dashboard|telegram)/i.test(String(trade?.closeReason || ''));
 
-    // Lệnh đóng hòa vốn / có lãi sau khi dời SL về BE (như XRP +1.00% net) KHÔNG tính là lệnh thua SL
-    const isRealLoss = result === 'loss' && (pnlPct == null || pnlPct < 0);
-    const isProfitOrBE = result === 'win' || result === 'breakeven' || (pnlPct != null && pnlPct >= 0);
+    // Lệnh đóng hòa vốn / có lãi sau khi dời SL về BE (kể cả trượt nhẹ STOP_MARKET tới -0.5% giá như MMT -$0.04)
+    // KHÔNG tính là lệnh thua Full SL làm nổ Circuit Breaker khóa cả chiều hay ép Cooldown 6h!
+    const isProtectedBeSlippage =
+      exitReason === 'sl' &&
+      Boolean(trade?.slMovedToBreakeven || trade?.fractalTrailingActive) &&
+      pnlPct != null &&
+      pnlPct >= -0.5;
+    const isRealLoss = result === 'loss' && !isProtectedBeSlippage && (pnlPct == null || pnlPct < 0);
+    const isProfitOrBE = result === 'win' || result === 'breakeven' || isProtectedBeSlippage || (pnlPct != null && pnlPct >= 0);
 
     if (!isDefensiveManualCut) {
       const dirCB = require('./directionalCircuitBreaker');
@@ -203,7 +209,7 @@ function recordTradeResult({ trade, exitReason, result, closePrice, pnlPct }) {
           symbol: trade.symbol,
           side: trade.direction,
           isWin: isProfitOrBE,
-          exitType: isRealLoss ? 'SL' : (exitReason === 'tp' ? 'TP' : 'BE'),
+          exitType: isRealLoss ? 'SL' : (exitReason === 'tp' ? 'TP' : (isProtectedBeSlippage ? 'BE_EXIT' : 'BE')),
           pnlPercent: pnlPct ?? 0,
           pnlUsd: parseFloat(estPnlUsd.toFixed(4))
         });

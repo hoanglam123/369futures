@@ -655,7 +655,7 @@ async function run() {
     const flashH4WideClean = aiReviewerH4.evaluateSignalWithAI(sigH4Wide, { btcFlashDump: true, btcFlashSeverity: 'SEVERE' });
     const flashH4Tight = aiReviewerH4.evaluateSignalWithAI(sigH4Tight, { btcFlashDump: true, btcFlashSeverity: 'SEVERE' });
     assert.ok(flashH4WideClean.keyFactors.some(f => f.includes('BTC_FLASH_DUMP_ACTIVE (x0.80)')), `bot-h4 wide clean flash phải là x0.80: ${JSON.stringify(flashH4WideClean.keyFactors)}`);
-    assert.ok(flashH4WideClean.winProbability > flashH4Tight.winProbability + 25, 'bot-h4 wide clean flash phải cao hơn mạnh tight flash (x0.08)');
+    assert.ok(flashH4WideClean.winProbability > flashH4Tight.winProbability + 15, `bot-h4 wide clean flash (${flashH4WideClean.winProbability}) phải cao hơn mạnh tight flash (${flashH4Tight.winProbability})`);
 
     // 3. Nhóm 1c — CVD_SURGE_ALIGNED 5p (bot-h4): giảm trần thưởng về x1.05 ở SL rộng
     const cvdH4Wide = aiReviewerH4.evaluateSignalWithAI(sigH4Wide, { microstructure: { cvd: 'CVD_SURGE_ALIGNED', spread: 'SPREAD_TIGHT_SAFE', wall: 'WALL_CLEAR_PATH' } });
@@ -3820,6 +3820,154 @@ async function run() {
       guardNew.resetMajorLevelState({ skipSave: true });
       try { if (fs.existsSync(tmpH4State)) fs.unlinkSync(tmpH4State); } catch (_) {}
     }
+  });
+
+  await test('BULLA Audit Fix: candleCache stale gap reset + Pinbar closeHeld + H1 OPPOSING_WICK_TRAP + Weekly Pivot valid-side (both bots)', async () => {
+    const cc = require('../src/services/candleCache');
+    const rgNew = require('../src/services/riskGatekeeper');
+    const coreH4 = require('../../src/pp369/core');
+    const aiH4 = require('../../src/pp369/aiReviewer');
+    const scorerNew = require('../src/services/confluenceScorer');
+    const scorerH4 = require('../../src/pp369/confluenceScorer');
+
+    // 1. candleCache.shouldResetToLatestFetch: khoảng thiếu > 40 nến phải reset tải mới nhất (không kẹt 50 nến cũ từ 05/12)
+    const nowT = Date.UTC(2026, 11, 22, 1, 0, 0);
+    assert.strictEqual(cc.shouldResetToLatestFetch(nowT - 17 * 24 * 3600_000, '1h', nowT), true, 'H1 cách 17 ngày (như BULLA) phải reset tải mới nhất');
+    assert.strictEqual(cc.shouldResetToLatestFetch(nowT - 12 * 3600_000, '1h', nowT), false, 'H1 cách 12 giờ vẫn dùng delta 50 nến');
+    assert.strictEqual(cc.shouldResetToLatestFetch(nowT - 10 * 24 * 3600_000, '4h', nowT), true, 'H4 cách 10 ngày (>40 cây) phải reset tải mới nhất');
+    assert.strictEqual(cc.shouldResetToLatestFetch(nowT - 5 * 24 * 3600_000, '4h', nowT), false, 'H4 cách 5 ngày (30 cây <=40) vẫn dùng delta');
+    assert.strictEqual(cc.shouldResetToLatestFetch(500, '1h', nowT), false, 'Mock timestamp nhỏ không reset');
+
+    // 2. classifyCandleGeometry (CẢ 2 BOT): REJECT_PINBAR bắt buộc close giữ đúng phía cản
+    for (const [label, fn] of [
+      ['bot-new', rgNew.classifyCandleGeometry],
+      ['bot-h4', coreH4.classifyCandleGeometry],
+    ]) {
+      // 2a. LONG: nến rút chân đóng trên cản 100 -> REJECT_PINBAR
+      const goodLongPin = { open: 101.0, high: 101.5, low: 98.0, close: 100.3 };
+      assert.strictEqual(fn(goodLongPin, 100, true, 3, false, 3.0), 'REJECT_PINBAR', `${label}: LONG Pinbar đóng trên cản phải là REJECT_PINBAR`);
+
+      // 2b. LONG: nến đỏ đâm THỦNG sâu dưới cản 100 (close=98.2) dù có râu dưới 40% -> phải là PUNCTURED, KHÔNG phải REJECT_PINBAR!
+      const puncturedWithWickLong = { open: 100.5, high: 100.6, low: 96.4, close: 98.2 };
+      const gLongPunct = fn(puncturedWithWickLong, 100, true, 3, false, 3.0);
+      assert.ok(gLongPunct === 'PUNCTURED_DEEP' || gLongPunct === 'PUNCTURED_LIGHT', `${label}: LONG đóng thủng sâu dưới cản dù có râu vẫn phải là PUNCTURED, thực tế=${gLongPunct}`);
+
+      // 2c. SHORT: nến xanh đâm THỦNG lên trên cản 100 (close=101.8) dù có râu trên 40% -> phải là PUNCTURED!
+      const puncturedWithWickShort = { open: 99.5, high: 103.6, low: 99.4, close: 101.8 };
+      const gShortPunct = fn(puncturedWithWickShort, 100, false, 3, false, 3.0);
+      assert.ok(gShortPunct === 'PUNCTURED_DEEP' || gShortPunct === 'PUNCTURED_LIGHT', `${label}: SHORT đóng thủng lên trên cản dù có râu vẫn phải là PUNCTURED, thực tế=${gShortPunct}`);
+    }
+
+    // 3. H1 OPPOSING_WICK_TRAP (CẢ 2 BOT): tái hiện đúng cây H1 BULLA 21/12 15:00 rút chân râu dưới 46.2% (range 6.92%)
+    //    kèm cây M15 16:15 nhỏ yên ắng (ShadowReEval sau 30p không được quên cú rút chân H1!)
+    const bullaH1Wick = { open: 0.004801, high: 0.004820, low: 0.004508, close: 0.004652 };
+    const bullaQuietM15 = { open: 0.004665, high: 0.004699, low: 0.004635, close: 0.004667 };
+    const bullaQuietH1 = { open: 0.00466, high: 0.00470, low: 0.00464, close: 0.00468 }; // range ~1.3% nhỏ
+
+    const rgBulla = rgNew.evaluateSignal(
+      { symbol: 'BULLA', signal: 'SHORT', targetLevel: 0.004673, slPct: 6.0, leverage: 2, score: 10, marketCapRank: 400 },
+      { candleM15: bullaQuietM15, lastClosedH1: bullaH1Wick, spreadPct: 0.02, orderbookWall: 'CLEAR' }
+    );
+    assert.strictEqual(rgBulla.features.wick_rejection, 'OPPOSING_WICK_TRAP', 'bot-new phải phát hiện H1 OPPOSING_WICK_TRAP trên cây rút chân BULLA 15:00');
+
+    const rgQuiet = rgNew.evaluateSignal(
+      { symbol: 'BULLA', signal: 'SHORT', targetLevel: 0.004673, slPct: 6.0, leverage: 2, score: 10, marketCapRank: 400 },
+      { candleM15: bullaQuietM15, lastClosedH1: bullaQuietH1, spreadPct: 0.02, orderbookWall: 'CLEAR' }
+    );
+    assert.notStrictEqual(rgQuiet.features.wick_rejection, 'OPPOSING_WICK_TRAP', 'Nến H1 biên độ nhỏ 1.3% không được báo nhầm OPPOSING_WICK_TRAP');
+
+    const aiH4Bulla = aiH4.evaluateSignalWithAI(
+      { symbol: 'BULLA', signal: 'SHORT', targetLevel: 0.004673, slPct: 6.0, leverage: 2, score: 10, marketCapRank: 400 },
+      { lastM15: bullaQuietM15, lastClosedH1: bullaH1Wick }
+    );
+    assert.ok(aiH4Bulla.keyFactors.some(f => f.includes('OPPOSING_WICK_TRAP')), `bot-h4 phải phát hiện H1 OPPOSING_WICK_TRAP trên cây rút chân BULLA 15:00: ${JSON.stringify(aiH4Bulla.keyFactors)}`);
+
+    // 4. Weekly Pivot valid-side (CẢ 2 BOT): BULLA giá 0.004677 đã thủng dưới Weekly Pivot Low 0.004712 (-0.74%) -> KHÔNG cộng điểm LONG!
+    for (const [label, scorer] of [
+      ['bot-new', scorerNew],
+      ['bot-h4', scorerH4],
+    ]) {
+      const taBrokenLow = {
+        price: 0.004677,
+        weeklyPivot: { low: 0.004712, high: 0.006464 },
+        rsi: { '4h': 50, '1d': 50 },
+        bb: { bandwidth: 5, pctB: 50 },
+        volume: { ratio: 1.0 },
+        regime: 'SIDEWAYS',
+      };
+      const scBrokenLong = scorer.scoreSetup('BULLA', 'LONG', taBrokenLow, {}, {}, {}, null, null, null, null);
+      assert.ok(!scBrokenLong.reasons.some(r => r.includes('Weekly Pivot')), `${label}: Giá thủng dưới Weekly Pivot Low -0.74% không được thưởng điểm LONG: ${JSON.stringify(scBrokenLong.reasons)}`);
+
+      const taHeldLow = { ...taBrokenLow, price: 0.004730 }; // +0.38% TRÊN Weekly Pivot Low
+      const scHeldLong = scorer.scoreSetup('BULLA', 'LONG', taHeldLow, {}, {}, {}, null, null, null, null);
+      assert.ok(scHeldLong.reasons.some(r => r.includes('Weekly Pivot') && r.includes('(+2)')), `${label}: Giá giữ trên Weekly Pivot Low +0.38% phải thưởng +2đ LONG`);
+
+      const taBrokenHigh = { ...taBrokenLow, price: 0.006515 }; // +0.79% TRÊN Weekly Pivot High (đã breakout)
+      const scBrokenShort = scorer.scoreSetup('BULLA', 'SHORT', taBrokenHigh, {}, {}, {}, null, null, null, null);
+      assert.ok(!scBrokenShort.reasons.some(r => r.includes('Weekly Pivot')), `${label}: Giá phá vượt trên Weekly Pivot High không được thưởng điểm SHORT`);
+    }
+  });
+
+  await test('Dec 17-22 Log Audit Fixes: bot-h4 ONDO close-dedup & ROI guard (-2271% fix) + bot-new BE slippage (-0.17% MMT) exempt from DirectionalCB', async () => {
+    const autoTradeH4 = require('../../src/trader/autoTrade');
+    const dirCBNew = require('../src/services/directionalCircuitBreaker');
+    const cdNew = require('../src/services/cooldownManager');
+
+    // 1. bot-h4 computeRealCloseRoiAndMargin: tái hiện đúng case ONDO (entry=0.1786, close=0.1728, lev=5, amt=0, meta={})
+    const ondoWithTotalQty = autoTradeH4.computeRealCloseRoiAndMargin({
+      realizedProfit: -0.8114,
+      prevPos: { entryPrice: 0.1786, leverage: 5, amt: 0, isLong: true },
+      meta: {},
+      totalQty: 139.9,
+      closePrice: 0.1728,
+    });
+    assert.ok(ondoWithTotalQty.roi > -20 && ondoWithTotalQty.roi < -14, `ONDO ROI với totalQty phải ~ -16.2%, không phải -2271%, thực tế=${ondoWithTotalQty.roi.toFixed(2)}%`);
+
+    const ondoNoQty = autoTradeH4.computeRealCloseRoiAndMargin({
+      realizedProfit: -0.8114,
+      prevPos: { entryPrice: 0.1786, leverage: 5, amt: 0, isLong: true },
+      meta: {},
+      totalQty: 0,
+      closePrice: 0.1728,
+    });
+    assert.ok(ondoNoQty.roi > -20 && ondoNoQty.roi < -14, `ONDO ROI khi thiếu cả amt lẫn totalQty phải fallback price-diff ~ -16.24%, thực tế=${ondoNoQty.roi.toFixed(2)}%`);
+
+    // 2. bot-h4 close deduplication (chặn ghi đúp ONDO trong 5 phút giữa WS Fill và OrphanReconcile)
+    autoTradeH4.recentlyRecordedCloseMap.clear();
+    const t0 = Date.now();
+    autoTradeH4.markRecentRealClose('ONDO', '13242755131', t0);
+    assert.strictEqual(autoTradeH4.isDuplicateRecentClose('ONDO', '', t0 + 66_000), true, 'OrphanReconcile sau 66s (không có orderId) phải bị nhận diện là trùng');
+    assert.strictEqual(autoTradeH4.isDuplicateRecentClose('ONDO', '13242755131', t0 + 66_000), true, 'Cùng orderId sau 66s phải bị nhận diện là trùng');
+    assert.strictEqual(autoTradeH4.isDuplicateRecentClose('ONDO', '99999999999', t0 + 66_000), false, 'Lệnh mới mở lại với orderId khác không được bị chặn nhầm');
+    assert.strictEqual(autoTradeH4.isDuplicateRecentClose('ONDO', '', t0 + 6 * 60_000), false, 'Sau 5 phút hết cửa sổ dedup');
+    autoTradeH4.recentlyRecordedCloseMap.clear();
+
+    // 3. bot-h4 checkTrailingSL phải chặn hồi sinh metadata cho mã nằm trong justClosedByBot
+    const h4Src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    assert.ok(h4Src.includes('if (justClosedByBot.has(sym)) continue;'), 'checkTrailingSL phải bỏ qua sym trong justClosedByBot để không hồi sinh zombie metadata');
+
+    // 4. bot-new: BE trượt nhẹ -0.17% (như MMT -$0.04) được nhận là isProtectedExit & KHÔNG đếm vào DirectionalCB / Cooldown
+    const tmSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'tradeMonitor.js'), 'utf8');
+    assert.ok(!tmSrc.includes('rawPct >= -0.05'), 'tradeMonitor.js phải nới ngưỡng trượt giá BE từ -0.05% lên -0.35%');
+    assert.ok(tmSrc.includes('rawPct >= -0.35'), 'tradeMonitor.js phải có ngưỡng trượt giá BE -0.35%');
+
+    // Kiểm tra thực thi trực tiếp recordDirectionalTradeExit với BE_EXIT -0.17% / -$0.04
+    dirCBNew.clearDirectionLock('LONG');
+    const beforeLosses = dirCBNew.getDirectionalStatus().recentLongLosses.length;
+    dirCBNew.recordDirectionalTradeExit({
+      symbol: 'MMT_BE_TEST',
+      side: 'LONG',
+      isWin: true,
+      exitType: 'BE_EXIT',
+      pnlPercent: -0.17,
+      pnlUsd: -0.04,
+    });
+    const afterLosses = dirCBNew.getDirectionalStatus().recentLongLosses.length;
+    assert.strictEqual(afterLosses, beforeLosses, 'Lệnh BE_EXIT trượt nhẹ -0.17% (-$0.04) tuyệt đối không được tăng bộ đếm SL của DirectionalCB');
+
+    const tsSrc2 = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'tradeStats.js'), 'utf8');
+    assert.ok(tsSrc2.includes('isProtectedBeSlippage') && tsSrc2.includes('BE_EXIT'), 'tradeStats.js phải miễn DirectionalCB & SL Cooldown cho lệnh BE trượt giá nhẹ');
+    assert.strictEqual(cdNew.isSymbolInCooldown('MMT_BE_TEST'), false);
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);

@@ -1607,7 +1607,7 @@ async function syncManualPositions(source = 'internal') {
             await bracketManager.autoCleanOppositeOrder({ client: binanceTrader, sym: trade.symbol, filledType: hit, meta: trade }).catch(() => {});
           }
           const { rawPct, netPct, feeImpactPct } = calcPnl(trade.entryPrice, closePrice, trade.direction, trade.leverage);
-          const isProtectedExit = hit === 'SL' && (trade.slMovedToBreakeven || trade.fractalTrailingActive) && rawPct >= -0.05;
+          const isProtectedExit = hit === 'SL' && (trade.slMovedToBreakeven || trade.fractalTrailingActive) && rawPct >= -0.35;
           const syncResult = isProtectedExit
             ? (rawPct > 0.15 ? 'win' : 'breakeven')
             : (rawPct > 0 ? 'win' : rawPct < 0 ? 'loss' : 'breakeven');
@@ -2406,7 +2406,7 @@ async function checkActiveTrades() {
 
     const closePrice = hit === 'TP' ? trade.targetPrice : trade.slPrice;
     const { rawPct, netPct, feeImpactPct } = calcPnl(trade.entryPrice, closePrice, trade.direction, trade.leverage);
-    const isProtectedTrailingExit = hit === 'SL' && (trade.slMovedToBreakeven || trade.fractalTrailingActive) && rawPct >= -0.05;
+    const isProtectedTrailingExit = hit === 'SL' && (trade.slMovedToBreakeven || trade.fractalTrailingActive) && rawPct >= -0.35;
     const tradeResult = isProtectedTrailingExit
       ? (rawPct > 0.15 ? 'win' : 'breakeven')
       : (rawPct > 0 ? 'win' : rawPct < 0 ? 'loss' : 'breakeven');
@@ -2834,7 +2834,7 @@ function _doRebuildCombinedMpWs() {
       const { rawPct, netPct, feeImpactPct } = calcPnl(trade.entryPrice, closePrice, trade.direction, trade.leverage);
       trade.mfePct   = trade.mfePct   || 0;
       trade.mfePrice = trade.mfePrice || trade.entryPrice;
-      const isProtectedTrailingExit = (trade.slMovedToBreakeven || trade.fractalTrailingActive) && rawPct >= -0.05;
+      const isProtectedTrailingExit = (trade.slMovedToBreakeven || trade.fractalTrailingActive) && rawPct >= -0.35;
       const wsSlResult = isProtectedTrailingExit
         ? (rawPct > 0.15 ? 'win' : 'breakeven')
         : (rawPct > 0 ? 'win' : rawPct < 0 ? 'loss' : 'breakeven');
@@ -3035,7 +3035,7 @@ function initBinanceStream() {
       const fillPx   = avgPrice > 0 ? avgPrice : slTrade.slPrice;
       const dirLabel = slTrade.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
       const { rawPct, netPct, feeImpactPct } = calcPnl(slTrade.entryPrice, fillPx, slTrade.direction, slTrade.leverage);
-      const isProtectedExit = (slTrade.slMovedToBreakeven || slTrade.fractalTrailingActive) && rawPct >= -0.05;
+      const isProtectedExit = (slTrade.slMovedToBreakeven || slTrade.fractalTrailingActive) && rawPct >= -0.35;
       const slResult = isProtectedExit
         ? (rawPct > 0.15 ? 'win' : 'breakeven')
         : (rawPct > 0 ? 'win' : rawPct < 0 ? 'loss' : 'breakeven');

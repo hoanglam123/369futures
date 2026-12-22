@@ -568,6 +568,26 @@ function extractSignalFeatures(reasons, score, rank, gridWidthPct, rawMarketData
     features['wick_rejection'] = sm.m15WickRejection;
   }
 
+  // Mở rộng bẫy râu ngược sang nến H1 vừa đóng / đang chạy (đồng bộ bot-new)
+  if (features['wick_rejection'] !== 'OPPOSING_WICK_TRAP') {
+    const h1OppMinRange = Math.max(2.0, actualSlPct > 0 ? actualSlPct * 0.55 : 0);
+    const h1OppMinWickPct = Math.max(1.2, actualSlPct > 0 ? actualSlPct * 0.30 : 0);
+    const h1Cands = [rawMarketData?.lastClosedH1, rawMarketData?.currH1].filter(c => c && c.low > 0 && c.high > c.low);
+    for (const h1c of h1Cands) {
+      const h1Total = h1c.high - h1c.low;
+      const h1RangePct = (h1Total / h1c.low) * 100;
+      const oppWick = isLong
+        ? (h1c.high - Math.max(h1c.open, h1c.close))
+        : (Math.min(h1c.open, h1c.close) - h1c.low);
+      const oppWickRatio = oppWick / h1Total;
+      const oppWickPct = (oppWick / h1c.low) * 100;
+      if (h1RangePct >= h1OppMinRange && oppWickRatio >= 0.45 && oppWickPct >= h1OppMinWickPct) {
+        features['wick_rejection'] = 'OPPOSING_WICK_TRAP';
+        break;
+      }
+    }
+  }
+
   // ── [MỚI] 15. BTC Flash Pump / Dump Market Regime (Tách 2 cấp MODERATE vs SEVERE, miễn trừ Vàng/Hàng hóa) ──
   const cleanSymFlash = String(rawMarketData?.symbol || '').toUpperCase().replace(/USDT$/i, '');
   const isBtcFlashExempt = ['PAXG', 'XAU', 'XAG'].includes(cleanSymFlash);

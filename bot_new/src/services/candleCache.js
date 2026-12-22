@@ -424,6 +424,19 @@ function scheduleSaveDiskCache(key, filePath, maxCount, sourceMap) {
   }, 1500);
 }
 
+const INTERVAL_MS_MAP = { '1h': 3600_000, '4h': 4 * 3600_000, '1d': 24 * 3600_000 };
+
+/**
+ * Kiểm tra xem khoảng thiếu từ nến cũ cuối cùng (lastTs) đến hiện tại có vượt quá cửa sổ delta (40 nến) hay không.
+ * Nếu > 40 nến (vd: coin bị bot-h4 loại > 2 ngày như BULLA), phải tải thẳng `maxCount` nến mới nhất (`startTime=null`)
+ * thay vì tải delta `limit=50` từ quá khứ làm đóng băng EMA H1 ở nhiều tuần trước!
+ */
+function shouldResetToLatestFetch(lastTs, interval, nowMs = Date.now()) {
+  if (!lastTs || lastTs <= 1_000_000_000_000) return false;
+  const intervalMs = INTERVAL_MS_MAP[String(interval || '').toLowerCase()] || 3600_000;
+  return (nowMs - lastTs) > 40 * intervalMs;
+}
+
 async function fetchHistoricalWithFreshness(symbol, interval, cacheMap, diskFile, cacheKey, maxCount, minLen, staleMs, opts = {}) {
   const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
   const isStaleEntry = typeof opts.isStaleFn === 'function'
@@ -450,10 +463,11 @@ async function fetchHistoricalWithFreshness(symbol, interval, cacheMap, diskFile
     return entry?.candles || [];
   }
 
-  // 4. Fetch delta nếu đã có nến cũ, ngược lại fetch đủ lịch sử
+  // 4. Fetch delta nếu khoảng thiếu <= 40 cây nến, ngược lại fetch thẳng maxCount nến mới nhất (tránh kẹt ở ngày cũ)
   const existing = entry?.candles || [];
   const lastTs = existing.length >= minLen ? existing[existing.length - 1].openTime : null;
-  const fetchStart = (lastTs && lastTs > 1_000_000_000_000) ? lastTs : null;
+  const resetToLatest = shouldResetToLatestFetch(lastTs, interval);
+  const fetchStart = (lastTs && lastTs > 1_000_000_000_000 && !resetToLatest) ? lastTs : null;
   const fetchLimit = fetchStart ? 50 : maxCount;
 
   const raw = await fetchBinanceKlines(cleanSym, interval, fetchStart, fetchLimit);
@@ -680,6 +694,7 @@ module.exports = {
   getRecentFractalSwing,
   isCacheStale,
   isBtcH4BarBoundaryStale,
+  shouldResetToLatestFetch,
   mergeCandles,
   getDiskH1CandlesSync,
   buildDiskByteIndex,

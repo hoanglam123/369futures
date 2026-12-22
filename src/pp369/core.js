@@ -2319,7 +2319,9 @@ function classifyCandleGeometry(candle, targetLevel, isLong, step, isLive = fals
 
   if (isLong) {
     const lowerWick = Math.min(candle.open, candle.close) - candle.low;
-    const isWickRejection = (lowerWick / totalRange >= 0.35) && (candle.low <= targetLevel) && (candle.high >= targetLevel);
+    // Bắt buộc giá đóng cửa giữ đúng phía bảo vệ cản (>= targetLevel, dung sai 0.05%) — không gán nhầm nến đâm thủng thành REJECT_PINBAR
+    const closeHeld = candle.close >= targetLevel * 0.9995;
+    const isWickRejection = closeHeld && (lowerWick / totalRange >= 0.35) && (candle.low <= targetLevel) && (candle.high >= targetLevel);
 
     if (isWickRejection) {
       return 'REJECT_PINBAR';
@@ -2338,7 +2340,9 @@ function classifyCandleGeometry(candle, targetLevel, isLong, step, isLive = fals
     return 'HOLD_OR_HOVER';
   } else {
     const upperWick = candle.high - Math.max(candle.open, candle.close);
-    const isWickRejection = (upperWick / totalRange >= 0.35) && (candle.high >= targetLevel) && (candle.low <= targetLevel);
+    // Bắt buộc giá đóng cửa giữ đúng phía bảo vệ cản (<= targetLevel, dung sai 0.05%) — không gán nhầm nến đâm thủng thành REJECT_PINBAR
+    const closeHeld = candle.close <= targetLevel * 1.0005;
+    const isWickRejection = closeHeld && (upperWick / totalRange >= 0.35) && (candle.high >= targetLevel) && (candle.low <= targetLevel);
 
     if (isWickRejection) {
       return 'REJECT_PINBAR';
@@ -2462,6 +2466,26 @@ async function score369Method(sig369, direction) {
       const wickRes = calculateWickMetrics(prevM15, direction, estWickSlPct);
       signalMetrics.m15WickRejection = wickRes.rejectionState;
       signalMetrics.m15WickRatio = wickRes.wickRatio;
+
+      // Mở rộng bẫy râu ngược sang nến H1 vừa đóng (đồng bộ bot-new, chống ShadowReEval quên rút chân H1 lớn)
+      if (signalMetrics.m15WickRejection !== 'OPPOSING_WICK_TRAP' && Array.isArray(h1Data) && h1Data.length >= 2) {
+        const prevH1Wick = h1Data[h1Data.length - 2];
+        if (prevH1Wick && prevH1Wick.low > 0 && prevH1Wick.high > prevH1Wick.low) {
+          const h1Tot = prevH1Wick.high - prevH1Wick.low;
+          const h1RngPct = (h1Tot / prevH1Wick.low) * 100;
+          const oppW = isLong
+            ? (prevH1Wick.high - Math.max(prevH1Wick.open, prevH1Wick.close))
+            : (Math.min(prevH1Wick.open, prevH1Wick.close) - prevH1Wick.low);
+          const oppWRatio = oppW / h1Tot;
+          const oppWPct = (oppW / prevH1Wick.low) * 100;
+          const h1OppMinRange = Math.max(2.0, estWickSlPct > 0 ? estWickSlPct * 0.55 : 0);
+          const h1OppMinWickPct = Math.max(1.2, estWickSlPct > 0 ? estWickSlPct * 0.30 : 0);
+          if (h1RngPct >= h1OppMinRange && oppWRatio >= 0.45 && oppWPct >= h1OppMinWickPct) {
+            signalMetrics.m15WickRejection = 'OPPOSING_WICK_TRAP';
+            signalMetrics.m15WickRatio = Number(oppWRatio.toFixed(2));
+          }
+        }
+      }
 
       const cvdRes = calculateCVDDelta(m15Data, 4, direction);
       signalMetrics.m15CvdFlow = cvdRes.cvdFlow;

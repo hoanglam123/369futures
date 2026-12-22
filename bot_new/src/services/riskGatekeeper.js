@@ -89,7 +89,9 @@ function classifyCandleGeometry(candle, targetLevel, isLong, step, isLive = fals
 
   if (isLong) {
     const lowerWick = Math.min(candle.open, candle.close) - candle.low;
-    const isWickRejection = (lowerWick / totalRange >= 0.35) && (candle.low <= targetLevel) && (candle.high >= targetLevel);
+    // Bắt buộc giá đóng cửa giữ đúng phía bảo vệ cản (>= targetLevel, dung sai 0.05%) — không gán nhầm nến đâm thủng thành REJECT_PINBAR
+    const closeHeld = candle.close >= targetLevel * 0.9995;
+    const isWickRejection = closeHeld && (lowerWick / totalRange >= 0.35) && (candle.low <= targetLevel) && (candle.high >= targetLevel);
 
     if (isWickRejection) return 'REJECT_PINBAR';
     if (candle.close < targetLevel) {
@@ -105,7 +107,9 @@ function classifyCandleGeometry(candle, targetLevel, isLong, step, isLive = fals
     return 'HOLD_OR_HOVER';
   } else {
     const upperWick = candle.high - Math.max(candle.open, candle.close);
-    const isWickRejection = (upperWick / totalRange >= 0.35) && (candle.high >= targetLevel) && (candle.low <= targetLevel);
+    // Bắt buộc giá đóng cửa giữ đúng phía bảo vệ cản (<= targetLevel, dung sai 0.05%) — không gán nhầm nến đâm thủng thành REJECT_PINBAR
+    const closeHeld = candle.close <= targetLevel * 1.0005;
+    const isWickRejection = closeHeld && (upperWick / totalRange >= 0.35) && (candle.high >= targetLevel) && (candle.low <= targetLevel);
 
     if (isWickRejection) return 'REJECT_PINBAR';
     if (candle.close > targetLevel) {
@@ -249,6 +253,26 @@ function extractGatekeeperFeatures(sig, marketContext = {}) {
       }
       if (rangePct >= oppWickMinRange && lowerWick / totalRange >= 0.50) {
         features['wick_rejection'] = 'OPPOSING_WICK_TRAP';
+      }
+    }
+  }
+
+  // 4b-bis. Mở rộng bẫy râu ngược sang nến H1 vừa đóng / đang chạy (chặn ShadowReEval quên cú rút chân H1 lớn như BULLA)
+  if (features['wick_rejection'] !== 'OPPOSING_WICK_TRAP') {
+    const h1OppMinRange = Math.max(2.0, slPct > 0 ? slPct * 0.55 : 0);
+    const h1OppMinWickPct = Math.max(1.2, slPct > 0 ? slPct * 0.30 : 0);
+    const h1Candidates = [marketContext?.lastClosedH1, cH1].filter(c => c && c.low > 0 && c.high > c.low);
+    for (const h1c of h1Candidates) {
+      const h1Total = h1c.high - h1c.low;
+      const h1RangePct = (h1Total / h1c.low) * 100;
+      const oppWick = isLong
+        ? (h1c.high - Math.max(h1c.open, h1c.close))
+        : (Math.min(h1c.open, h1c.close) - h1c.low);
+      const oppWickRatio = oppWick / h1Total;
+      const oppWickPct = (oppWick / h1c.low) * 100;
+      if (h1RangePct >= h1OppMinRange && oppWickRatio >= 0.45 && oppWickPct >= h1OppMinWickPct) {
+        features['wick_rejection'] = 'OPPOSING_WICK_TRAP';
+        break;
       }
     }
   }

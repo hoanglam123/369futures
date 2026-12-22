@@ -213,10 +213,60 @@ function isBounceCooldown(sym, targetLevel) {
   return exp != null && Date.now() < exp;
 }
 
-// Tránh thông báo đóng vị thế trùng lặp giữa bot (Virtual) và sàn
+// Tránh thông báo đóng vị thế trùng lặp giữa bot (Virtual / WS Fill) và sàn (OrphanReconcile / notifyRealClose)
 const justClosedByBot = new Set();
+const recentlyRecordedCloseMap = new Map(); // sym -> { ts, entryOrderId } (chống ghi đúp DirectionalCB / rolling_guard trong 5 phút)
+const RECENT_CLOSE_DEDUP_MS = 5 * 60_000;
 const lastActivePositions = new Map(); // sym -> { entryPrice, leverage, amt, isLong }
 const partialClosedSymbols = new Set(); // sym -> true (đã chốt lời 50% tại 13% ROI)
+
+function markRecentRealClose(sym, entryOrderId = '', nowMs = Date.now()) {
+  if (!sym) return;
+  recentlyRecordedCloseMap.set(String(sym).toUpperCase(), {
+    ts: nowMs,
+    entryOrderId: String(entryOrderId || ''),
+  });
+}
+
+function isDuplicateRecentClose(sym, entryOrderId = '', nowMs = Date.now()) {
+  if (!sym) return false;
+  const key = String(sym).toUpperCase();
+  const rec = recentlyRecordedCloseMap.get(key);
+  if (!rec) return false;
+  if ((nowMs - rec.ts) > RECENT_CLOSE_DEDUP_MS) {
+    recentlyRecordedCloseMap.delete(key);
+    return false;
+  }
+  const incomingId = String(entryOrderId || '');
+  // Nếu cả 2 đều có entryOrderId và KHÁC nhau -> là lệnh mới mở lại hợp lệ, không phải trùng!
+  if (rec.entryOrderId && incomingId && rec.entryOrderId !== incomingId) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Tính marginUsed và ROI thực tế an toàn cho notifyRealClose (tránh fallback `amt || 1` gây ROI ảo -2271% khi OrphanReconcile thiếu qty/margin)
+ */
+function computeRealCloseRoiAndMargin({ realizedProfit = 0, prevPos = {}, meta = null, totalQty = 0, closePrice = null }) {
+  const entryPx = Number(prevPos?.entryPrice || meta?.entryPrice || 0);
+  const lev = Math.max(1, Number(prevPos?.leverage || meta?.leverage || 1));
+  const effQty = Math.abs(Number(prevPos?.amt || 0)) || Math.abs(Number(meta?.qty || 0)) || Math.abs(Number(totalQty || 0));
+  const metaMargin = Number(meta?.margin || 0);
+  const marginUsed = (metaMargin > 0)
+    ? metaMargin
+    : (effQty > 0 && entryPx > 0 ? (effQty * entryPx) / lev : 0);
+
+  if (marginUsed > 0) {
+    return { marginUsed, roi: (Number(realizedProfit || 0) / marginUsed) * 100 };
+  }
+  if (entryPx > 0 && closePrice > 0) {
+    const isLong = Boolean(prevPos?.isLong);
+    const priceDiff = isLong ? (closePrice - entryPx) : (entryPx - closePrice);
+    return { marginUsed: 0, roi: (priceDiff / entryPx) * lev * 100 };
+  }
+  return { marginUsed: 0, roi: 0 };
+}
 
 // Bộ lọc tránh in trùng lặp log scan mỗi 30s (cooldown 15 phút)
 const _signalLogCooldown = new Map();
@@ -2195,9 +2245,10 @@ async function startAutoTrade(coins) {
       const holdingMin = (Date.now() - (meta.time || Date.now())) / 60000;
       const hasTakenPartial = !!(meta.isPartialClosed || partialClosedSymbols.has(sym));
 
-      // Đánh dấu đóng đồng bộ trước khi await để ngăn checkTrailingSL báo trùng & ngăn SafetyBrake báo giả
+      // Đánh dấu đóng đồng bộ trước khi await để ngăn checkTrailingSL hồi sinh zombie metadata, báo trùng & nổ oan DirectionalCB
       justClosedByBot.add(sym);
-      const _releaseClosedGuard = setTimeout(() => justClosedByBot.delete(sym), 30_000);
+      markRecentRealClose(sym, meta?.entryOrderId || meta?.orderId || '');
+      const _releaseClosedGuard = setTimeout(() => justClosedByBot.delete(sym), 120_000);
       if (typeof _releaseClosedGuard.unref === 'function') _releaseClosedGuard.unref();
       meta.isClosed = true;
       delete activeTradesMetadata[sym];
@@ -7321,6 +7372,9 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
 
     for (const p of positions) {
       const sym = p.symbol.replace('USDT', '');
+      // 🛡️ Chống race condition (vụ ONDO 21/12 20:28): nếu WS/bot vừa đóng lệnh trong lúc REST positions đang in-flight,
+      // TUYỆT ĐỐI bỏ qua không được hồi sinh metadata rác vào active_trades.json!
+      if (justClosedByBot.has(sym)) continue;
       const entryPrice = parseFloat(p.entryPrice);
       const leverageVal = parseFloat(p.leverage);
       const amt = parseFloat(p.positionAmt);
@@ -7361,6 +7415,8 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
           side: isLong ? 'BUY' : 'SELL',
           entryPrice: entryPrice,
           leverage: leverageVal,
+          qty: absAmt,
+          margin: parseFloat(((absAmt * entryPrice) / Math.max(1, leverageVal || 1)).toFixed(4)),
           step: stepVal,
           gridWidthPct: (stepVal / entryPrice) * 100,
           gridStepPct: (stepVal / entryPrice) * 100,
@@ -8548,6 +8604,14 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
 
 async function notifyRealClose(client, sym, prevPos, meta) {
   try {
+    // 🛡️ Chống ghi đúp (vụ ONDO 21/12 20:28-20:29): nếu WS/bot đã ghi nhận đóng vị thế này trong 5 phút qua -> bỏ qua tuyệt đối!
+    const incomingOrderId = String(meta?.entryOrderId || meta?.orderId || '');
+    if (isDuplicateRecentClose(sym, incomingOrderId)) {
+      log.system(`[AutoTrade] [CloseDedup] Bỏ qua notifyRealClose trùng lặp cho ${sym} (đã ghi nhận thoát lệnh trước đó).`);
+      return;
+    }
+    markRecentRealClose(sym, incomingOrderId);
+
     // Chờ 1.5 giây để Binance Futures cập nhật đầy đủ lịch sử giao dịch đóng vị thế
     await new Promise(resolve => setTimeout(resolve, 1500));
 
@@ -8598,13 +8662,14 @@ async function notifyRealClose(client, sym, prevPos, meta) {
 
           realizedProfit = exitFills.reduce((sum, t) => sum + parseFloat(t.realizedPnl || t.realizedProfit || '0'), 0);
 
-          const marginUsed = meta?.margin || (Math.abs(prevPos.amt || 1) * prevPos.entryPrice / (prevPos.leverage || 1));
-          if (marginUsed > 0) {
-            roi = (realizedProfit / marginUsed) * 100;
-          } else {
-            const priceDiff = prevPos.isLong ? (closePrice - prevPos.entryPrice) : (prevPos.entryPrice - closePrice);
-            roi = (priceDiff / (prevPos.entryPrice || 1)) * (prevPos.leverage || 1) * 100;
-          }
+          const roiCalc = computeRealCloseRoiAndMargin({
+            realizedProfit,
+            prevPos,
+            meta,
+            totalQty,
+            closePrice,
+          });
+          roi = roiCalc.roi;
           hasTradeData = true;
         }
       }
@@ -8618,8 +8683,11 @@ async function notifyRealClose(client, sym, prevPos, meta) {
       closePrice = currentMark;
       const priceDiff = prevPos.isLong ? (closePrice - prevPos.entryPrice) : (prevPos.entryPrice - closePrice);
       roi = (priceDiff / (prevPos.entryPrice || 1)) * (prevPos.leverage || 1) * 100;
-      const marginUsed = meta?.margin || (Math.abs(prevPos.amt || 1) * prevPos.entryPrice / (prevPos.leverage || 1));
-      realizedProfit = (roi / 100) * marginUsed;
+      const effQtyFb = Math.abs(Number(prevPos.amt || 0)) || Math.abs(Number(meta?.qty || 0));
+      const marginUsed = (Number(meta?.margin || 0) > 0)
+        ? Number(meta.margin)
+        : (effQtyFb > 0 ? (effQtyFb * prevPos.entryPrice / (prevPos.leverage || 1)) : 0);
+      realizedProfit = marginUsed > 0 ? (roi / 100) * marginUsed : 0;
       hasTradeData = true;
     }
 
@@ -9080,4 +9148,9 @@ module.exports = {
   applyBorderlineCompactTp,
   checkTrailingSL,
   getCachedW1Candles,
+  justClosedByBot,
+  recentlyRecordedCloseMap,
+  markRecentRealClose,
+  isDuplicateRecentClose,
+  computeRealCloseRoiAndMargin,
 };
