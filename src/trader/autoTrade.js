@@ -378,22 +378,96 @@ let btcFlashState = {
   lastTriggeredAt: 0,       // Chống Ping-Pong lật chiều liên tục
   lastTriggeredM1OpenTime: 0,
   lastTriggeredM15OpenTime: 0,
-  lastCheckTime: 0
+  lastCheckTime: 0,
+  atr15Pct: null            // ATR14 M15 (%) của BTC — nền tự động điều chỉnh ngưỡng theo chế độ biến động
 };
 
 const BTC_FLASH_FLIP_COOLDOWN_MS   = 5 * 60_000;  // Chống lật chiều Pump <-> Dump tối thiểu 5 phút
-const BTC_FLASH_FLIP_OVERRIDE_PCT  = 1.60;        // Chỉ cho phép lật chiều ngay trong 5p nếu cú ngược >= 1.60%
+const BTC_FLASH_FLIP_OVERRIDE_PCT  = 1.60;        // Ngưỡng mặc định (khi chưa có ATR14 M15)
 const BTC_FLASH_MODERATE_LOCK_MS   = 8 * 60_000;  // Mức 1 (Biến động mạnh): Phạt nhẹ AI 8 phút (x0.78), KHÔNG hủy Limit
-const BTC_FLASH_SEVERE_LOCK_MS     = 25 * 60_000; // Mức 2 (Bão thật >= 2.0%): Phạt nặng 25 phút + hủy Entry Limit ngược sóng
-const BTC_FLASH_WS_60S_PCT         = 1.00;        // WS 60s >= ±1.00%
-const BTC_FLASH_WS_180S_PCT        = 1.50;        // WS 180s >= ±1.50%
-const BTC_FLASH_M1_BODY_PCT        = 0.90;        // M1 thân nến >= ±0.90% + Vol >= 2.5x
-const BTC_FLASH_M1_CASCADE_PCT     = 1.30;        // 3 nến M1 liên tiếp >= ±1.30%
-const BTC_FLASH_M15_BODY_PCT       = 1.40;        // M15 thân nến >= ±1.40% + Vol >= 2.2x
+const BTC_FLASH_SEVERE_LOCK_MS     = 25 * 60_000; // Mức 2 (Bão thật): Phạt nặng 25 phút + hủy Entry Limit ngược sóng
+const BTC_FLASH_WS_60S_PCT         = 1.00;        // Fallback WS 60s >= ±1.00%
+const BTC_FLASH_WS_180S_PCT        = 1.50;        // Fallback WS 180s >= ±1.50%
+const BTC_FLASH_M1_BODY_PCT        = 0.90;        // Fallback M1 thân nến >= ±0.90% + Vol >= 2.5x
+const BTC_FLASH_M1_CASCADE_PCT     = 1.30;        // Fallback 3 nến M1 liên tiếp >= ±1.30%
+const BTC_FLASH_M15_BODY_PCT       = 1.40;        // Fallback M15 thân nến >= ±1.40% + Vol >= 2.2x
 const BTC_FLASH_M15_VOL_RATIO      = 2.2;
-const BTC_FLASH_M15_VOL_ABS        = 8000;
+const BTC_FLASH_M15_VOL_USD_ABS    = parseFloat(process.env.BTC_FLASH_M15_VOL_USD || '500000000'); // $500M USD notional (không phụ thuộc giá BTC $45k hay $80k)
+const BTC_FLASH_M1_VOL_USD_ABS     = parseFloat(process.env.BTC_FLASH_M1_VOL_USD  || '50000000');  // $50M USD notional/phút
 const BTC_FLASH_SEVERE_MOVE_PCT    = 2.00;
 const BTC_FLASH_EXEMPT_SYMBOLS     = new Set(['PAXG', 'XAU', 'XAG']);
+
+function clampFlashVal(val, min, max) {
+  return Math.min(Math.max(val, min), max);
+}
+
+/**
+ * Tính ATR14 (%) trên chuỗi nến M15 BTC đã đóng (klines.slice(0, -1)) để tự co giãn ngưỡng Flash Guard
+ * giữa chế độ biến động thấp ($80k) và chế độ biến động cao ($45k–$47k).
+ */
+function computeBtcAtr15Pct(klines15m) {
+  if (!Array.isArray(klines15m) || klines15m.length < 16) return null;
+  const closed = klines15m.slice(0, -1);
+  if (closed.length < 15) return null;
+  const trs = [];
+  for (let i = 1; i < closed.length; i++) {
+    const h = Number(closed[i].high ?? closed[i].h ?? 0);
+    const l = Number(closed[i].low ?? closed[i].l ?? 0);
+    const pc = Number(closed[i - 1].close ?? closed[i - 1].c ?? 0);
+    if (h > 0 && l > 0 && pc > 0) {
+      trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+    }
+  }
+  if (trs.length < 14) return null;
+  let atr = trs.slice(0, 14).reduce((s, v) => s + v, 0) / 14;
+  for (let i = 14; i < trs.length; i++) {
+    atr = (atr * 13 + trs[i]) / 14;
+  }
+  const refClose = Number(closed[closed.length - 1].close ?? closed[closed.length - 1].c ?? 0);
+  if (!(refClose > 0) || !(atr > 0)) return null;
+  return parseFloat(((atr / refClose) * 100).toFixed(4));
+}
+
+/**
+ * Ngưỡng BTC Flash Guard thích ứng theo ATR14 M15 (%) của BTC.
+ * Khi atr15Pct == null (chưa có nến hoặc test cũ), trả đúng ngưỡng mặc định legacy.
+ */
+function getAdaptiveBtcFlashThresholds(atr15Pct = btcFlashState.atr15Pct) {
+  const atr = Number(atr15Pct);
+  if (!Number.isFinite(atr) || atr <= 0) {
+    return {
+      adaptive: false,
+      atr15Pct: null,
+      ws60s: BTC_FLASH_WS_60S_PCT,
+      ws180s: BTC_FLASH_WS_180S_PCT,
+      m1Body: BTC_FLASH_M1_BODY_PCT,
+      m1Cascade: BTC_FLASH_M1_CASCADE_PCT,
+      m15Body: BTC_FLASH_M15_BODY_PCT,
+      severe: BTC_FLASH_SEVERE_MOVE_PCT,
+      severeFast: 1.80,
+      flipOverride: BTC_FLASH_FLIP_OVERRIDE_PCT,
+      m15VolRatio: BTC_FLASH_M15_VOL_RATIO,
+      m15VolUsdAbs: BTC_FLASH_M15_VOL_USD_ABS,
+      m1VolUsdAbs: BTC_FLASH_M1_VOL_USD_ABS,
+    };
+  }
+  const r2 = (v) => parseFloat(v.toFixed(2));
+  return {
+    adaptive: true,
+    atr15Pct: parseFloat(atr.toFixed(4)),
+    ws60s:        r2(clampFlashVal(2.5 * atr, 0.85, 1.60)),
+    ws180s:       r2(clampFlashVal(3.6 * atr, 1.20, 2.40)),
+    m1Body:       r2(clampFlashVal(2.2 * atr, 0.75, 1.40)),
+    m1Cascade:    r2(clampFlashVal(3.0 * atr, 1.00, 1.90)),
+    m15Body:      r2(clampFlashVal(3.2 * atr, 0.90, 2.00)),
+    severe:       r2(clampFlashVal(4.8 * atr, 1.70, 3.00)),
+    severeFast:   r2(clampFlashVal(4.3 * atr, 1.55, 2.70)),
+    flipOverride: r2(clampFlashVal(3.8 * atr, 1.30, 2.40)),
+    m15VolRatio:  BTC_FLASH_M15_VOL_RATIO,
+    m15VolUsdAbs: BTC_FLASH_M15_VOL_USD_ABS,
+    m1VolUsdAbs:  BTC_FLASH_M1_VOL_USD_ABS,
+  };
+}
 
 // ── Sliding Window 180s cho Real-time WebSocket Velocity ────
 const btcTickHistory = []; // { t: number, p: number }
@@ -442,16 +516,17 @@ let _waveHarvestH4Running = false;
 async function triggerBtcFlashPump(client, { reason, source = 'REST', movePct = 0, durationMs = null } = {}) {
   const now = Date.now();
   const absMove = Math.abs(Number(movePct) || 0);
-  const isSevere = absMove >= BTC_FLASH_SEVERE_MOVE_PCT || (source !== 'Nến M15' && absMove >= 1.80);
+  const th = getAdaptiveBtcFlashThresholds(btcFlashState.atr15Pct);
+  const isSevere = absMove >= th.severe || (source !== 'Nến M15' && absMove >= th.severeFast);
   const severity = isSevere ? 'SEVERE' : 'MODERATE';
   const lockMs = durationMs || (isSevere ? BTC_FLASH_SEVERE_LOCK_MS : BTC_FLASH_MODERATE_LOCK_MS);
   const lockMins = Math.round(lockMs / 60_000);
 
-  // Chống Ping-Pong: nếu đang khóa LONG chưa quá 5 phút và cú ngược chiều chưa đạt bão >= 1.20% -> bỏ qua
+  // Chống Ping-Pong: nếu đang khóa LONG chưa quá 5 phút và cú ngược chiều chưa đạt ngưỡng lật chiều thích ứng -> bỏ qua
   if (btcFlashState.isLongLocked && now < btcFlashState.lockedUntil) {
     const elapsedSinceTrigger = now - (btcFlashState.lastTriggeredAt || 0);
-    if (elapsedSinceTrigger < BTC_FLASH_FLIP_COOLDOWN_MS && absMove < BTC_FLASH_FLIP_OVERRIDE_PCT) {
-      log.system(`[AutoTrade] ⏳ [BTC Guard] Bỏ qua tín hiệu xoay chiều Dump -> Pump [${source}] (${absMove.toFixed(2)}% < ${BTC_FLASH_FLIP_OVERRIDE_PCT}%) trong thời gian chống Ping-Pong 5 phút.`);
+    if (elapsedSinceTrigger < BTC_FLASH_FLIP_COOLDOWN_MS && absMove < th.flipOverride) {
+      log.system(`[AutoTrade] ⏳ [BTC Guard] Bỏ qua tín hiệu xoay chiều Dump -> Pump [${source}] (${absMove.toFixed(2)}% < ${th.flipOverride}%) trong thời gian chống Ping-Pong 5 phút.`);
       return { triggered: false, reason: 'FLIP_COOLDOWN' };
     }
     btcFlashState.isLongLocked = false;
@@ -504,16 +579,17 @@ async function triggerBtcFlashPump(client, { reason, source = 'REST', movePct = 
 async function triggerBtcFlashDump(client, { reason, source = 'REST', movePct = 0, durationMs = null } = {}) {
   const now = Date.now();
   const absMove = Math.abs(Number(movePct) || 0);
-  const isSevere = absMove >= BTC_FLASH_SEVERE_MOVE_PCT || (source !== 'Nến M15' && absMove >= 1.80);
+  const th = getAdaptiveBtcFlashThresholds(btcFlashState.atr15Pct);
+  const isSevere = absMove >= th.severe || (source !== 'Nến M15' && absMove >= th.severeFast);
   const severity = isSevere ? 'SEVERE' : 'MODERATE';
   const lockMs = durationMs || (isSevere ? BTC_FLASH_SEVERE_LOCK_MS : BTC_FLASH_MODERATE_LOCK_MS);
   const lockMins = Math.round(lockMs / 60_000);
 
-  // Chống Ping-Pong: nếu đang khóa SHORT chưa quá 5 phút và cú ngược chiều chưa đạt bão >= 1.20% -> bỏ qua
+  // Chống Ping-Pong: nếu đang khóa SHORT chưa quá 5 phút và cú ngược chiều chưa đạt ngưỡng lật chiều thích ứng -> bỏ qua
   if (btcFlashState.isShortLocked && now < btcFlashState.lockedUntil) {
     const elapsedSinceTrigger = now - (btcFlashState.lastTriggeredAt || 0);
-    if (elapsedSinceTrigger < BTC_FLASH_FLIP_COOLDOWN_MS && absMove < BTC_FLASH_FLIP_OVERRIDE_PCT) {
-      log.system(`[AutoTrade] ⏳ [BTC Guard] Bỏ qua tín hiệu xoay chiều Pump -> Dump [${source}] (${absMove.toFixed(2)}% < ${BTC_FLASH_FLIP_OVERRIDE_PCT}%) trong thời gian chống Ping-Pong 5 phút.`);
+    if (elapsedSinceTrigger < BTC_FLASH_FLIP_COOLDOWN_MS && absMove < th.flipOverride) {
+      log.system(`[AutoTrade] ⏳ [BTC Guard] Bỏ qua tín hiệu xoay chiều Pump -> Dump [${source}] (${absMove.toFixed(2)}% < ${th.flipOverride}%) trong thời gian chống Ping-Pong 5 phút.`);
       return { triggered: false, reason: 'FLIP_COOLDOWN' };
     }
     btcFlashState.isShortLocked = false;
@@ -598,38 +674,37 @@ function checkRealtimeBtcFlashVelocity(price, client) {
     }
   }
 
-  // 1. Flash Dump tức thì:
-  // - Rơi >= 0.65% trong 60 giây gần nhất từ đỉnh 60s
-  // - Hoặc rơi >= 1.00% trong 180 giây gần nhất từ đỉnh 180s
+  const th = getAdaptiveBtcFlashThresholds(btcFlashState.atr15Pct);
+  const atrTag = th.adaptive ? ` [ATR15=${th.atr15Pct.toFixed(2)}% -> ±${th.ws60s}%/60s]` : '';
+
+  // 1. Flash Dump tức thì (ngưỡng thích ứng ATR14 M15):
   const drop60 = max60 > 0 ? ((price - max60) / max60) * 100 : 0;
   const drop180 = max180 > 0 ? ((price - max180) / max180) * 100 : 0;
 
-  if (drop60 <= -BTC_FLASH_WS_60S_PCT || drop180 <= -BTC_FLASH_WS_180S_PCT) {
-    const changePct = drop60 <= -BTC_FLASH_WS_60S_PCT ? drop60 : drop180;
-    const windowSec = drop60 <= -BTC_FLASH_WS_60S_PCT ? 60 : 180;
+  if (drop60 <= -th.ws60s || drop180 <= -th.ws180s) {
+    const changePct = drop60 <= -th.ws60s ? drop60 : drop180;
+    const windowSec = drop60 <= -th.ws60s ? 60 : 180;
     const peakPrice = windowSec === 60 ? max60 : max180;
     lastWsFlashTriggerTime = now;
     triggerBtcFlashDump(client, {
-      reason: `BTC Vận Tốc Xả WebSocket 0ms (Rơi ${changePct.toFixed(2)}% trong ${windowSec}s: $${peakPrice.toFixed(1)} -> $${price.toFixed(1)})`,
+      reason: `BTC Vận Tốc Xả WebSocket 0ms (Rơi ${changePct.toFixed(2)}% trong ${windowSec}s: $${peakPrice.toFixed(1)} -> $${price.toFixed(1)})${atrTag}`,
       source: 'WebSocket 0ms Realtime',
       movePct: Math.abs(changePct)
     });
     return;
   }
 
-  // 2. Flash Pump tức thì:
-  // - Tăng >= +0.65% trong 60 giây gần nhất từ đáy 60s
-  // - Hoặc tăng >= +1.00% trong 180 giây gần nhất từ đáy 180s
+  // 2. Flash Pump tức thì (ngưỡng thích ứng ATR14 M15):
   const pump60 = min60 < Infinity ? ((price - min60) / min60) * 100 : 0;
   const pump180 = min180 < Infinity ? ((price - min180) / min180) * 100 : 0;
 
-  if (pump60 >= BTC_FLASH_WS_60S_PCT || pump180 >= BTC_FLASH_WS_180S_PCT) {
-    const changePct = pump60 >= BTC_FLASH_WS_60S_PCT ? pump60 : pump180;
-    const windowSec = pump60 >= BTC_FLASH_WS_60S_PCT ? 60 : 180;
+  if (pump60 >= th.ws60s || pump180 >= th.ws180s) {
+    const changePct = pump60 >= th.ws60s ? pump60 : pump180;
+    const windowSec = pump60 >= th.ws60s ? 60 : 180;
     const troughPrice = windowSec === 60 ? min60 : min180;
     lastWsFlashTriggerTime = now;
     triggerBtcFlashPump(client, {
-      reason: `BTC Vận Tốc Tăng WebSocket 0ms (Tăng +${changePct.toFixed(2)}% trong ${windowSec}s: $${troughPrice.toFixed(1)} -> $${price.toFixed(1)})`,
+      reason: `BTC Vận Tốc Tăng WebSocket 0ms (Tăng +${changePct.toFixed(2)}% trong ${windowSec}s: $${troughPrice.toFixed(1)} -> $${price.toFixed(1)})${atrTag}`,
       source: 'WebSocket 0ms Realtime',
       movePct: Math.abs(changePct)
     });
@@ -644,11 +719,19 @@ async function updateBtcFlashGuard(client) {
   btcFlashState.lastCheckTime = now;
 
   try {
-    // Lấy song song nến M1 (bắt xung lực nhanh 60s) và M15 (bắt sóng lớn vĩ mô)
+    // Lấy song song nến M1 (bắt xung lực nhanh 60s) và M15 (25 nến cho ATR14 + MA20 Vol + sóng lớn vĩ mô)
     const [klines1m, klines15m] = await Promise.all([
       fetchBinanceKlines('BTC', '1m', null, 25).catch(() => null),
-      fetchBinanceKlines('BTC', '15m', null, 21).catch(() => null)
+      fetchBinanceKlines('BTC', '15m', null, 25).catch(() => null)
     ]);
+
+    // Cập nhật ATR14 M15 (%) của BTC trước khi đánh giá ngưỡng M1 & M15
+    if (klines15m && klines15m.length >= 16) {
+      const freshAtr15 = computeBtcAtr15Pct(klines15m);
+      if (freshAtr15 !== null) btcFlashState.atr15Pct = freshAtr15;
+    }
+    const th = getAdaptiveBtcFlashThresholds(btcFlashState.atr15Pct);
+    const atrNote = th.adaptive ? ` | ATR15=${th.atr15Pct.toFixed(2)}%` : '';
 
     // ── TẦNG 2: Kiểm tra Nến M1 Momentum (Mỗi nến chỉ trigger tối đa 1 lần) ──
     if (klines1m && klines1m.length >= 5) {
@@ -664,41 +747,44 @@ async function updateBtcFlashGuard(client) {
 
       if (isNewM1Candle) {
         const volRatio1m = ma20Vol1m > 0 ? (lastClosed1m.volume / ma20Vol1m) : 1.0;
+        const volUsd1m = Number(lastClosed1m.quoteVolume) > 0
+          ? Number(lastClosed1m.quoteVolume)
+          : (lastClosed1m.volume * lastClosed1m.close);
         const bodyPct1m = ((lastClosed1m.close - lastClosed1m.open) / lastClosed1m.open) * 100;
 
-        // 1 nến M1 xả mạnh: Thân <= -0.55% kèm Vol >= 2.5x MA20 hoặc Vol >= 800 BTC
-        if (bodyPct1m <= -BTC_FLASH_M1_BODY_PCT && (volRatio1m >= 2.5 || lastClosed1m.volume >= 800)) {
+        // 1 nến M1 xả mạnh: Thân <= -m1Body kèm Vol >= 2.5x MA20 hoặc Vol USD >= $50M
+        if (bodyPct1m <= -th.m1Body && (volRatio1m >= 2.5 || volUsd1m >= th.m1VolUsdAbs)) {
           btcFlashState.lastTriggeredM1OpenTime = lastClosed1m.openTime;
           await triggerBtcFlashDump(client, {
-            reason: `BTC Nến M1 Xả Mạnh (Giảm ${bodyPct1m.toFixed(2)}% | Vol ${volRatio1m.toFixed(1)}x MA20 M1 [${lastClosed1m.volume.toFixed(0)} BTC])`,
+            reason: `BTC Nến M1 Xả Mạnh (Giảm ${bodyPct1m.toFixed(2)}% | Vol ${volRatio1m.toFixed(1)}x MA20 M1 [$${(volUsd1m / 1e6).toFixed(0)}M]${atrNote})`,
             source: 'Nến M1 Closed',
             movePct: Math.abs(bodyPct1m)
           });
           return;
         }
 
-        // 1 nến M1 bơm mạnh: Thân >= +0.55% kèm Vol >= 2.5x MA20 hoặc Vol >= 800 BTC
-        if (bodyPct1m >= BTC_FLASH_M1_BODY_PCT && (volRatio1m >= 2.5 || lastClosed1m.volume >= 800)) {
+        // 1 nến M1 bơm mạnh: Thân >= +m1Body kèm Vol >= 2.5x MA20 hoặc Vol USD >= $50M
+        if (bodyPct1m >= th.m1Body && (volRatio1m >= 2.5 || volUsd1m >= th.m1VolUsdAbs)) {
           btcFlashState.lastTriggeredM1OpenTime = lastClosed1m.openTime;
           await triggerBtcFlashPump(client, {
-            reason: `BTC Nến M1 Bơm Mạnh (Tăng +${bodyPct1m.toFixed(2)}% | Vol ${volRatio1m.toFixed(1)}x MA20 M1 [${lastClosed1m.volume.toFixed(0)} BTC])`,
+            reason: `BTC Nến M1 Bơm Mạnh (Tăng +${bodyPct1m.toFixed(2)}% | Vol ${volRatio1m.toFixed(1)}x MA20 M1 [$${(volUsd1m / 1e6).toFixed(0)}M]${atrNote})`,
             source: 'Nến M1 Closed',
             movePct: Math.abs(bodyPct1m)
           });
           return;
         }
 
-        // 3 nến M1 liên tiếp trượt dài (Cascade >= ±0.85%)
+        // 3 nến M1 liên tiếp trượt dài (Cascade >= ±m1Cascade thích ứng ATR14)
         if (klines1m.length >= 4) {
           const c1 = klines1m[klines1m.length - 4];
           const c2 = klines1m[klines1m.length - 3];
           const c3 = klines1m[klines1m.length - 2];
           const isCascadeDump = c1.close < c1.open && c2.close < c2.open && c3.close < c3.open;
           const totalDrop3m = ((c3.close - c1.open) / c1.open) * 100;
-          if (isCascadeDump && totalDrop3m <= -BTC_FLASH_M1_CASCADE_PCT) {
+          if (isCascadeDump && totalDrop3m <= -th.m1Cascade) {
             btcFlashState.lastTriggeredM1OpenTime = c3.openTime;
             await triggerBtcFlashDump(client, {
-              reason: `BTC Xả Dồn 3 Nến M1 Liên Tiếp (Tổng rơi ${totalDrop3m.toFixed(2)}% trong 3 phút)`,
+              reason: `BTC Xả Dồn 3 Nến M1 Liên Tiếp (Tổng rơi ${totalDrop3m.toFixed(2)}% trong 3 phút${atrNote})`,
               source: 'M1 Cascade',
               movePct: Math.abs(totalDrop3m)
             });
@@ -707,10 +793,10 @@ async function updateBtcFlashGuard(client) {
 
           const isCascadePump = c1.close > c1.open && c2.close > c2.open && c3.close > c3.open;
           const totalPump3m = ((c3.close - c1.open) / c1.open) * 100;
-          if (isCascadePump && totalPump3m >= BTC_FLASH_M1_CASCADE_PCT) {
+          if (isCascadePump && totalPump3m >= th.m1Cascade) {
             btcFlashState.lastTriggeredM1OpenTime = c3.openTime;
             await triggerBtcFlashPump(client, {
-              reason: `BTC Bơm Dồn 3 Nến M1 Liên Tiếp (Tổng tăng +${totalPump3m.toFixed(2)}% trong 3 phút)`,
+              reason: `BTC Bơm Dồn 3 Nến M1 Liên Tiếp (Tổng tăng +${totalPump3m.toFixed(2)}% trong 3 phút${atrNote})`,
               source: 'M1 Cascade',
               movePct: Math.abs(totalPump3m)
             });
@@ -739,17 +825,18 @@ async function updateBtcFlashGuard(client) {
       const high = c.high;
       const low = c.low;
       const vol = c.volume;
+      const volUsd = Number(c.quoteVolume) > 0 ? Number(c.quoteVolume) : (vol * close);
       const volRatio = ma20Vol15m > 0 ? (vol / ma20Vol15m) : 1.0;
       const bodyPct = ((close - open) / open) * 100;
       const rangePct = ((high - low) / (low || 1)) * 100;
 
-      // Bắt buộc THÂN NẾN phải giữ vững >= ±0.90% kèm Vol >= 2.2x MA20 (hoặc >= 8000 BTC).
-      // Triệt tiêu báo động giả khi nến chỉ quét râu rồi rút chân hồi phục!
-      const volQualifies = (volRatio >= BTC_FLASH_M15_VOL_RATIO || vol >= BTC_FLASH_M15_VOL_ABS);
-      const isPump = volQualifies && bodyPct >= BTC_FLASH_M15_BODY_PCT;
-      const isDump = volQualifies && bodyPct <= -BTC_FLASH_M15_BODY_PCT;
+      // Bắt buộc THÂN NẾN phải giữ vững >= ±m15Body (thích ứng ATR14) kèm Vol >= 2.2x MA20 hoặc Vol USD >= $500M.
+      // Triệt tiêu báo động giả khi nến chỉ quét râu rồi rút chân hồi phục hoặc khi giá BTC đổi vùng $45k <-> $80k!
+      const volQualifies = (volRatio >= th.m15VolRatio || volUsd >= th.m15VolUsdAbs);
+      const isPump = volQualifies && bodyPct >= th.m15Body;
+      const isDump = volQualifies && bodyPct <= -th.m15Body;
 
-      return { isPump, isDump, volRatio, bodyPct, rangePct, vol, openTime: c.openTime || 0 };
+      return { isPump, isDump, volRatio, bodyPct, rangePct, vol, volUsd, openTime: c.openTime || 0 };
     };
 
     // Chỉ xét lastClosed15m nếu vừa đóng trong vòng <= 3 phút (tránh lật lại bởi nến cũ 10-14p trước)
@@ -766,14 +853,14 @@ async function updateBtcFlashGuard(client) {
     if (activePump15m) {
       btcFlashState.lastTriggeredM15OpenTime = activePump15m.openTime;
       await triggerBtcFlashPump(client, {
-        reason: `BTC Flash Pump M15 (Vol ${activePump15m.volRatio.toFixed(1)}x MA20 [${activePump15m.vol.toFixed(0)} BTC] | Thân +${activePump15m.bodyPct.toFixed(2)}%)`,
+        reason: `BTC Flash Pump M15 (Vol ${activePump15m.volRatio.toFixed(1)}x MA20 [$${(activePump15m.volUsd / 1e6).toFixed(0)}M] | Thân +${activePump15m.bodyPct.toFixed(2)}%${atrNote})`,
         source: 'Nến M15',
         movePct: Math.abs(activePump15m.bodyPct)
       });
     } else if (activeDump15m) {
       btcFlashState.lastTriggeredM15OpenTime = activeDump15m.openTime;
       await triggerBtcFlashDump(client, {
-        reason: `BTC Flash Dump M15 (Vol ${activeDump15m.volRatio.toFixed(1)}x MA20 [${activeDump15m.vol.toFixed(0)} BTC] | Thân ${activeDump15m.bodyPct.toFixed(2)}%)`,
+        reason: `BTC Flash Dump M15 (Vol ${activeDump15m.volRatio.toFixed(1)}x MA20 [$${(activeDump15m.volUsd / 1e6).toFixed(0)}M] | Thân ${activeDump15m.bodyPct.toFixed(2)}%${atrNote})`,
         source: 'Nến M15',
         movePct: Math.abs(activeDump15m.bodyPct)
       });
@@ -784,7 +871,8 @@ async function updateBtcFlashGuard(client) {
       if (timeRemaining <= 5 * 60_000 || now >= btcFlashState.lockedUntil) {
         const lastVolRatio = ma20Vol15m > 0 ? (lastClosed15m.volume / ma20Vol15m) : 1.0;
         const lastRangePct = ((lastClosed15m.high - lastClosed15m.low) / (lastClosed15m.low || 1)) * 100;
-        const isCooledDown = lastVolRatio < 1.3 && lastRangePct <= 0.45;
+        const coolRangeCap = th.adaptive ? Math.max(0.45, parseFloat((th.atr15Pct * 1.25).toFixed(2))) : 0.45;
+        const isCooledDown = lastVolRatio < 1.3 && lastRangePct <= coolRangeCap;
 
         if (isCooledDown || now >= btcFlashState.lockedUntil) {
           btcFlashState.isShortLocked = false;
@@ -9138,6 +9226,8 @@ module.exports = {
   triggerBtcFlashDump,
   triggerBtcFlashPump,
   checkBtcFlashGatekeeper,
+  computeBtcAtr15Pct,
+  getAdaptiveBtcFlashThresholds,
   executeWaveReversalHarvestH4,
   isOrderReduceOnly,
   isShadowEligibleForReeval,

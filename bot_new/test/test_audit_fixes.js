@@ -3970,6 +3970,182 @@ async function run() {
     assert.strictEqual(cdNew.isSymbolInCooldown('MMT_BE_TEST'), false);
   });
 
+  await test('Dual-Bot Protection Upgrade: ATR14-Adaptive BTC Flash Guard + USD Vol $500M (2 bot) + M15 Flash / AI Pre-Fill Cancel 2-Strike / M15 Panic Escape (bot-new)', async () => {
+    const autoTradeH4 = require('../../src/trader/autoTrade');
+    const flashNew = require('../src/services/btcFlashGuard');
+    const tradeMonitorNew = require('../src/services/tradeMonitor');
+
+    // 1. Ngưỡng thích ứng ATR14 M15 đồng bộ 100% giữa bot-h4 và bot-new
+    const legH4 = autoTradeH4.getAdaptiveBtcFlashThresholds(null);
+    const legNew = flashNew.getAdaptiveBtcFlashThresholds(null);
+    assert.strictEqual(legH4.adaptive, false);
+    assert.strictEqual(legH4.ws60s, 1.00);
+    assert.strictEqual(legH4.ws180s, 1.50);
+    assert.strictEqual(legH4.m15Body, 1.40);
+    assert.strictEqual(legH4.severe, 2.00);
+    assert.strictEqual(legH4.m15VolUsdAbs, 500_000_000);
+    assert.strictEqual(legNew.ws60s, legH4.ws60s);
+    assert.strictEqual(legNew.ws180s, legH4.ws180s);
+    assert.strictEqual(legNew.m15Body, legH4.m15Body);
+    assert.strictEqual(legNew.severe, legH4.severe);
+    assert.strictEqual(legNew.m15VolUsdAbs, legH4.m15VolUsdAbs);
+
+    // Chế độ $80k êm (ATR15 = 0.25%) -> siết ngưỡng nhạy hơn; $45k-$47k bão (ATR15 = 0.55%) -> nới ngưỡng chống nhiễu
+    const calm80k = flashNew.getAdaptiveBtcFlashThresholds(0.25);
+    const calm80kH4 = autoTradeH4.getAdaptiveBtcFlashThresholds(0.25);
+    assert.strictEqual(calm80k.ws60s, 0.85);
+    assert.strictEqual(calm80k.m15Body, 0.90);
+    assert.strictEqual(calm80k.severe, 1.70);
+    assert.strictEqual(calm80kH4.ws60s, calm80k.ws60s);
+    assert.strictEqual(calm80kH4.m15Body, calm80k.m15Body);
+
+    const storm47k = flashNew.getAdaptiveBtcFlashThresholds(0.55);
+    const storm47kH4 = autoTradeH4.getAdaptiveBtcFlashThresholds(0.55);
+    assert.strictEqual(storm47k.ws60s, 1.38);
+    assert.strictEqual(storm47k.ws180s, 1.98);
+    assert.strictEqual(storm47k.m15Body, 1.76);
+    assert.strictEqual(storm47k.severe, 2.64);
+    assert.strictEqual(storm47kH4.ws60s, storm47k.ws60s);
+    assert.strictEqual(storm47kH4.m15Body, storm47k.m15Body);
+    assert.strictEqual(storm47kH4.severe, storm47k.severe);
+
+    // 2. bot-new M15 Macro Flash + ATR14 thích ứng tự động
+    flashNew.resetFlashGuard();
+    try {
+      const tNow = Date.now();
+      const M15 = 15 * 60_000;
+      // Tạo 22 nến M15 BTC vùng $47k có ATR15 ~ 0.55% (biên độ mỗi nến ~ $258) -> ngưỡng thích ứng ws60s=1.38%, m15Body=1.76%
+      const base47k = Array.from({ length: 22 }, (_, i) => ({
+        openTime: tNow - (23 - i) * M15,
+        open: 47000,
+        high: 47129,
+        low: 46871,
+        close: 47010,
+        volume: 2500,
+      }));
+      // Nến đang chạy giảm -1.10% (nhỏ hơn ngưỡng 1.76% ở chế độ bão $47k) -> KHÔNG được báo động giả!
+      const mildBar = { openTime: tNow - 60_000, open: 47010, high: 47050, low: 46450, close: 46493, volume: 7000 };
+      const resMild = flashNew.updateBtcM15Candles([...base47k, mildBar], tNow);
+      assert.strictEqual(resMild.triggered, false, 'Giảm -1.10% ở vùng biến động cao ATR15~0.55% không được kích hoạt M15 Flash');
+      assert.ok(resMild.atr15Pct > 0.50 && resMild.atr15Pct < 0.60, `ATR15 tính được phải ~0.55%, thực tế=${resMild.atr15Pct}`);
+
+      // Nến M15 xả mạnh thật (-1.95% thân, Vol USD $540M >= $500M) -> PHẢI kích hoạt FLASH_DUMP (Nến M15)
+      const dumpBar = { openTime: tNow - 30_000, open: 47010, high: 47020, low: 46050, close: 46093, volume: 11720 };
+      const resDump = flashNew.updateBtcM15Candles([...base47k, dumpBar], tNow + 1000);
+      assert.strictEqual(resDump.triggered, true, 'Nến M15 thân -1.95% kèm Vol $540M phải kích hoạt FLASH_DUMP');
+      assert.strictEqual(resDump.direction, 'FLASH_DUMP');
+      assert.strictEqual(flashNew.checkBtcFlashStatus().activeFlash, 'FLASH_DUMP');
+
+      // Cùng openTime gọi lại KHÔNG được kích hoạt đúp
+      const resDup = flashNew.updateBtcM15Candles([...base47k, dumpBar], tNow + 5000);
+      assert.strictEqual(resDup.triggered, false, 'Không được trigger đúp trên cùng 1 openTime nến M15');
+    } finally {
+      flashNew.resetFlashGuard();
+      assert.strictEqual(flashNew.getBtcAtr15Pct(), null, 'resetFlashGuard phải đưa atr15Pct về null');
+    }
+
+    // 3. bot-new AI Pre-Fill Cancel (2-Strike Confirmation + Spread Instant + Manual Shadow Exempt)
+    const pendingLong = {
+      id: 'pf_long_1',
+      symbol: 'MELANIA',
+      direction: 'LONG',
+      status: 'active',
+      entryFilled: false,
+      binanceEntryOrderId: 'ord_123',
+      entryPrice: 0.0405,
+      targetLevel: 0.0405,
+      slPct: 4.0,
+      leverage: 2,
+    };
+    const tPf = Date.now();
+    // Giá ở xa > 0.35% -> bỏ qua
+    assert.strictEqual(
+      tradeMonitorNew.evaluatePreFillCancel(pendingLong, 0.0410, { takerBuyRatio: 0.05, spread: 'SPREAD_TIGHT_SAFE', wall: 'WALL_CLEAR_PATH' }, tPf).action,
+      'skip'
+    );
+    // Giá áp sát <= 0.35% + Taker Buy 6.5% -> Nhịp 1 cảnh báo, CHƯA hủy ngay
+    const s1 = tradeMonitorNew.evaluatePreFillCancel(pendingLong, 0.0406, { takerBuyRatio: 0.065, spread: 'SPREAD_TIGHT_SAFE', wall: 'WALL_CLEAR_PATH' }, tPf);
+    assert.strictEqual(s1.action, 'strike1', 'Nhịp 1 Taker xả chỉ được cảnh báo, chưa hủy ngay');
+    // Nếu vi cấu trúc phục hồi -> reset strike về 0
+    const safeRes = tradeMonitorNew.evaluatePreFillCancel(pendingLong, 0.0406, { takerBuyRatio: 0.52, spread: 'SPREAD_TIGHT_SAFE', wall: 'WALL_CLEAR_PATH' }, tPf + 4000);
+    assert.strictEqual(safeRes.action, 'safe');
+    assert.strictEqual(pendingLong._microDangerStrikes, 0, 'Vi cấu trúc phục hồi phải reset strike về 0');
+    // 2 nhịp liên tiếp Taker <= 12% -> Nhịp 2 xác nhận HỦY
+    assert.strictEqual(tradeMonitorNew.evaluatePreFillCancel(pendingLong, 0.0406, { takerBuyRatio: 0.08, spread: 'SPREAD_TIGHT_SAFE', wall: 'WALL_CLEAR_PATH' }, tPf + 8000).action, 'strike1');
+    const s2 = tradeMonitorNew.evaluatePreFillCancel(pendingLong, 0.04055, { takerBuyRatio: 0.065, spread: 'SPREAD_TIGHT_SAFE', wall: 'WALL_CLEAR_PATH' }, tPf + 12000);
+    assert.strictEqual(s2.action, 'cancel', 'Nhịp 2 liên tiếp phải xác nhận HỦY LIMIT');
+    // SPREAD_WIDE_DANGER -> hủy khẩn cấp ngay nhịp 1
+    const pendingShort = { ...pendingLong, id: 'pf_short_1', direction: 'SHORT', _microDangerStrikes: 0 };
+    const spreadUrg = tradeMonitorNew.evaluatePreFillCancel(pendingShort, 0.04045, { takerBuyRatio: 0.50, spread: 'SPREAD_WIDE_DANGER', spreadPct: 0.32, wall: 'WALL_CLEAR_PATH' }, tPf);
+    assert.strictEqual(spreadUrg.action, 'cancel');
+    assert.strictEqual(spreadUrg.urgent, true, 'SPREAD_WIDE_DANGER phải hủy ngay không chờ nhịp 2');
+    // Miễn trừ lệnh đẩy tay manual_shadow_promote
+    const manualPromoted = { ...pendingLong, source: 'manual_shadow_promote', _microDangerStrikes: 0 };
+    assert.strictEqual(
+      tradeMonitorNew.evaluatePreFillCancel(manualPromoted, 0.04055, { takerBuyRatio: 0.02, spread: 'SPREAD_WIDE_DANGER', spreadPct: 0.5 }, tPf).reason,
+      'MANUAL_SHADOW_PROMOTE'
+    );
+
+    // 4. bot-new M15 Panic Escape (Vol >= 2.5x + lún >= 60% SL + đóng ngược chiều -> Dời TP về Entry +0.14%)
+    const M15 = 15 * 60_000;
+    const tEntry = Date.now() - 40 * 60_000;
+    const base20M15 = Array.from({ length: 20 }, (_, i) => ({
+      openTime: tEntry - (19 - i) * M15,
+      open: 0.179, high: 0.180, low: 0.178, close: 0.179, volume: 1000,
+    }));
+    const liveBar = { openTime: Date.now() - 2 * 60_000, open: 0.1751, high: 0.1755, low: 0.1748, close: 0.1752, volume: 300 };
+
+    const filledLong = {
+      id: 'pe_ondo_1',
+      symbol: 'ONDO',
+      direction: 'LONG',
+      status: 'active',
+      entryFilled: true,
+      filledAt: new Date(tEntry),
+      entryPrice: 0.1786,
+      slPrice: 0.1726,     // slDistance = 0.0060 -> 60% = 0.0036 -> lún <= 0.1750
+      targetPrice: 0.1890,
+      slMovedToBreakeven: false,
+      isPanicEscape: false,
+    };
+    // Case A: Vol 3.0x + lún tới 0.1745 (68% SL) + đóng ĐỎ 0.1751 < Entry -> PHẢI kích hoạt M15 Panic Escape!
+    const panicRedBar = { openTime: tEntry + M15, open: 0.1785, high: 0.1788, low: 0.1745, close: 0.1751, volume: 3000 };
+    const peRes = tradeMonitorNew.evaluateM15PanicEscape(filledLong, [...base20M15, panicRedBar, liveBar], Date.now());
+    assert.strictEqual(peRes.trigger, true, 'Nến M15 Vol 3.0x + lún 68% SL + đóng ĐỎ dưới Entry phải kích hoạt M15 Panic Escape');
+    assert.ok(peRes.escapeTpPrice > 0.1786 && peRes.escapeTpPrice < 0.1790, `escapeTpPrice phải ~ Entry + 0.14% (${peRes.escapeTpPrice})`);
+
+    // Case B: Vol 3.0x + lún tới 0.1745 NHƯNG rút chân đóng XANH trên Entry (0.1792) -> Absorption, GIỮ TP!
+    const absorbGreenBar = { openTime: tEntry + M15, open: 0.1785, high: 0.1795, low: 0.1745, close: 0.1792, volume: 3200 };
+    const absRes = tradeMonitorNew.evaluateM15PanicEscape(filledLong, [...base20M15, absorbGreenBar, liveBar], Date.now());
+    assert.strictEqual(absRes.trigger, false, 'Nến rút chân đóng XANH không được kích hoạt Panic Escape');
+    assert.strictEqual(absRes.absorption, true, 'Phải nhận diện là M15 Vol Surge Absorption');
+
+    // Case C: Đã dời SL lên Breakeven -> bỏ qua (không hạ TP về hòa vốn khi lệnh đã lãi!)
+    const beLong = { ...filledLong, slMovedToBreakeven: true };
+    assert.strictEqual(
+      tradeMonitorNew.evaluateM15PanicEscape(beLong, [...base20M15, panicRedBar, liveBar], Date.now()).reason,
+      'ALREADY_BREAKEVEN'
+    );
+
+    // Case D: Kiểm tra executor checkAndApplyM15PanicEscape gọi replaceTPOrder & bật isPanicEscape
+    let replacedTp = null;
+    const mockTrader = {
+      isEnabled: () => true,
+      replaceTPOrder: async (tr, px) => { replacedTp = px; tr.targetPrice = px; return 'tp_escape_1'; },
+    };
+    const execPeTrade = { ...filledLong, binanceQty: 100 };
+    const execPe = await tradeMonitorNew.checkAndApplyM15PanicEscape(execPeTrade, 0.1751, {
+      m15Candles: [...base20M15, panicRedBar, liveBar],
+      trader: mockTrader,
+      skipSave: true,
+      silent: true,
+      force: true,
+    });
+    assert.strictEqual(execPe.triggered, true);
+    assert.strictEqual(execPeTrade.isPanicEscape, true);
+    assert.strictEqual(replacedTp, peRes.escapeTpPrice, 'Phải gọi replaceTPOrder với đúng giá Entry + 0.14%');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

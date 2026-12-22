@@ -47,6 +47,9 @@ function getPendingLimitReevalMs() {
 }
 let _pendingLimitReevalHandler = null;
 const _pendingReevalInFlight = new Set();
+const _preFillScanInFlight = new Set();
+const _m15PanicEscapeInFlight = new Set();
+const BTC_FLASH_M15_POLL_MS = 60_000; // Nạp BTC M15 cho ATR14 + M15 Macro Flash tối đa 1 lần/phút (0 duplicate với WaveHarvest)
 function setPendingLimitReevalHandler(fn) {
   _pendingLimitReevalHandler = typeof fn === 'function' ? fn : null;
 }
@@ -1820,6 +1823,11 @@ async function checkActiveTrades() {
   if (isIpBanned() || _isCheckingActiveTrades) return;
   _isCheckingActiveTrades = true;
   try {
+  // Cập nhật BTC ATR14 M15 + Tầng M15 Macro Flash Guard định kỳ mỗi 60s (chạy kể cả khi chưa có lệnh active để bảo vệ kèo mới)
+  await refreshBtcM15FlashGuard().catch(e =>
+    log.warn(`[BTC Flash M15] Lỗi cập nhật định kỳ: ${e.message}`)
+  );
+
   const active = activeTrades.filter(t => t.status === 'active');
   if (!active.length) return;
 
@@ -1949,6 +1957,15 @@ async function checkActiveTrades() {
             saveTrades();
           }
         }
+
+        // 1b. AI Pre-Fill Cancel (2-Strike Confirmation — đồng bộ bot-h4):
+        // Kiểm tra vi cấu trúc L2 + dòng tiền Taker khi giá áp sát Entry (<= 0.35% hoặc đã chạm Entry)
+        try {
+          const preFillRes = await checkAndRunPreFillCancel(trade, price);
+          if (preFillRes?.action === 'canceled') {
+            continue;
+          }
+        } catch (_) {}
 
         // 2. Kiểm tra Bounce Cancel (Giá chạm/tiệm cận mốc rồi bật nảy >= 1.5% ra xa)
         try {
@@ -2385,6 +2402,10 @@ async function checkActiveTrades() {
       await checkAndApplyFractalTrailingSL(trade, price).catch(e =>
         log.warn(`[FractalTrailing] Lỗi kiểm tra ${trade.symbol}: ${e.message}`)
       );
+      // ── Cơ chế đồng bộ bot-h4: M15 Panic Escape (Vol >= 2.5x + lún >= 60% SL + đóng ngược chiều -> Dời TP về Entry hòa vốn) ──
+      await checkAndApplyM15PanicEscape(trade, price).catch(e =>
+        log.warn(`[M15 Panic Escape] Lỗi kiểm tra ${trade.symbol}: ${e.message}`)
+      );
       continue;
     }
 
@@ -2407,13 +2428,16 @@ async function checkActiveTrades() {
     const closePrice = hit === 'TP' ? trade.targetPrice : trade.slPrice;
     const { rawPct, netPct, feeImpactPct } = calcPnl(trade.entryPrice, closePrice, trade.direction, trade.leverage);
     const isProtectedTrailingExit = hit === 'SL' && (trade.slMovedToBreakeven || trade.fractalTrailingActive) && rawPct >= -0.35;
-    const tradeResult = isProtectedTrailingExit
-      ? (rawPct > 0.15 ? 'win' : 'breakeven')
-      : (rawPct > 0 ? 'win' : rawPct < 0 ? 'loss' : 'breakeven');
-    const isWin   = hit === 'TP';
+    const isPanicEscapeBeExit = hit === 'TP' && trade.isPanicEscape && Math.abs(rawPct) <= 0.25;
+    const tradeResult = isPanicEscapeBeExit
+      ? 'breakeven'
+      : isProtectedTrailingExit
+        ? (rawPct > 0.15 ? 'win' : 'breakeven')
+        : (rawPct > 0 ? 'win' : rawPct < 0 ? 'loss' : 'breakeven');
+    const isWin   = hit === 'TP' && !isPanicEscapeBeExit;
     const netSign = netPct >= 0 ? '+' : '';
 
-    recordTradeResult({ trade, exitReason: hit === 'TP' ? 'tp' : 'sl', result: tradeResult, closePrice, pnlPct: rawPct });
+    recordTradeResult({ trade, exitReason: isPanicEscapeBeExit ? 'panic_escape_be' : (hit === 'TP' ? 'tp' : 'sl'), result: tradeResult, closePrice, pnlPct: rawPct });
 
     const recDate  = trade.recommendedAt instanceof Date ? trade.recommendedAt : new Date(trade.recommendedAt || Date.now());
     const duration = Math.max(0, trade.closedAt - recDate);
@@ -2743,11 +2767,17 @@ function _doRebuildCombinedMpWs() {
       } catch (_) {}
     }
 
-    // ─── Tích hợp Phase 4: Bounce Cancel cho pending Limit orders ─────────
+    // ─── Tích hợp AI Pre-Fill Cancel (2-Strike, real-time ~3s) & Bounce Cancel cho pending Limit orders ─────────
     try {
       const { checkBounceCancel } = require('./bounceCancel');
       const pendingLimits = activeTrades.filter(t => t.status === 'active' && !t.entryFilled && t.symbol === symbol);
       for (const pTrade of pendingLimits) {
+        if (pTrade.binanceEntryOrderId) {
+          checkAndRunPreFillCancel(pTrade, markPrice).catch(e =>
+            log.warn(`[WS PreFillCancel] Lỗi ${symbol}: ${e.message}`)
+          );
+        }
+        if (pTrade.status !== 'active') continue;
         const { shouldCancel, reason } = checkBounceCancel(pTrade, markPrice);
         if (shouldCancel) {
           log.warn(`[TradeMonitor] Bounce Cancel: Hủy lệnh LIMIT ${symbol} vì nảy mốc: ${reason}`);
@@ -2805,6 +2835,14 @@ function _doRebuildCombinedMpWs() {
         checkAndApplyFractalTrailingSL(trade, markPrice)
           .catch(e => log.warn(`[WS FractalTrailing] Lỗi ${symbol}: ${e.message}`))
           .finally(() => { trade._fractalUpdating = false; });
+      }
+      // ── Đồng bộ bot-h4: M15 Panic Escape (throttled 45s/lệnh, chỉ khi chưa dời BE & chưa kích hoạt) ──
+      if (!tpHitWs && !slHit && !trade.isPanicEscape && !trade.slMovedToBreakeven && !_m15PanicEscapeInFlight.has(trade.id)) {
+        const nowWs = Date.now();
+        if (!trade._lastM15VolCheck || (nowWs - trade._lastM15VolCheck >= 45_000)) {
+          checkAndApplyM15PanicEscape(trade, markPrice)
+            .catch(e => log.warn(`[WS M15 Panic Escape] Lỗi ${symbol}: ${e.message}`));
+        }
       }
 
       // ── SL hit → đóng vị thế ─────────────────────────────────────────────
@@ -3004,15 +3042,22 @@ function initBinanceStream() {
       const fillPx   = avgPrice > 0 ? avgPrice : tpTrade.targetPrice;
       const dirLabel = tpTrade.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
       const { rawPct, netPct, feeImpactPct } = calcPnl(tpTrade.entryPrice, fillPx, tpTrade.direction, tpTrade.leverage);
-      log.trade(`WS: TP fill ${tpTrade.symbol} — vị thế đã đóng`);
-      recordTradeResult({ trade: tpTrade, exitReason: 'tp', result: rawPct > 0 ? 'win' : rawPct < 0 ? 'loss' : 'breakeven', closePrice: fillPx, pnlPct: rawPct });
+      const isPanicEscapeBe = Boolean(tpTrade.isPanicEscape) && Math.abs(rawPct) <= 0.25;
+      log.trade(`WS: ${isPanicEscapeBe ? 'Panic Escape BE' : 'TP'} fill ${tpTrade.symbol} — vị thế đã đóng`);
+      recordTradeResult({
+        trade: tpTrade,
+        exitReason: isPanicEscapeBe ? 'panic_escape_be' : 'tp',
+        result: isPanicEscapeBe ? 'breakeven' : (rawPct > 0 ? 'win' : rawPct < 0 ? 'loss' : 'breakeven'),
+        closePrice: fillPx,
+        pnlPct: rawPct,
+      });
       sendMessages([
-        `🏆 <b>CHỐT LỜI (Binance) — ${tpTrade.symbol} ${dirLabel}${tpTrade.leverage ? ` ⚡x${tpTrade.leverage}` : ''}</b>\n` +
+        `${isPanicEscapeBe ? '🛡️ <b>THOÁT HIỂM HÒA VỐN (Binance)' : '🏆 <b>CHỐT LỜI (Binance)'} — ${tpTrade.symbol} ${dirLabel}${tpTrade.leverage ? ` ⚡x${tpTrade.leverage}` : ''}</b>\n` +
         `━━━━━━━━━━━━━━━━\n` +
         `💰 Entry:    <code>${fmtPrice(tpTrade.entryPrice)}</code>\n` +
-        `🎯 TP fill:  <code>${fmtPrice(fillPx)}</code>  <b>+${rawPct.toFixed(2)}%</b>${tpTrade.leverage ? `  <i>(vốn +${netPct.toFixed(1)}%,  phí -${feeImpactPct.toFixed(2)}%)</i>` : ''}\n` +
+        `🎯 TP fill:  <code>${fmtPrice(fillPx)}</code>  <b>${rawPct >= 0 ? '+' : ''}${rawPct.toFixed(2)}%</b>${tpTrade.leverage ? `  <i>(vốn ${netPct >= 0 ? '+' : ''}${netPct.toFixed(1)}%,  phí -${feeImpactPct.toFixed(2)}%)</i>` : ''}\n` +
         `━━━━━━━━━━━━━━━━\n` +
-        `<i>Vị thế tự đóng tại TP trên Binance</i>`,
+        `<i>${isPanicEscapeBe ? 'Đã đón nhịp hồi thoát hàng an toàn theo M15 Panic Escape' : 'Vị thế tự đóng tại TP trên Binance'}</i>`,
       ], 1500, NEWS_CHAT_ID).catch(() => {});
       return;
     }
@@ -4335,13 +4380,16 @@ async function checkAndRunBigBtcWaveHarvest(opts = {}) {
       const crossedBarBoundary = lastLiveOpenTime > 1e12 && nowMs >= (lastLiveOpenTime + 15 * 60_000);
       const stale = !_cachedWaveBtcM15 || crossedBarBoundary || (nowMs - _lastWaveBtcFetchAt >= WAVE_BTC_FETCH_TTL_MS);
       if (stale || opts.forceBtcFetch) {
-        const fetched = await fetchM15Recent('BTC', 25).catch(() => null);
+        const fetched = await fetchM15Recent('BTC', 25, { maxAgeMs: 45_000 }).catch(() => null);
         if (Array.isArray(fetched) && fetched.length >= 10) {
           _cachedWaveBtcM15 = fetched;
           _lastWaveBtcFetchAt = nowMs;
+          try { require('./btcFlashGuard').updateBtcM15Candles(fetched, nowMs); } catch (_) {}
         }
       }
       btcM15 = _cachedWaveBtcM15;
+    } else if (btcM15) {
+      try { require('./btcFlashGuard').updateBtcM15Candles(btcM15, nowMs); } catch (_) {}
     }
 
     const evalRes = btcWaveHarvest.evaluateWaveReversal({
@@ -4593,4 +4641,386 @@ function pruneMonitorCaches(now = Date.now(), protectedSymbols = null) {
   }
 }
 
-module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, closeTradeMarket, closeTradesByDirection, executeWaveReversalHarvest, checkAndRunBigBtcWaveHarvest, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue, classifySyncCloseByFillPrice, pruneMonitorCaches };
+/**
+ * Nạp nến M15 BTC định kỳ (tối đa 1 lần / 60s hoặc khi qua ranh giới nến 15p) để:
+ * 1. Cập nhật ATR14 M15 (%) cho bộ ngưỡng BTC Flash Guard thích ứng ($45k vs $80k).
+ * 2. Quét Tầng M15 Macro Flash Pump/Dump trên bot-new (đồng bộ bot-h4, dùng chung cache _cachedWaveBtcM15).
+ */
+async function refreshBtcM15FlashGuard(opts = {}) {
+  const nowMs = opts.nowMs || Date.now();
+  if (isIpBanned() && !opts.btcM15Candles) return null;
+  let btcM15 = opts.btcM15Candles || null;
+  if (!btcM15) {
+    const lastLive = Array.isArray(_cachedWaveBtcM15) && _cachedWaveBtcM15.length > 0
+      ? _cachedWaveBtcM15[_cachedWaveBtcM15.length - 1]
+      : null;
+    const lastLiveOpenTime = Number(lastLive?.openTime || lastLive?.t || 0);
+    const crossedBarBoundary = lastLiveOpenTime > 1e12 && nowMs >= (lastLiveOpenTime + 15 * 60_000);
+    const stale = !_cachedWaveBtcM15 || crossedBarBoundary || (nowMs - _lastWaveBtcFetchAt >= BTC_FLASH_M15_POLL_MS);
+    if (stale || opts.force) {
+      const fetched = await fetchM15Recent('BTC', 25, { maxAgeMs: 45_000 }).catch(() => null);
+      if (Array.isArray(fetched) && fetched.length >= 10) {
+        _cachedWaveBtcM15 = fetched;
+        _lastWaveBtcFetchAt = nowMs;
+      }
+    }
+    btcM15 = _cachedWaveBtcM15;
+  }
+  if (!Array.isArray(btcM15) || btcM15.length < 2) return null;
+  try {
+    return require('./btcFlashGuard').updateBtcM15Candles(btcM15, nowMs);
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Hàm quyết định thuần túy cho AI Pre-Fill Cancel (2-Strike Confirmation — đồng bộ bot-h4).
+ * - Chỉ xét lệnh LIMIT đang chờ khớp (!entryFilled && binanceEntryOrderId), miễn trừ lệnh đẩy tay manual_shadow_promote.
+ * - Chỉ kích hoạt khi giá áp sát Entry <= 0.35% hoặc đã chạm Entry (hasTouchedEntry).
+ * - SPREAD_WIDE_DANGER: hủy ngay lập tức; Taker <=12% / >=88% hoặc WALL_CRUSHING_ENTRY: yêu cầu xác nhận 2 nhịp liên tiếp (~3-4s).
+ */
+function evaluatePreFillCancel(trade, markPrice, micro, nowMs = Date.now()) {
+  if (process.env.ENABLE_AI_PREFILL_CANCEL === 'false') {
+    return { action: 'skip', reason: 'DISABLED' };
+  }
+  if (!trade || trade.status !== 'active' || trade.entryFilled || !trade.binanceEntryOrderId) {
+    return { action: 'skip', reason: 'NOT_PENDING_LIMIT' };
+  }
+  if (trade.source === 'manual_shadow_promote') {
+    return { action: 'skip', reason: 'MANUAL_SHADOW_PROMOTE' };
+  }
+  const entry = Number(trade.entryPrice);
+  const px = Number(markPrice);
+  if (!(entry > 0) || !(px > 0)) {
+    return { action: 'skip', reason: 'INVALID_PRICE' };
+  }
+  const distToEntryPct = Math.abs(px - entry) / entry * 100;
+  if (distToEntryPct > 0.35 && trade.hasTouchedEntry !== true) {
+    return { action: 'skip', reason: 'FAR_FROM_ENTRY' };
+  }
+  if (!micro || typeof micro !== 'object') {
+    return { action: 'safe' };
+  }
+
+  const isLong = trade.direction === 'LONG';
+  const takerBuyRatio = Number(micro.takerBuyRatio);
+  let cancelReason = null;
+
+  if (isLong) {
+    if (Number.isFinite(takerBuyRatio) && takerBuyRatio <= 0.12) {
+      cancelReason = `Áp lực xả Taker hoảng loạn cực đoan (Taker Buy chỉ chiếm ${(takerBuyRatio * 100).toFixed(1)}% <= 12%)`;
+    } else if (micro.spread === 'SPREAD_WIDE_DANGER') {
+      cancelReason = `Độ dãn Spread nguy hiểm (${Number(micro.spreadPct || 0).toFixed(3)}%), thanh khoản cạn kiệt`;
+    } else if (micro.wall === 'WALL_CRUSHING_ENTRY') {
+      cancelReason = `Tường xả khổng lồ đè sát Entry ($${micro.wallNotionalUsd} USDT @ $${micro.wallPrice})`;
+    }
+  } else {
+    if (Number.isFinite(takerBuyRatio) && takerBuyRatio >= 0.88) {
+      cancelReason = `Áp lực mua Taker hoảng loạn cực đoan (Taker Buy lên tới ${(takerBuyRatio * 100).toFixed(1)}% >= 88%)`;
+    } else if (micro.spread === 'SPREAD_WIDE_DANGER') {
+      cancelReason = `Độ dãn Spread nguy hiểm (${Number(micro.spreadPct || 0).toFixed(3)}%), thanh khoản cạn kiệt`;
+    } else if (micro.wall === 'WALL_CRUSHING_ENTRY') {
+      cancelReason = `Tường mua khổng lồ đè sát Entry ($${micro.wallNotionalUsd} USDT @ $${micro.wallPrice})`;
+    }
+  }
+
+  if (!cancelReason) {
+    trade._microDangerStrikes = 0;
+    return { action: 'safe' };
+  }
+
+  const isUrgent = micro.spread === 'SPREAD_WIDE_DANGER';
+  if (!isUrgent && (!trade._microDangerStrikes || trade._microDangerStrikes < 1)) {
+    trade._microDangerStrikes = 1;
+    trade._lastMicroScanTime = nowMs - 1000; // Cho phép quét lại xác nhận sau ~3 giây
+    return { action: 'strike1', cancelReason, strikes: 1, urgent: false };
+  }
+
+  trade._microDangerStrikes = isUrgent ? 1 : 2;
+  return { action: 'cancel', cancelReason, strikes: trade._microDangerStrikes, urgent: isUrgent };
+}
+
+/**
+ * Thực thi AI Pre-Fill Cancel cho lệnh LIMIT đang chờ khớp trên bot-new (throttle 4s/lệnh + in-flight guard + race guard).
+ */
+async function checkAndRunPreFillCancel(trade, markPrice, opts = {}) {
+  if (process.env.ENABLE_AI_PREFILL_CANCEL === 'false') return { action: 'skip', reason: 'DISABLED' };
+  if (!trade || trade.status !== 'active' || trade.entryFilled || !trade.binanceEntryOrderId) {
+    return { action: 'skip', reason: 'NOT_PENDING_LIMIT' };
+  }
+  if (trade.source === 'manual_shadow_promote') {
+    return { action: 'skip', reason: 'MANUAL_SHADOW_PROMOTE' };
+  }
+  const entry = Number(trade.entryPrice);
+  const px = Number(markPrice);
+  if (!(entry > 0) || !(px > 0)) return { action: 'skip', reason: 'INVALID_PRICE' };
+
+  const distToEntryPct = Math.abs(px - entry) / entry * 100;
+  if (distToEntryPct > 0.35 && trade.hasTouchedEntry !== true) {
+    return { action: 'skip', reason: 'FAR_FROM_ENTRY' };
+  }
+
+  const nowMs = opts.nowMs || Date.now();
+  if (!opts.force && trade._lastMicroScanTime && (nowMs - trade._lastMicroScanTime < 4000)) {
+    return { action: 'skip', reason: 'THROTTLED' };
+  }
+  const lockKey = trade.id || `${trade.symbol}_${trade.direction}`;
+  if (_preFillScanInFlight.has(lockKey)) return { action: 'skip', reason: 'IN_FLIGHT' };
+
+  _preFillScanInFlight.add(lockKey);
+  trade._lastMicroScanTime = nowMs;
+  try {
+    let micro = opts.micro || null;
+    if (!micro) {
+      const { scanPreFillMicrostructure } = require('./signalEngine');
+      micro = await scanPreFillMicrostructure(trade.symbol, entry, trade.direction, {
+        rank: trade.marketCapRank || 999,
+        slPct: trade.slPct || 0,
+        leverage: trade.leverage || 0,
+      });
+    }
+
+    const decision = evaluatePreFillCancel(trade, px, micro, nowMs);
+    if (decision.action === 'strike1') {
+      log.system(`[AutoTrade] ⚠️ [Microstructure Alert] ${trade.symbol} ${trade.direction} phát hiện: ${decision.cancelReason} -> Kích hoạt xác nhận nhịp 2 trước khi hủy.`);
+      return decision;
+    }
+    if (decision.action !== 'cancel') {
+      return decision;
+    }
+
+    // Re-check trạng thái sau khi await REST phòng WS đã fill trong lúc quét
+    if (trade.status !== 'active' || trade.entryFilled) {
+      return { action: 'already_filled' };
+    }
+
+    const trader = opts.trader || binanceTrader;
+    const isLong = trade.direction === 'LONG';
+    if (trader && typeof trader.isEnabled === 'function' && trader.isEnabled() && trade.binanceEntryOrderId) {
+      await trader.cancelEntryOrder(trade).catch(() => {});
+      if (trade.status !== 'active' || trade.entryFilled) {
+        return { action: 'already_filled' };
+      }
+      // Race guard: vì giá đang sát Entry (<= 0.35%), xác nhận không có vị thế thực tế vừa khớp ngay trước lúc DELETE
+      if (typeof trader.getPositionAmt === 'function') {
+        const liveAmt = await trader.getPositionAmt(trade.symbol).catch(() => null);
+        const expectedSign = isLong ? 1 : -1;
+        if (liveAmt !== null && Math.sign(liveAmt) === expectedSign && Math.abs(liveAmt) > 0) {
+          log.warn(`[AutoTrade] 🛡️ [AI Pre-Fill Cancel] ${trade.symbol} ${trade.direction} đã khớp vị thế trên sàn ngay trước khi hủy — giữ nguyên lệnh active!`);
+          return { action: 'already_filled' };
+        }
+      }
+    }
+
+    try {
+      const bc = require('./bounceCancel');
+      bc.untrackLimit(trade.symbol, trade.targetLevel || trade.entryPrice);
+      bc.addLevelCooldown(trade.symbol, trade.targetLevel || trade.entryPrice, 15 * 60_000);
+    } catch (_) {}
+
+    trade.status = 'canceled';
+    trade.closedAt = new Date(nowMs);
+    trade.cancelReason = 'ai_prefill_cancel';
+    if (!opts.skipSave) saveTrades();
+    _wsBroadcast('trades', activeTrades.filter(t => t.status === 'active'));
+
+    log.system(
+      `[AutoTrade] 🛡️ [AI Pre-Fill Cancel] ${trade.symbol} ${trade.direction}: ` +
+      `Xác nhận cản suy yếu thực sự -> ${decision.cancelReason} -> Hủy LIMIT an toàn!`
+    );
+    if (!opts.silent) {
+      sendMessages([
+        `🛡️ <b>[AutoTrade] AI Hủy LIMIT Sớm (Bảo Vệ Vốn)</b>\n` +
+        `• Coin: <b>${trade.symbol} (${trade.direction})</b>\n` +
+        `• Entry: <b>${fmtPrice(entry)}</b> | Giá hiện tại: <b>${fmtPrice(px)}</b>\n` +
+        `• Nguyên nhân: <b>${decision.cancelReason}</b>\n` +
+        `• Hành động: <b>${decision.urgent ? 'Phát hiện Spread toác nguy hiểm' : 'Xác nhận 2 nhịp vi cấu trúc sụp đổ'} -> Hủy lệnh tránh dao rơi!</b>`
+      ], 1500, NEWS_CHAT_ID).catch(() => {});
+    }
+    return { action: 'canceled', cancelReason: decision.cancelReason, urgent: decision.urgent };
+  } finally {
+    _preFillScanInFlight.delete(lockKey);
+  }
+}
+
+/**
+ * Hàm quyết định thuần túy cho M15 Panic Escape (đồng bộ 100% bot-h4):
+ * - Chỉ xét vị thế ĐÃ KHỚP (entryFilled), chưa dời BE (slMovedToBreakeven), chưa kích hoạt isPanicEscape.
+ * - Kiểm tra nến M15 vừa đóng (m15Candles[len - 2], phải đóng SAU thời điểm vào lệnh):
+ *   1. Volume >= 2.5x TB 20 nến trước (slice(-22, -2))
+ *   2. Giá trong nến từng bị đâm lún sâu >= 60% slDistance qua Entry
+ *   3. Đóng nến ngược chiều áp đảo (LONG: nến ĐỎ đóng < Entry | SHORT: nến XANH đóng > Entry)
+ * -> Dời TP Limit về Entry hòa vốn (+0.14% đệm phí 2 chiều).
+ */
+function evaluateM15PanicEscape(trade, m15Candles, nowMs = Date.now()) {
+  if (process.env.ENABLE_M15_PANIC_ESCAPE === 'false') {
+    return { trigger: false, reason: 'DISABLED' };
+  }
+  if (!trade || trade.status !== 'active' || !trade.entryFilled) {
+    return { trigger: false, reason: 'NOT_FILLED' };
+  }
+  if (trade.isPanicEscape) {
+    return { trigger: false, reason: 'ALREADY_PANIC_ESCAPE' };
+  }
+  if (trade.slMovedToBreakeven) {
+    return { trigger: false, reason: 'ALREADY_BREAKEVEN' };
+  }
+  if (!Array.isArray(m15Candles) || m15Candles.length < 22) {
+    return { trigger: false, reason: 'INSUFFICIENT_CANDLES' };
+  }
+  const entryPrice = Number(trade.entryPrice);
+  const slPrice = Number(trade.slPrice);
+  if (!(entryPrice > 0) || !(slPrice > 0)) {
+    return { trigger: false, reason: 'INVALID_PRICES' };
+  }
+
+  const lastClosedM15 = m15Candles[m15Candles.length - 2];
+  if (!lastClosedM15) return { trigger: false, reason: 'NO_CLOSED_BAR' };
+
+  const openTime = Number(lastClosedM15.openTime ?? lastClosedM15.t ?? 0);
+  const m15CloseTime = openTime > 0 ? (openTime + 15 * 60_000) : 0;
+  const entryTime = Number(trade.filledAt ? new Date(trade.filledAt).getTime() : 0)
+    || Number(trade.recommendedAt ? new Date(trade.recommendedAt).getTime() : 0)
+    || (nowMs - 15 * 60_000);
+
+  if (!(m15CloseTime > entryTime)) {
+    return { trigger: false, reason: 'CANDLE_BEFORE_ENTRY', m15CloseTime };
+  }
+  if (trade._lastCheckedM15VolCloseTime === m15CloseTime) {
+    return { trigger: false, reason: 'ALREADY_CHECKED_BAR', m15CloseTime };
+  }
+
+  const base20 = m15Candles.slice(-22, -2);
+  const avgBaseVolM15 = base20.reduce((s, c) => s + Number(c?.volume ?? c?.v ?? 0), 0) / 20;
+  const vol = Number(lastClosedM15.volume ?? lastClosedM15.v ?? 0);
+  const open = Number(lastClosedM15.open ?? lastClosedM15.o ?? 0);
+  const high = Number(lastClosedM15.high ?? lastClosedM15.h ?? 0);
+  const low  = Number(lastClosedM15.low  ?? lastClosedM15.l ?? 0);
+  const close = Number(lastClosedM15.close ?? lastClosedM15.c ?? 0);
+  const closedRatio = avgBaseVolM15 > 0 ? (vol / avgBaseVolM15) : 0;
+
+  const isLong = trade.direction === 'LONG';
+  const hasVolSurge = avgBaseVolM15 > 0 && closedRatio >= 2.5;
+  const slDistance = Math.abs(entryPrice - slPrice);
+  const deepPlungeDistance = slDistance * 0.60;
+  const isDeepPlunge = slDistance > 0 && (isLong
+    ? (low <= entryPrice - deepPlungeDistance)
+    : (high >= entryPrice + deepPlungeDistance));
+  const isOpposingPressure = isLong
+    ? (close < open && close < entryPrice)
+    : (close > open && close > entryPrice);
+
+  if (hasVolSurge && isDeepPlunge && isOpposingPressure) {
+    const escapeTpPrice = Number((entryPrice * (isLong ? 1.0014 : 0.9986)).toFixed(8));
+    return {
+      trigger: true,
+      absorption: false,
+      m15CloseTime,
+      closedRatio: parseFloat(closedRatio.toFixed(2)),
+      closePrice: close,
+      escapeTpPrice,
+      direction: trade.direction,
+    };
+  }
+
+  if (hasVolSurge && isDeepPlunge && !isOpposingPressure) {
+    return {
+      trigger: false,
+      absorption: true,
+      m15CloseTime,
+      closedRatio: parseFloat(closedRatio.toFixed(2)),
+      closePrice: close,
+    };
+  }
+
+  return {
+    trigger: false,
+    absorption: false,
+    m15CloseTime,
+    closedRatio: parseFloat(closedRatio.toFixed(2)),
+  };
+}
+
+/**
+ * Thực thi M15 Panic Escape cho vị thế đã khớp trên bot-new (throttle 45s/lệnh + dịch TP Limit trực tiếp trên sàn).
+ */
+async function checkAndApplyM15PanicEscape(trade, currentPrice, opts = {}) {
+  if (process.env.ENABLE_M15_PANIC_ESCAPE === 'false') return { triggered: false, reason: 'DISABLED' };
+  if (!trade || trade.status !== 'active' || !trade.entryFilled || trade.isPanicEscape || trade.slMovedToBreakeven) {
+    return { triggered: false, reason: 'INELIGIBLE' };
+  }
+  const nowMs = opts.nowMs || Date.now();
+  if (!opts.force && trade._lastM15VolCheck && (nowMs - trade._lastM15VolCheck < 45_000)) {
+    return { triggered: false, reason: 'THROTTLED' };
+  }
+  const lockKey = trade.id || `${trade.symbol}_${trade.direction}`;
+  if (_m15PanicEscapeInFlight.has(lockKey)) return { triggered: false, reason: 'IN_FLIGHT' };
+
+  _m15PanicEscapeInFlight.add(lockKey);
+  trade._lastM15VolCheck = nowMs;
+  try {
+    const m15s = Array.isArray(opts.m15Candles)
+      ? opts.m15Candles
+      : await fetchM15Recent(trade.symbol, 25, { maxAgeMs: 45_000 }).catch(() => null);
+    const evalRes = evaluateM15PanicEscape(trade, m15s, nowMs);
+    if (evalRes.m15CloseTime > 0 && evalRes.reason !== 'CANDLE_BEFORE_ENTRY') {
+      trade._lastCheckedM15VolCloseTime = evalRes.m15CloseTime;
+    }
+
+    const isLong = trade.direction === 'LONG';
+    if (evalRes.absorption) {
+      log.system(
+        `[AutoTrade] ℹ️ [M15 Vol Surge Absorption] ${trade.symbol} (${trade.direction}): ` +
+        `M15 bùng nổ Volume (${evalRes.closedRatio}x TB) nhưng đóng nến ${isLong ? 'XANH/rút chân' : 'ĐỎ/đè râu'} thuận chiều ` +
+        `-> Xác nhận lực cầu/cung đỡ giá tốt, giữ nguyên TP mục tiêu!`
+      );
+      return { triggered: false, absorption: true, evalRes };
+    }
+    if (!evalRes.trigger) {
+      return { triggered: false, evalRes };
+    }
+
+    const trader = opts.trader || binanceTrader;
+    const isLiveBinance = Boolean(trader && typeof trader.isEnabled === 'function' && trader.isEnabled() && trade.binanceQty);
+    if (isLiveBinance && typeof trader.replaceTPOrder === 'function') {
+      const newTpId = await trader.replaceTPOrder(trade, evalRes.escapeTpPrice).catch(e => {
+        log.warn(`[M15 Panic Escape] Lỗi dời TP sàn cho ${trade.symbol}: ${e.message}`);
+        return null;
+      });
+      if (!newTpId) {
+        // Cho phép thử lại ở nhịp 45s kế tiếp nếu lỗi API tạm thời
+        trade._lastCheckedM15VolCloseTime = 0;
+        return { triggered: false, reason: 'REPLACE_TP_FAILED', evalRes };
+      }
+    } else {
+      trade.targetPrice = evalRes.escapeTpPrice;
+    }
+
+    trade.isPanicEscape = true;
+    trade.targetPct = 0.14;
+    if (!opts.skipSave) saveTrades();
+    _wsBroadcast('trades', activeTrades.filter(t => t.status === 'active'));
+
+    log.system(
+      `[AutoTrade] 🚨 [M15 Panic Escape] ${trade.symbol} (${trade.direction}): ` +
+      `M15 đóng nến bùng nổ Volume (${evalRes.closedRatio}x TB 20 nến) kèm nến ${isLong ? 'ĐỎ' : 'XANH'} đâm lún sâu >= 60% SL ` +
+      `-> Kích hoạt dời TP về Entry hòa vốn @ ${fmtPrice(evalRes.escapeTpPrice)}`
+    );
+    if (!opts.silent) {
+      sendMessages([
+        `🚨 <b>M15 Bùng Nổ Volume - Kích Hoạt Thoát Hiểm (Hòa Vốn Entry)</b>\n` +
+        `• Coin: <b>${trade.symbol}</b> (${trade.direction})\n` +
+        `• Entry: <b>${fmtPrice(trade.entryPrice)}</b>\n` +
+        `• Nến M15 vừa đóng: <b>${isLong ? 'Nến ĐỎ giảm' : 'Nến XANH tăng'} (${evalRes.closedRatio}x TB 20 nến)</b>\n` +
+        `• Giá đóng cửa: <b>${fmtPrice(evalRes.closePrice)}</b> (ngược chiều Entry)\n` +
+        `• Đã dời TP thoát hiểm về Entry (+0.14% phí): <b>${fmtPrice(evalRes.escapeTpPrice)}</b> để đón nhịp giật râu thoát hàng!`
+      ], 1500, NEWS_CHAT_ID).catch(() => {});
+    }
+    return { triggered: true, escapeTpPrice: evalRes.escapeTpPrice, evalRes };
+  } finally {
+    _m15PanicEscapeInFlight.delete(lockKey);
+  }
+}
+
+module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, closeTradeMarket, closeTradesByDirection, executeWaveReversalHarvest, checkAndRunBigBtcWaveHarvest, refreshBtcM15FlashGuard, evaluatePreFillCancel, checkAndRunPreFillCancel, evaluateM15PanicEscape, checkAndApplyM15PanicEscape, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue, classifySyncCloseByFillPrice, pruneMonitorCaches };

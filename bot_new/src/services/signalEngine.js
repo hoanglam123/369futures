@@ -89,6 +89,146 @@ async function fetchOrderbookMicrostructure(symbol, isLong) {
   return { spreadPct: parseFloat(spreadPct.toFixed(4)), orderbookWall };
 }
 
+const _preFillMicroCache = new Map();
+const PREFILL_MICRO_TTL_MS = 3500;
+
+/**
+ * Quét vi cấu trúc sổ lệnh L2 (depth=20) + dòng tiền Taker (aggTrades=120) sát Entry cho AI Pre-Fill Cancel (đồng bộ bot-h4).
+ * Chỉ chạy khi lệnh LIMIT chờ khớp áp sát Entry (<= 0.35% hoặc đã chạm Entry) — fail-open khi lỗi API/IP ban.
+ */
+async function scanPreFillMicrostructure(symbol, entryPrice, direction, opts = {}) {
+  const fallback = {
+    spread: 'SPREAD_TIGHT_SAFE',
+    spreadPct: 0.02,
+    takerBuyRatio: 0.50,
+    wall: 'WALL_CLEAR_PATH',
+    wallPrice: null,
+    wallNotionalUsd: 0,
+  };
+  if (isIpBanned() || process.env.DISABLE_MICROSTRUCTURE_FETCH === 'true') return fallback;
+  const cleanSym = String(symbol || '').toUpperCase().replace(/USDT$/, '');
+  const entry = Number(entryPrice);
+  if (!cleanSym || !(entry > 0)) return fallback;
+
+  const isLong = String(direction || 'LONG').toUpperCase() === 'LONG';
+  const rank = Number(opts?.rank || 999);
+  const slPct = parseFloat(opts?.slPct || 0);
+  const leverage = parseFloat(opts?.leverage || 0);
+  const tickSize = Number(opts?.tickSize || 0);
+  const now = Date.now();
+
+  const cacheKey = `${cleanSym}_${isLong ? 'L' : 'S'}`;
+  const cached = _preFillMicroCache.get(cacheKey);
+  if (cached && (now - cached.ts < PREFILL_MICRO_TTL_MS)) {
+    return cached.data;
+  }
+
+  try {
+    const [depthRes, tradesRes] = await Promise.all([
+      axios.get('https://fapi.binance.com/fapi/v1/depth', {
+        params: { symbol: `${cleanSym}USDT`, limit: 20 },
+        timeout: 2000,
+      }).catch(() => null),
+      axios.get('https://fapi.binance.com/fapi/v1/aggTrades', {
+        params: { symbol: `${cleanSym}USDT`, limit: 120 },
+        timeout: 2000,
+      }).catch(() => null),
+    ]);
+
+    // 1. Spread + Orderbook Wall từ depth L2 (đồng bộ ngưỡng phân tầng theo Rank & tickSize của bot-h4)
+    let spread = 'SPREAD_TIGHT_SAFE';
+    let spreadPct = 0.02;
+    let wall = 'WALL_CLEAR_PATH';
+    let wallPrice = null;
+    let wallNotionalUsd = 0;
+
+    const rawBids = depthRes?.data?.bids || [];
+    const rawAsks = depthRes?.data?.asks || [];
+    if (rawBids.length > 0 && rawAsks.length > 0) {
+      const bids = rawBids.map(([p, q]) => ({ price: parseFloat(p), qty: parseFloat(q), notional: parseFloat(p) * parseFloat(q) }));
+      const asks = rawAsks.map(([p, q]) => ({ price: parseFloat(p), qty: parseFloat(q), notional: parseFloat(p) * parseFloat(q) }));
+      const bestBid = bids[0].price;
+      const bestAsk = asks[0].price;
+      if (bestBid > 0 && bestAsk > 0) {
+        spreadPct = ((bestAsk - bestBid) / bestBid) * 100;
+        const isWideSlOrLowLev = (slPct >= 3.0) || (leverage > 0 && leverage <= 4);
+        let dangerTh = 0.060;
+        let cautionTh = 0.035;
+        if (rank <= 50) {
+          dangerTh = 0.040;
+          cautionTh = 0.025;
+        } else if (rank <= 150) {
+          dangerTh = 0.060;
+          cautionTh = 0.035;
+        } else {
+          dangerTh = isWideSlOrLowLev ? 0.150 : 0.080;
+          cautionTh = isWideSlOrLowLev ? 0.080 : 0.045;
+        }
+        if (tickSize > 0) {
+          const minTickSpreadPct = (tickSize / bestBid) * 100;
+          dangerTh = Math.max(dangerTh, Math.min(0.25, minTickSpreadPct * 3.5));
+          cautionTh = Math.max(cautionTh, Math.min(0.15, minTickSpreadPct * 2.0));
+        }
+        if (spreadPct > dangerTh) spread = 'SPREAD_WIDE_DANGER';
+        else if (spreadPct > cautionTh) spread = 'SPREAD_MEDIUM_CAUTION';
+      }
+
+      const minWallUsd = rank <= 50 ? 250_000 : (rank <= 150 ? 120_000 : 75_000);
+      if (isLong) {
+        const avgNotional = asks.reduce((s, a) => s + a.notional, 0) / asks.length;
+        const crushing = asks.find(a => a.price > entry && a.price <= entry * 1.0025 && a.notional >= avgNotional * 4.0 && a.notional >= minWallUsd);
+        if (crushing) {
+          wall = 'WALL_CRUSHING_ENTRY';
+          wallPrice = crushing.price;
+          wallNotionalUsd = Math.round(crushing.notional);
+        }
+      } else {
+        const avgNotional = bids.reduce((s, b) => s + b.notional, 0) / bids.length;
+        const crushing = bids.find(b => b.price < entry && b.price >= entry * 0.9975 && b.notional >= avgNotional * 4.0 && b.notional >= minWallUsd);
+        if (crushing) {
+          wall = 'WALL_CRUSHING_ENTRY';
+          wallPrice = crushing.price;
+          wallNotionalUsd = Math.round(crushing.notional);
+        }
+      }
+    }
+
+    // 2. Taker Buy Ratio trong cửa sổ 5 phút gần nhất (aggTrades: t.m === false là Taker Buy)
+    let takerBuyRatio = 0.50;
+    const trades = Array.isArray(tradesRes?.data) ? tradesRes.data : [];
+    if (trades.length > 0) {
+      const windowMs = 5 * 60_000;
+      let buyVol = 0, sellVol = 0, validCnt = 0;
+      for (const tr of trades) {
+        if (now - Number(tr.T || 0) > windowMs) continue;
+        const qty = parseFloat(tr.q);
+        if (!(qty > 0)) continue;
+        validCnt++;
+        if (tr.m) sellVol += qty;
+        else buyVol += qty;
+      }
+      const totalVol = buyVol + sellVol;
+      if (validCnt >= 3 && totalVol > 0) {
+        takerBuyRatio = buyVol / totalVol;
+      }
+    }
+
+    const result = {
+      spread,
+      spreadPct: parseFloat(spreadPct.toFixed(4)),
+      takerBuyRatio: parseFloat(takerBuyRatio.toFixed(3)),
+      wall,
+      wallPrice,
+      wallNotionalUsd,
+    };
+    if (_preFillMicroCache.size >= 60) _preFillMicroCache.delete(_preFillMicroCache.keys().next().value);
+    _preFillMicroCache.set(cacheKey, { ts: now, data: result });
+    return result;
+  } catch (_) {
+    return fallback;
+  }
+}
+
 const MIN_SCORE_TIER1 = parseFloat(process.env.MIN_CONFLUENCE_SCORE_TIER1 || '7.0'); // Tier 1: BTC, ETH, Top 50 >= 7.0đ
 const MIN_SCORE_TIER2 = parseFloat(process.env.MIN_CONFLUENCE_SCORE_TIER2 || '8.0'); // Tier 2: Altcoins >= 8.0đ
 const MAX_CONCURRENT_NEW_TRADES = 2; // Giới hạn tối đa 2 setup mới mỗi lượt quét
@@ -170,6 +310,9 @@ function pruneSignalEngineCaches(now = Date.now()) {
   }
   for (const [k, v] of _microCache.entries()) {
     if (!v || (now - v.ts >= MICRO_TTL_MS * 2)) _microCache.delete(k);
+  }
+  for (const [k, v] of _preFillMicroCache.entries()) {
+    if (!v || (now - v.ts >= PREFILL_MICRO_TTL_MS * 2)) _preFillMicroCache.delete(k);
   }
 }
 
@@ -1061,6 +1204,7 @@ module.exports = {
   tryRegisterConfluenceNearMissShadow,
   evaluatePendingLimitGatekeeper,
   processCandidateSetups,
+  scanPreFillMicrostructure,
   consumeEngineScanStats,
   pruneSignalEngineCaches,
   _clearVetoCooldownForTest,
