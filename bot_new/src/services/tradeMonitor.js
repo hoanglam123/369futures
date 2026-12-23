@@ -1102,7 +1102,9 @@ async function syncManualPositions(source = 'internal') {
 
   _syncRunning = true;
   const _t0 = Date.now();
-  log.trade(`syncManualPositions: bắt đầu quét vị thế Binance | source=${source}`);
+  if (source !== 'cron') {
+    log.trade(`syncManualPositions: bắt đầu quét vị thế Binance | source=${source}`);
+  }
 
   try {
     let positions;
