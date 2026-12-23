@@ -4166,6 +4166,47 @@ async function run() {
     assert.strictEqual(replacedTp, peRes.escapeTpPrice, 'Phải gọi replaceTPOrder với đúng giá Entry + 0.14%');
   });
 
+  await test('AI Reviewer Trainer Option 1 (train_ai_model.py): Clean PnL outlier filter, Exponential Time-Decay, Telemetry preservation & Clean-Setup Invariant', async () => {
+    const { spawnSync } = require('child_process');
+    const pyScript = [
+      'import os, sys, json, tempfile, time',
+      'sys.path.insert(0, os.path.abspath("scripts"))',
+      'import train_ai_model as m',
+      'assert m._resolve_clean_pnl_usd({"pnlUsd": 0, "pnlPercent": 1042.7}, {"margin": 10}, is_shadow=False) is None, "Outlier pnlPercent +1042% must be rejected"',
+      'assert abs(m._resolve_clean_pnl_usd({"pnlUsd": 0, "pnlPercent": 20.0}, {"margin": 10}, is_shadow=False) - 2.0) < 1e-6, "Valid pnlPercent fallback must scale by margin"',
+      'assert m._resolve_clean_pnl_usd({"pnlUsd": 120.0}, {"margin": 10}, is_shadow=False) is None, "Extreme pnlUsd > $50 must be rejected"',
+      'now_ms = time.time() * 1000.0',
+      'assert abs(m._time_decay_weight(now_ms, now_ms, 30.0) - 1.0) < 1e-6',
+      'assert abs(m._time_decay_weight(now_ms - 30 * 86400_000, now_ms, 30.0) - 0.5) < 1e-3',
+      'assert m.SHADOW_TRAIN_WEIGHT_POST <= m.MAX_SHADOW_WEIGHT and m.SHADOW_CALIB_WEIGHT <= 0.25',
+      'tmp = tempfile.mkdtemp()',
+      'os.makedirs(os.path.join(tmp, "data"), exist_ok=True)',
+      'real_p = os.path.join(tmp, "data", "ai_trade_dataset.jsonl")',
+      'with open(real_p, "w", encoding="utf-8") as f:',
+      '    for i in range(30):',
+      '        tid = f"t_{i}"',
+      '        is_win = i < 18',
+      '        ts = int(now_ms - (i % 10) * 86400_000)',
+      '        en = {"type":"ENTRY","tradeId":tid,"symbol":"SOL","signal":"LONG","timestamp":ts,"score":8.5,"scoreReasons":["[PP369] LONG (+2đ)"],"marketCapRank":5,"gridWidthPct":3.5,"margin":10,"leverage":3,"marketMetrics":{"h1RangePct":0.6,"m15RangePct":0.2}}',
+      '        ex = {"type":"EXIT","tradeId":tid,"exitType":"TP" if is_win else "SL","isWin":is_win,"pnlUsd":2.2 if is_win else -1.2,"exitTimestamp":ts+3600000}',
+      '        f.write(json.dumps(en)+"\\n"+json.dumps(ex)+"\\n")',
+      '    # Inject fake outlier + isShadow duplicate + BOUNCE_CANCEL that must be ignored',
+      '    f.write(json.dumps({"type":"ENTRY","tradeId":"bad_1","symbol":"A","timestamp":int(now_ms),"score":8,"scoreReasons":["x"],"margin":10})+"\\n")',
+      '    f.write(json.dumps({"type":"EXIT","tradeId":"bad_1","exitType":"TP","isWin":True,"pnlUsd":0,"pnlPercent":1042.7,"exitTimestamp":int(now_ms)})+"\\n")',
+      '    f.write(json.dumps({"type":"EXIT","tradeId":"sh_1","isShadow":True,"exitType":"TP","isWin":True,"pnlUsd":5.0,"exitTimestamp":int(now_ms)})+"\\n")',
+      'res = m.calibrate_optimal_thresholds(tmp, feature_weights={"h1_volatility:H1_VOL_NORMAL":{"multiplier":1.0}}, prior_odds=1.22, prior_win=0.55, now_ms=now_ms)',
+      'assert res["autoCalibrated"] is True',
+      'assert res["uniform"] <= 53.5, f"Clean-setup invariant violated: {res}"',
+      'assert res["calibrationStats"]["skippedOutliers"] == 1',
+      'assert res["calibrationStats"]["expectedWinRate"] > 50.0',
+      'print("PY_TRAINER_TEST_OK", res["uniform"], res["calibrationStats"]["profitFactor"])',
+    ].join('\n');
+    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+    const r = spawnSync(pyBin, ['-c', pyScript], { cwd: path.join(__dirname, '..', '..'), encoding: 'utf8', timeout: 15000 });
+    assert.strictEqual(r.status, 0, `Python trainer test failed: ${r.stderr || r.stdout}`);
+    assert.ok((r.stdout || '').includes('PY_TRAINER_TEST_OK'), `Unexpected output: ${r.stdout}`);
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

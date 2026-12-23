@@ -52,6 +52,7 @@ if sys.platform == 'win32':
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET_BOT = "bot-new" if ("--bot=bot-new" in sys.argv or ("--bot" in sys.argv and sys.argv[sys.argv.index("--bot") + 1] == "bot-new")) else "bot-h4"
+DRY_RUN = "--dry-run" in sys.argv
 DATA_DIR = os.path.join(BASE_DIR, "bot_new", "data") if TARGET_BOT == "bot-new" else os.path.join(BASE_DIR, "data")
 
 DATASET_PATH = os.path.join(DATA_DIR, "ai_trade_dataset.jsonl")
@@ -60,6 +61,66 @@ MINED_PATH = os.path.join(BASE_DIR, "data", "ai_mined_dataset.jsonl")
 SHADOW_PATH = os.path.join(DATA_DIR, "shadow_trades_history.jsonl")
 STEP_SIZES_PATH = os.path.join(BASE_DIR, "data", "step_sizes.json")
 OUTPUT_MODEL_PATH = os.path.join(DATA_DIR, "ai_rule_config.json")
+
+# Option 1 Weighting & Exponential Time-Decay constants
+TRAIN_TIME_DECAY_HALF_LIFE_DAYS = float(os.environ.get("AI_TRAIN_HALF_LIFE_DAYS", "30.0"))
+CALIB_TIME_DECAY_HALF_LIFE_DAYS = float(os.environ.get("AI_CALIB_HALF_LIFE_DAYS", "21.0"))
+MAX_SHADOW_WEIGHT = 0.40  # Trần cứng trọng số Shadow (giữ Option 1: 0.25x <= 0.40 khi train, 0.20x khi hiệu chuẩn ngưỡng)
+SHADOW_TRAIN_WEIGHT_POST = 0.25
+SHADOW_TRAIN_WEIGHT_LEGACY = 0.08
+SHADOW_CALIB_WEIGHT = 0.20
+MAX_CLEAN_PNL_USD = 50.0
+
+
+def _to_epoch_ms(ts):
+    if ts is None:
+        return None
+    try:
+        v = float(ts)
+        if not math.isfinite(v) or v <= 0:
+            return None
+        return v if v > 1e12 else (v * 1000.0 if v > 1e9 else None)
+    except Exception:
+        return None
+
+
+def _time_decay_weight(ts_raw, now_ms, half_life_days=30.0, min_floor=0.05):
+    """Suy giảm trọng số mũ theo tuổi mẫu: mẫu mới = 1.0, mỗi half_life_days giảm một nửa, sàn min_floor."""
+    ts_ms = _to_epoch_ms(ts_raw)
+    if ts_ms is None or not (half_life_days > 0):
+        return 1.0
+    age_days = max(0.0, (now_ms - ts_ms) / 86_400_000.0)
+    return max(min_floor, 0.5 ** (age_days / half_life_days))
+
+
+def _resolve_clean_pnl_usd(rec, entry_rec=None, is_shadow=False):
+    """
+    Lấy PnL USD thực tế sạch ngoại lệ:
+    - KHÔNG bao giờ dùng thô `pnlPercent` (+509%, +1042%...) như USD!
+    - Nếu lệnh thật thiếu pnlUsd (hoặc == 0), chỉ ước lượng `margin * pnlPercent / 100` khi |pnlPercent| <= 60%.
+    - Loại outlier |pnlUsd| > MAX_CLEAN_PNL_USD ($50) để không bóp méo điểm tối ưu ngưỡng.
+    """
+    if is_shadow:
+        raw_pnl = float(rec.get("pnlUsd") or 0.0)
+        est_margin = float(rec.get("margin") or 10.0)
+        est_lev = float(rec.get("leverage") or 3.0)
+        est_fee_usd = est_margin * est_lev * 0.0012
+        pnl = raw_pnl - est_fee_usd
+    else:
+        raw_usd = rec.get("pnlUsd")
+        if raw_usd is None or raw_usd == 0:
+            raw_usd = rec.get("realizedPnl")
+        if raw_usd is not None and float(raw_usd) != 0.0:
+            pnl = float(raw_usd)
+        else:
+            pnl_pct = float(rec.get("pnlPercent") or 0.0)
+            if abs(pnl_pct) > 60.0:
+                return None
+            margin = float((entry_rec or {}).get("margin") or rec.get("margin") or 10.0)
+            pnl = margin * (pnl_pct / 100.0)
+    if not math.isfinite(pnl) or abs(pnl) > MAX_CLEAN_PNL_USD:
+        return None
+    return pnl
 
 def load_grid_steps():
     if os.path.exists(STEP_SIZES_PATH):
@@ -669,6 +730,7 @@ def train_and_export_model():
 
     dataset = []
     seen_trade_ids = set()
+    now_ms = time.time() * 1000.0
 
     # 1. Load REAL TRADES từ ai_trade_dataset.jsonl (Chỉ lấy lệnh thật, bỏ qua isShadow)
     real_count = 0
@@ -692,13 +754,13 @@ def train_and_export_model():
                 elif rec.get("type") == "EXIT":
                     tid = rec.get("tradeId")
                     exit_type = rec.get("exitType")
-                    valid_exits = ["TP", "SL", "TRAILING_SL", "HARD_MAX_LOSS", "BE_EXIT", "TREND_RUNNER_TP", "DEFENSIVE_BE_EXIT", "DEFENSIVE_EARLY_CUT"]
+                    valid_exits = ["TP", "SL", "TRAILING_SL", "HARD_MAX_LOSS", "BE", "BE_EXIT", "TREND_RUNNER_TP", "DEFENSIVE_BE_EXIT", "DEFENSIVE_EARLY_CUT", "PANIC_ESCAPE"]
                     if exit_type in valid_exits and tid in entries:
                         entry = entries[tid]
-                        # Phân loại kết quả chuẩn xác: BE_EXIT không bị đánh đồng với Full TP
+                        # Phân loại kết quả chuẩn xác: BE / BE_EXIT / PANIC_ESCAPE không bị đánh đồng với Full TP
                         if exit_type in ["TP", "TREND_RUNNER_TP"]:
                             win_credit = 1.0
-                        elif exit_type in ["BE_EXIT", "DEFENSIVE_BE_EXIT"]:
+                        elif exit_type in ["BE", "BE_EXIT", "DEFENSIVE_BE_EXIT", "PANIC_ESCAPE"]:
                             win_credit = 0.50
                         elif rec.get("isWin", False):
                             pnl = float(rec.get("realizedPnl") or rec.get("pnlUsd") or 0)
@@ -711,7 +773,10 @@ def train_and_export_model():
                             entry.get("marketMetrics") is not None or
                             (entry.get("signalMetrics") and entry["signalMetrics"].get("m15CandleGeometry"))
                         )
-                        sample_weight = 2.5 if is_post_update else 0.5
+                        ts_sample = rec.get("exitTimestamp") or entry.get("timestamp")
+                        decay = _time_decay_weight(ts_sample, now_ms, TRAIN_TIME_DECAY_HALF_LIFE_DAYS, min_floor=0.08)
+                        base_weight = 2.5 if is_post_update else 0.5
+                        sample_weight = base_weight * decay
 
                         seen_trade_ids.add(tid)
                         dataset.append({
@@ -728,7 +793,7 @@ def train_and_export_model():
                             )
                         })
                         real_count += 1
-        print(f"💰 Đã nạp {real_count} mẫu LỆNH THẬT từ tài khoản Binance")
+        print(f"💰 Đã nạp {real_count} mẫu LỆNH THẬT từ tài khoản Binance (Time-Decay half-life={TRAIN_TIME_DECAY_HALF_LIFE_DAYS:.0f}d)")
 
     # 2. Load SHADOW TRADES từ shadow_trades_history.jsonl
     # CHỈ LẤY CÁC LỆNH KHÔNG KHỚP TIỀN THẬT (Tránh duplicate 100% với real trades)
@@ -770,8 +835,11 @@ def train_and_export_model():
                             rec.get("marketMetrics") is not None or
                             (rec.get("signalMetrics") and rec["signalMetrics"].get("m15CandleGeometry"))
                         )
-                        # Giảm trọng số Shadow Trades xuống 0.40/0.10 (bỏ 2.5x cũ gây ô nhiễm prior & đảo ngược WinRate nhãn rủi ro)
-                        sample_weight = 0.40 if is_post_update else 0.10
+                        # Option 1: Giảm trọng số Shadow xuống 0.25/0.08 (<= 0.40) kèm Time-Decay 30 ngày để chống Selection Bias mà không áp đảo lệnh thật
+                        ts_sample = rec.get("exitTimestamp") or rec.get("entryTimestamp") or rec.get("timestamp")
+                        decay = _time_decay_weight(ts_sample, now_ms, TRAIN_TIME_DECAY_HALF_LIFE_DAYS, min_floor=0.05)
+                        base_shadow_w = min(MAX_SHADOW_WEIGHT, SHADOW_TRAIN_WEIGHT_POST) if is_post_update else SHADOW_TRAIN_WEIGHT_LEGACY
+                        sample_weight = base_shadow_w * decay
                         if is_post_update:
                             post_update_shadow_count += 1
 
@@ -792,7 +860,7 @@ def train_and_export_model():
                         shadow_count += 1
                 except Exception:
                     continue
-        print(f"👻 Đã nạp {shadow_count} mẫu SHADOW TRADES (Thế hệ mới có Telemetry: {post_update_shadow_count} mẫu [2.5x], Thế hệ cũ: {shadow_count - post_update_shadow_count} mẫu [0.5x])")
+        print(f"👻 Đã nạp {shadow_count} mẫu SHADOW TRADES (Thế hệ mới có Telemetry: {post_update_shadow_count} mẫu [{SHADOW_TRAIN_WEIGHT_POST}x*decay], Cũ: {shadow_count - post_update_shadow_count} mẫu [{SHADOW_TRAIN_WEIGHT_LEGACY}x*decay])")
 
     # 3. Load mined dataset từ ai_mined_dataset.jsonl (Chỉ dùng làm dữ liệu mồi nếu chưa đủ 200 mẫu lệnh thật)
     real_sample_count = len(dataset)
@@ -1121,6 +1189,12 @@ def train_and_export_model():
         "featureWeights": feature_weights
     }
 
+    if DRY_RUN:
+        print(f"\n🧪 [DRY-RUN] Bỏ qua ghi file {OUTPUT_MODEL_PATH} và bỏ qua gửi Telegram.")
+        print(f"   • Prior WinProb mới: {round(prior_win * 100, 2)}% (Odds: {round(prior_odds, 4)})")
+        print(f"   • Ngưỡng tối ưu mới: {optimal_thresholds.get('uniform')}% (Cũ: {old_config.get('optimalThresholds', {}).get('uniform', old_config.get('thresholdApprovalPct'))}%)")
+        return model_output
+
     with open(OUTPUT_MODEL_PATH, 'w', encoding='utf-8') as f:
         json.dump(model_output, f, indent=2, ensure_ascii=False)
 
@@ -1128,6 +1202,7 @@ def train_and_export_model():
 
     # 📢 Bắn thông báo Telegram nếu có thay đổi về TP, BE, SL, WinRate
     check_and_notify_parameter_changes(old_config, model_output)
+    return model_output
 
 def get_telegram_creds():
     token = os.environ.get('TELEGRAM_BOT_TOKEN')
@@ -1626,18 +1701,29 @@ def analyze_mfe_mae_profiles(base_dir):
         "calculatedAt": time.strftime("%Y-%m-%d %H:%M:%S")
     }
 
-def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3, prior_win=0.565):
+def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3, prior_win=0.565, now_ms=None):
     """
-    Tự động quét và hiệu chuẩn ngưỡng duyệt tối ưu (Dynamic Threshold Calibration)
-    dựa trên kết quả thực tế của toàn bộ real trades và shadow trades.
-    Tự động tính lại WinProb với trọng số mới và tìm (threshold_top150, threshold_lowcap) tối đa hóa Net PnL.
+    Tự động quét và hiệu chuẩn ngưỡng duyệt tối ưu (Dynamic Threshold Calibration — Option 1):
+    - Bảo toàn đầy đủ telemetry (microstructure, marketMetrics, signalMetrics, leverage, slPct) & đồng bộ Swing Horizon / khử phạt kép như runtime.
+    - Loại bỏ outlier giả từ lỗi fallback `pnlPercent` -> USD và loại lệnh chưa khớp (BOUNCE_CANCEL / TIMEOUT).
+    - Áp dụng Exponential Time-Decay (half-life 21 ngày) & ưu tiên lệnh thật 5:1 (Real=1.0x, Shadow=0.20x).
+    - Tối ưu hàm chất lượng cân bằng: EV_per_trade * sqrt(N_weighted) * min(PF, 3.0) trên dải 42%–68%.
     """
-    shadow_path = os.path.join(base_dir, "data", "shadow_trades_history.jsonl")
-    real_path = os.path.join(base_dir, "data", "ai_trade_dataset.jsonl")
+    use_data_dir = DATA_DIR if os.path.abspath(base_dir) == os.path.abspath(BASE_DIR) else os.path.join(base_dir, "data")
+    shadow_path = os.path.join(use_data_dir, "shadow_trades_history.jsonl")
+    real_path = os.path.join(use_data_dir, "ai_trade_dataset.jsonl")
+    if now_ms is None:
+        now_ms = time.time() * 1000.0
 
     trades = []
+    skipped_real_unfilled = 0
+    skipped_real_outlier = 0
+    valid_real_exits = {
+        "TP", "SL", "TRAILING_SL", "HARD_MAX_LOSS",
+        "BE", "BE_EXIT", "TREND_RUNNER_TP", "DEFENSIVE_BE_EXIT", "DEFENSIVE_EARLY_CUT", "PANIC_ESCAPE"
+    }
 
-    # 1. Nạp Real Trades hoàn tất (ghép cặp ENTRY - EXIT)
+    # 1. Nạp Real Trades hoàn tất (ghép cặp ENTRY - EXIT, giữ đủ Telemetry & lọc sạch outlier PnL)
     if os.path.exists(real_path):
         entries = {}
         try:
@@ -1647,6 +1733,8 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
                     if not line or line.startswith("<") or line.startswith("="): continue
                     try:
                         rec = json.loads(line)
+                        if rec.get("isShadow"):
+                            continue
                         if rec.get("type") == "ENTRY":
                             tid = rec.get("tradeId") or rec.get("orderId")
                             if tid: entries[tid] = rec
@@ -1654,34 +1742,47 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
                             tid = rec.get("tradeId") or rec.get("orderId")
                             if tid in entries:
                                 en = entries[tid]
-                                is_win = bool(rec.get("isWin")) or rec.get("exitType") == "TREND_RUNNER_TP"
-                                is_be = rec.get("exitType") in ["BE_EXIT", "BE", "DEFENSIVE_BE_EXIT"]
-                                pnl = float(rec.get("pnlUsd", 0) or rec.get("pnlPercent", 0))
+                                exit_type = rec.get("exitType") or ""
+                                if exit_type not in valid_real_exits:
+                                    skipped_real_unfilled += 1
+                                    continue
+                                pnl = _resolve_clean_pnl_usd(rec, entry_rec=en, is_shadow=False)
+                                if pnl is None:
+                                    skipped_real_outlier += 1
+                                    continue
+                                is_be = exit_type in ["BE_EXIT", "BE", "DEFENSIVE_BE_EXIT", "PANIC_ESCAPE"] or abs(pnl) <= 0.05
+                                is_win = (not is_be) and (pnl > 0 or bool(rec.get("isWin")) or exit_type in ["TP", "TREND_RUNNER_TP"])
                                 has_post_telemetry = bool(
                                     en.get("microstructure") or en.get("marketMetrics") or
                                     (en.get("signalMetrics") and en.get("signalMetrics").get("m15CandleGeometry"))
                                 )
-                                trades.append({
+                                ts_event = rec.get("exitTimestamp") or en.get("timestamp")
+                                item = {
                                     "symbol": en.get("symbol"),
                                     "marketCapRank": en.get("marketCapRank", 999),
                                     "score": en.get("score", 0),
                                     "scoreReasons": en.get("scoreReasons", []),
                                     "gridWidthPct": en.get("gridWidthPct", 3.5),
-                                    "entryTimestamp": en.get("timestamp"),
+                                    "entryTimestamp": ts_event,
                                     "outcome": "TP" if is_win else ("BE" if is_be else "SL"),
                                     "isMissedTP": is_win,
-                                    "isSavedSL": not is_win and not is_be,
-                                    "missedProfitUSD": abs(pnl) if is_win else 0,
-                                    "savedLossUSD": abs(pnl) if not is_win and not is_be else 0,
+                                    "isSavedSL": (not is_win) and (not is_be),
+                                    "missedProfitUSD": abs(pnl) if is_win else 0.0,
+                                    "savedLossUSD": abs(pnl) if (not is_win and not is_be) else 0.0,
                                     "pnlUsd": pnl,
                                     "isReal": True,
-                                    "isPostUpdate": has_post_telemetry
-                                })
+                                    "isPostUpdate": has_post_telemetry,
+                                }
+                                # Bảo toàn toàn bộ Telemetry để extract_features tính đúng WinProb như runtime
+                                for tk in ("microstructure", "marketMetrics", "signalMetrics", "maxRecentBouncePct", "preEntryBouncePct", "signal", "direction", "side", "actualSlPct", "slPct", "leverage", "margin"):
+                                    if tk in en and en[tk] is not None:
+                                        item[tk] = en[tk]
+                                trades.append(item)
                     except Exception: pass
         except Exception as e:
             print(f"⚠️ Lỗi đọc real trades khi hiệu chuẩn ngưỡng: {e}")
 
-    # 2. Nạp Shadow Trades
+    # 2. Nạp Shadow Trades (trọng số thấp 0.20x theo Option 1, giữ đủ Telemetry & lọc sạch outlier)
     if os.path.exists(shadow_path):
         try:
             with open(shadow_path, "r", encoding="utf-8") as f:
@@ -1698,41 +1799,43 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
                             continue
                         holding_mins = float(rec.get("holdingDurationMinutes") or 0)
                         if holding_mins > 240: continue
+                        pnl = _resolve_clean_pnl_usd(rec, is_shadow=True)
+                        if pnl is None:
+                            continue
                         is_win = outcome in ["MISSED_TP", "TP"]
                         is_be = outcome in ["SAVED_BE", "BE"]
-                        raw_pnl = float(rec.get("pnlUsd") or 0)
-                        # Trừ phí khứ hồi + trượt giá thực tế (0.12% notional) để Shadow PnL không bị thổi phồng ảo
-                        est_margin = float(rec.get("margin") or 15.0)
-                        est_lev = float(rec.get("leverage") or 5.0)
-                        est_fee_usd = est_margin * est_lev * 0.0012
-                        pnl = raw_pnl - est_fee_usd
                         has_post_telemetry = bool(
                             rec.get("microstructure") or rec.get("marketMetrics") or
                             (rec.get("signalMetrics") and rec.get("signalMetrics").get("m15CandleGeometry"))
                         )
-                        trades.append({
+                        ts_event = rec.get("exitTimestamp") or rec.get("entryTimestamp") or rec.get("timestamp")
+                        item = {
                             "symbol": rec.get("symbol"),
                             "marketCapRank": rec.get("marketCapRank", 999),
                             "score": rec.get("score", 0),
                             "scoreReasons": rec.get("scoreReasons", []),
                             "gridWidthPct": rec.get("gridWidthPct", 3.5),
-                            "entryTimestamp": rec.get("entryTimestamp"),
+                            "entryTimestamp": ts_event,
                             "outcome": outcome,
                             "isMissedTP": is_win,
-                            "isSavedSL": not is_win and not is_be,
-                            "missedProfitUSD": abs(pnl) if is_win else 0,
-                            "savedLossUSD": abs(pnl) if not is_win and not is_be else 0,
+                            "isSavedSL": (not is_win) and (not is_be),
+                            "missedProfitUSD": abs(pnl) if is_win else 0.0,
+                            "savedLossUSD": abs(pnl) if (not is_win and not is_be) else 0.0,
                             "pnlUsd": pnl,
                             "isReal": False,
-                            "isPostUpdate": has_post_telemetry
-                        })
+                            "isPostUpdate": has_post_telemetry,
+                        }
+                        for tk in ("microstructure", "marketMetrics", "signalMetrics", "maxRecentBouncePct", "preEntryBouncePct", "signal", "direction", "side", "actualSlPct", "slPct", "leverage", "margin"):
+                            if tk in rec and rec[tk] is not None:
+                                item[tk] = rec[tk]
+                        trades.append(item)
                     except Exception: pass
         except Exception as e:
             print(f"⚠️ Lỗi đọc shadow trades khi hiệu chuẩn ngưỡng: {e}")
 
     if len(trades) < 20:
         print(f"⚠️ Mẫu dữ liệu để hiệu chuẩn ngưỡng quá ít ({len(trades)} mẫu). Sử dụng ngưỡng an toàn mặc định.")
-        return {"top150": 55.0, "lowcap": 53.0, "minExpectedEvRoi": 2.0, "autoCalibrated": False}
+        return {"uniform": 50.0, "top150": 50.0, "lowcap": 50.0, "minExpectedEvRoi": 2.0, "autoCalibrated": False}
 
     rank_map = {}
     mc_path = os.path.join(base_dir, "data", "market_cap_top.json")
@@ -1746,7 +1849,13 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
         except Exception:
             pass
 
-    # 3. Tính toán lại WinProb của từng lệnh dựa trên feature_weights mới và Sanity Guards
+    # 3. Tính toán lại WinProb của từng lệnh ĐỒNG BỘ 100% với runtime aiReviewer.js & riskGatekeeper.js
+    DEPRECATED_RUNTIME_CATS = {
+        "trend", "rsi", "price_action", "sr_quality", "volume", "adx_strength",
+        "oi_change", "ls_flow", "funding", "rank_group", "btc_wave",
+        "turnover_guard", "trading_session", "grid_width", "economic_calendar"
+    }
+
     recalculated_trades = []
     for t in trades:
         raw_p = t.get("winProbability")
@@ -1765,23 +1874,32 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
             risk_int = feats.get("risk_interaction")
             skip_cats = set()
             if risk_int == "INTERACTION_TREND_FLOW_CONFLICT":
-                skip_cats.add("trend")
-                skip_cats.add("ls_flow")
+                skip_cats.update(["trend", "ls_flow"])
             elif risk_int == "INTERACTION_NO_SR_WEAK_SETUP":
                 skip_cats.add("price_action")
             elif risk_int == "INTERACTION_DRY_VOL_COOLING_OI":
-                skip_cats.add("volume")
-                skip_cats.add("oi_change")
+                skip_cats.update(["volume", "oi_change"])
             elif risk_int == "INTERACTION_HIGH_VOLATILITY_WEAK_SETUP":
-                skip_cats.add("risk_interaction")
+                # Đồng bộ runtime aiReviewer.js & riskGatekeeper.js: gom vào risk_interaction, bỏ phạt kép m15_volatility + candle_momentum
+                skip_cats.update(["m15_volatility", "candle_momentum"])
             elif risk_int == "INTERACTION_STALE_BOUNCE_RUNAWAY":
                 skip_cats.add("pre_entry_bounce")
+            elif risk_int == "INTERACTION_PUNCTURE_RUNAWAY":
+                skip_cats.update(["puncture_interaction", "h1_candle_geometry", "m15_candle_geometry", "candle_shape"])
 
             # 🛡️ De-duplicate thế nến puncture interaction
             punc_int = feats.get("puncture_interaction")
-            if punc_int and punc_int != "INTERACTION_PUNCTURE_NORMAL":
-                skip_cats.add("h1_candle_geometry")
-                skip_cats.add("m15_candle_geometry")
+            if punc_int and punc_int != "INTERACTION_PUNCTURE_NORMAL" and "puncture_interaction" not in skip_cats:
+                skip_cats.update(["h1_candle_geometry", "m15_candle_geometry", "candle_shape"])
+
+            # 🛡️ De-duplicate Pinbar theo thứ bậc khung thời gian (H1 > M15 > Shape)
+            is_h1_pinbar = feats.get("h1_candle_geometry") == "H1_REJECT_PINBAR"
+            is_m15_pinbar = feats.get("m15_candle_geometry") == "M15_REJECT_PINBAR"
+            is_shape_pinbar = feats.get("candle_shape") in ("CANDLE_PINBAR_HAMMER", "CANDLE_PINBAR_SHOOTING")
+            if is_h1_pinbar:
+                if is_m15_pinbar: skip_cats.add("m15_candle_geometry")
+                if is_shape_pinbar: skip_cats.add("candle_shape")
+            elif is_m15_pinbar and is_shape_pinbar:
                 skip_cats.add("candle_shape")
 
             # 🛡️ Khử phạt bão chồng chéo H1 & M15
@@ -1790,63 +1908,71 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
                     skip_cats.add("m15_volatility")
             elif feats.get("h1_volatility") == "H1_VOLATILE_DANGER" and feats.get("m15_volatility") == "M15_VOLATILE_DANGER":
                 skip_cats.add("m15_volatility")
-            elif (feats.get("h1_volatility") in ["H1_ULTRA_COMPRESSED", "H1_MID_COMPRESSED"] and
-                  feats.get("m15_volatility") in ["M15_VOLUME_SURGE", "M15_VOLATILE_DANGER"]):
-                skip_cats.add("m15_volatility")
 
-            # Khử phạt kép Volume Burst M15 + H1 đồng bộ runtime aiReviewer.js
+            # Khử phạt kép Volume Burst M15 + H1
             if feats.get("realtime_volume") == "VOL_BURST_DANGER" and feats.get("h1_volume_burst") == "H1_VOL_BURST_DANGER":
                 skip_cats.add("h1_volume_burst")
 
-            # Đồng bộ 100% danh mục bị loại bỏ ở runtime aiReviewer.js (tránh train 23 features nhưng runtime chỉ chạy 8 features)
-            DEPRECATED_RUNTIME_CATS = {
-                "trend", "rsi", "price_action", "sr_quality", "volume", "adx_strength",
-                "oi_change", "ls_flow", "funding", "rank_group", "btc_wave",
-                "turnover_guard", "trading_session", "grid_width", "economic_calendar"
-            }
+            # Ngữ cảnh Swing Horizon (đồng bộ runtime aiReviewer.js & riskGatekeeper.js)
+            sl_pct = float(t.get("actualSlPct") or t.get("slPct") or 0.0)
+            lev = float(t.get("leverage") or 0.0)
+            is_wide_sl_or_low_lev = (sl_pct >= 3.0) or (0 < lev <= 4.0)
+            is_h1_holding = feats.get("h1_candle_geometry") in ("H1_HOLD_OR_HOVER", "H1_REJECT_PINBAR", None)
+            is_counter_train = feats.get("candle_momentum") in ("MOMENTUM_COUNTER_PUMP_TRAIN", "MOMENTUM_COUNTER_DUMP_TRAIN")
+            is_runaway = (feats.get("pre_entry_bounce") == "BOUNCE_STALE_EXTREME" or
+                          risk_int in ("INTERACTION_STALE_BOUNCE_RUNAWAY", "INTERACTION_PUNCTURE_RUNAWAY"))
+            is_m15_punc_deep = feats.get("m15_candle_geometry") == "M15_PUNCTURED_DEEP"
+            is_m15_storm = feats.get("m15_volatility") == "M15_EXTREME_STORM"
+            has_rej = is_h1_pinbar or is_m15_pinbar
+            is_clean_candle = (not is_runaway and not is_m15_punc_deep and not is_m15_storm and
+                               feats.get("h1_candle_geometry") != "H1_PUNCTURED_DEEP" and not is_counter_train)
 
             for cat, val in feats.items():
-                if cat in DEPRECATED_RUNTIME_CATS or cat in skip_cats: continue
+                if cat in DEPRECATED_RUNTIME_CATS or cat in skip_cats:
+                    continue
                 k = f"{cat}:{val}"
-                mult = 1.0
-                if k in feature_weights:
-                    mult = feature_weights[k]["multiplier"]
+                mult = feature_weights[k]["multiplier"] if k in feature_weights else 1.0
 
-                # Đồng bộ Baseline Anchoring như runtime aiReviewer.js (trạng thái bình thường không dưới 1.00)
+                # Baseline Anchoring (trạng thái bình thường không dưới 1.00)
                 if (val.endswith(("_NORMAL", "_NEUTRAL", "_BALANCED", "_SAFE")) or
                         val in ("H1_HOLD_OR_HOVER", "M15_HOLD_OR_HOVER", "BOUNCE_FRESH", "WALL_CLEAR_PATH")):
                     if mult < 1.00:
                         mult = 1.00
 
-                # Đồng bộ Sanity Guards & Điểm phạt rủi ro định lượng như runtime aiReviewer.js (loại bỏ hoàn toàn hard veto)
-                if cat == "oi_change" and val == "OI_SURGE":
-                    if feats.get("ls_flow") == "LS_DIVERGENCE" or feats.get("trend") == "TREND_CONFLICT":
-                        mult = min(1.00, mult)
+                # Sanity Guards & Swing Horizon (đồng bộ runtime)
                 if cat == "risk_interaction" and val == "INTERACTION_STALE_BOUNCE_RUNAWAY":
                     mult = min(mult, 0.45)
-                if cat == "risk_interaction" and val == "INTERACTION_TREND_FLOW_CONFLICT":
-                    mult = min(mult, 0.70)
-                if cat == "trend" and val == "TREND_CONFLICT":
-                    mult = min(mult, 0.78)
-                if cat == "ls_flow" and val == "LS_DIVERGENCE":
-                    mult = min(mult, 0.82)
-                if feats.get("trend") == "TREND_CONFLICT" and cat == "adx_strength" and val == "ADX_STRONG_TREND":
-                    has_solid_sr = feats.get("price_action") in ["PA_1_LEVEL", "PA_2_LEVELS"]
-                    mult = min(mult, 0.75 if has_solid_sr else 0.40)
-                if cat == "economic_calendar" and val == "CALENDAR_RED_DANGER":
-                    mult = min(mult, 0.10)
                 if cat == "spread_slippage" and val == "SPREAD_WIDE_DANGER":
                     mult = min(mult, 0.20)
                 if cat == "orderbook_wall" and val == "WALL_OPPOSING_BLOCK":
-                    mult = min(mult, 0.35)
+                    mult = max(mult, 0.90) if is_wide_sl_or_low_lev else min(mult, 0.35)
                 if cat == "wick_rejection" and val == "OPPOSING_WICK_TRAP":
                     mult = min(mult, 0.45)
                 if cat == "h1_volatility" and val == "H1_EXTREME_STORM_PUMP_DUMP":
-                    has_rej = feats.get("h1_candle_geometry") == "H1_REJECT_PINBAR" or feats.get("m15_candle_geometry") == "M15_REJECT_PINBAR"
-                    mult = 0.85 if has_rej else 0.60
+                    mult = 0.85 if (has_rej and not is_runaway) else 0.60
                 if cat == "m15_volatility" and val == "M15_EXTREME_STORM":
-                    has_rej = feats.get("h1_candle_geometry") == "H1_REJECT_PINBAR" or feats.get("m15_candle_geometry") == "M15_REJECT_PINBAR"
-                    mult = 0.85 if has_rej else 0.60
+                    mult = 0.85 if (has_rej and not is_runaway) else 0.60
+                if cat == "m15_volatility" and val == "M15_VOLATILE_DANGER":
+                    if is_wide_sl_or_low_lev and is_h1_holding and not is_runaway and not is_counter_train:
+                        mult = max(mult, 0.85)
+                if cat == "realtime_volume" and val == "VOL_BURST_DANGER" and is_wide_sl_or_low_lev and is_clean_candle:
+                    mult = max(mult, 0.92)
+                if cat == "h1_volume_burst" and val == "H1_VOL_BURST_DANGER" and is_wide_sl_or_low_lev and is_clean_candle:
+                    mult = max(mult, 0.95)
+                if is_wide_sl_or_low_lev and is_h1_holding:
+                    if (cat == "puncture_interaction" and val == "INTERACTION_M15_PUNCTURED_DEEP") or (cat == "m15_candle_geometry" and val == "M15_PUNCTURED_DEEP"):
+                        mult = max(mult, 0.80)
+                    elif cat == "m15_candle_geometry" and val == "M15_PUNCTURED_LIGHT":
+                        mult = max(mult, 0.88)
+                    elif cat == "candle_shape" and val in ("CANDLE_MARUBOZU_DUMP", "CANDLE_MARUBOZU_PUMP") and not is_counter_train and feats.get("h1_volatility") != "H1_EXTREME_STORM_PUMP_DUMP":
+                        mult = max(mult, 0.72)
+                is_clean_h1_punc = (is_clean_candle and feats.get("h1_volatility") not in ("H1_EXTREME_STORM_PUMP_DUMP", "H1_VOLATILE_DANGER") and
+                                    feats.get("realtime_volume") != "VOL_BURST_DANGER" and feats.get("h1_volume_burst") != "H1_VOL_BURST_DANGER")
+                if is_wide_sl_or_low_lev and is_clean_h1_punc:
+                    if cat == "h1_candle_geometry" and val == "H1_PUNCTURED_LIGHT":
+                        mult = max(mult, 0.78)
+                    elif cat == "puncture_interaction" and val == "INTERACTION_H1_PUNCTURED_DEEP":
+                        mult = max(mult, 0.65)
 
                 comb_mult *= mult
 
@@ -1855,7 +1981,7 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
             p = max(5.0, min(95.0, p))
 
         raw_rk = t.get("marketCapRank")
-        sym = t.get("symbol", "").replace("USDT", "")
+        sym = (t.get("symbol") or "").replace("USDT", "")
         if raw_rk is None or raw_rk == 999:
             effective_rank = rank_map.get(sym, 999)
         else:
@@ -1864,35 +1990,44 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
             except Exception:
                 effective_rank = rank_map.get(sym, 999)
 
-        p_final = float(p) if p is not None else 50.0
+        # Chuẩn hóa PnL về cùng quy mô ký quỹ $10 (tránh 1 lệnh margin $30 tháng 09 đè bẹp 3 lệnh margin $9 tháng 12)
+        margin_val = float(t.get("margin") or 10.0)
+        if not math.isfinite(margin_val) or margin_val <= 1.0:
+            margin_val = 10.0
+        scale_10 = 10.0 / margin_val
+        norm_win_usd = min(8.0, t.get("missedProfitUSD", 0.0) * scale_10) if t.get("isMissedTP") else 0.0
+        norm_loss_usd = min(5.0, t.get("savedLossUSD", 0.0) * scale_10) if t.get("isSavedSL") else 0.0
+
+        # Option 1 Sample Weight: Real=1.0x vs Shadow=0.20x nhân Exponential Time-Decay (half-life 21 ngày)
+        decay_w = _time_decay_weight(t.get("entryTimestamp"), now_ms, CALIB_TIME_DECAY_HALF_LIFE_DAYS, min_floor=0.03)
+        base_source_w = 1.0 if t.get("isReal") else SHADOW_CALIB_WEIGHT
+        eff_weight = base_source_w * decay_w
+
         recalculated_trades.append({
             "marketCapRank": effective_rank,
-            "winProb": p_final,
+            "winProb": float(p) if p is not None else 50.0,
             "outcome": t.get("outcome"),
+            "isReal": bool(t.get("isReal")),
             "isMissedTP": t.get("isMissedTP", False),
             "isSavedSL": t.get("isSavedSL", False),
-            "missedProfitUSD": t.get("missedProfitUSD", 0) or abs(t.get("pnlUsd", 0)),
-            "savedLossUSD": t.get("savedLossUSD", 0) or abs(t.get("pnlUsd", 0)),
-            "pnlUsd": t.get("pnlUsd", 0),
-            "isPostUpdate": t.get("isPostUpdate", False)
+            "missedProfitUSD": norm_win_usd,
+            "savedLossUSD": norm_loss_usd,
+            "pnlUsd": t.get("pnlUsd", 0.0),
+            "isPostUpdate": t.get("isPostUpdate", False),
+            "effWeight": eff_weight,
         })
 
-    # 4. TỐI ƯU HÓA ĐỘC LẬP THEO CHUẨN ĐỊNH LƯỢNG QUANT (DECOUPLED QUANT RISK-ADJUSTED OPTIMIZATION)
-    # Tách riêng tập mẫu Top 150 và Lowcap để từng phân khúc tự quyết định ngưỡng tối ưu toán học:
-    # - WinRate tối thiểu phải vượt ngưỡng hòa vốn toán học của R:R scalping (>= 50.0%)
-    # - Profit Factor (Gross Win / Gross Loss) >= 1.15
-    # - Ưu tiên tối ưu trên các mẫu Post-Update (có đầy đủ telemetry vi cấu trúc sau cập nhật)
-    top150_trades = [t for t in recalculated_trades if t["marketCapRank"] <= 150]
-    lowcap_trades = [t for t in recalculated_trades if t["marketCapRank"] > 150]
-
+    # 4. TỐI ƯU HÓA NGƯỠNG THEO CHẤT LƯỢNG KỲ VỌNG (OPTION 1: REAL-FIRST + TIME-DECAY 21D + NORMALIZED $10 MARGIN)
     def optimize_segment(segment_name, segment_trades, candidates):
-        # Kiểm tra số lượng mẫu Post-Update thực tế
         post_trades = [t for t in segment_trades if t.get("isPostUpdate")]
-        has_enough_post = len(post_trades) >= 20
+        has_enough_post = sum(t["effWeight"] for t in post_trades if (t["isMissedTP"] or t["isSavedSL"])) >= 25.0
         eval_trades = post_trades if has_enough_post else segment_trades
 
+        total_resolved_w = sum(t["effWeight"] for t in eval_trades if (t["isMissedTP"] or t["isSavedSL"]))
+        min_required_w = max(12.0, total_resolved_w * 0.08)
+
         best_u = -999999.0
-        best_th = candidates[0] if candidates else 48.0
+        best_th = candidates[len(candidates) // 2] if candidates else 45.0
         best_st = {}
 
         for th in candidates:
@@ -1900,113 +2035,136 @@ def calibrate_optimal_thresholds(base_dir, feature_weights=None, prior_odds=1.3,
             n_loss = 0.0
             gross_win = 0.0
             gross_loss = 0.0
+            real_n = 0
 
             for t in eval_trades:
-                p = t["winProb"]
-                if p >= th:
-                    # Trọng số: Nếu chạy trên tập hỗn hợp, dữ liệu post-update có trọng số 2.5x, legacy 0.5x
-                    w = 1.0 if has_enough_post else (2.5 if t.get("isPostUpdate") else 0.5)
+                if t["winProb"] >= th:
+                    w = t["effWeight"]
                     if t["isMissedTP"]:
                         n_win += w
                         gross_win += t["missedProfitUSD"] * w
+                        if t["isReal"]: real_n += 1
                     elif t["isSavedSL"]:
                         n_loss += w
                         loss_v = t["savedLossUSD"] * w
                         if t["marketCapRank"] > 150:
-                            loss_v *= 1.2  # Tail risk penalty cho Lowcap
+                            loss_v *= 1.15  # Tail risk nhẹ cho Lowcap
                         gross_loss += loss_v
+                        if t["isReal"]: real_n += 1
 
             total = n_win + n_loss
-            min_required = max(10, int(len(eval_trades) * 0.03)) if not has_enough_post else 15
-            if total < min_required:
+            if total < min_required_w:
                 continue
 
             wr = (n_win / total) * 100.0
             pf = (gross_win / gross_loss) if gross_loss > 0 else (2.5 if gross_win > 0 else 1.0)
             net_pnl = gross_win - gross_loss
+            ev_per_trade = net_pnl / total
 
-            # 🎯 TIÊU CHUẨN ĐỊNH LƯỢNG ĐỘNG (QUANT DYNAMIC UTILITY):
-            # Điểm hòa vốn toán học chuẩn xác tính theo Payoff Ratio (AvgWin / AvgLoss), KHÔNG dùng PF:
-            # Breakeven WR = 1 / (1 + AvgWin/AvgLoss). VD R:R thực 1.8:1 -> BE WR = 35.7%.
             avg_win = (gross_win / n_win) if n_win > 0 else 0.0
             avg_loss = (gross_loss / n_loss) if n_loss > 0 else 1.0
             payoff_rr = (avg_win / avg_loss) if avg_loss > 0 else 1.5
             be_wr = ((1.0 / (1.0 + max(0.3, payoff_rr))) * 100.0) + 2.0
+
             if wr >= be_wr and pf >= 1.15 and net_pnl > 0:
-                utility = net_pnl * min(pf, 2.5)
+                # Cân bằng chất lượng mỗi lệnh (EV/trade) + độ dày thống kê (sqrt(N)) + Profit Factor (<= 3.0)
+                utility = ev_per_trade * math.sqrt(total) * min(pf, 3.0)
                 if utility > best_u:
                     best_u = utility
                     best_th = th
                     best_st = {
                         "testedSamples": len(eval_trades),
                         "approvedTrades": round(total, 1),
+                        "realApprovedCount": real_n,
                         "expectedWins": round(n_win, 1),
                         "expectedLosses": round(n_loss, 1),
                         "expectedWinRate": round(wr, 1),
                         "profitFactor": round(pf, 2),
+                        "expectedEvPerTradeUsd": round(ev_per_trade, 3),
                         "expectedNetPnlUsd": round(net_pnl, 2),
-                        "evalMode": "POST_UPDATE_ONLY" if has_enough_post else "WEIGHTED_HYBRID"
+                        "evalMode": "REAL_FIRST_TIME_DECAY_21D"
                     }
 
-        # Fallback tự động nếu phân khúc chưa có cấu hình đạt chuẩn: chọn ngưỡng có Net PnL tốt nhất trong dải
+        # Fallback an toàn khi chu kỳ gần đây chưa đạt PF >= 1.15:
+        # Tối ưu trực tiếp theo Profit Factor & EV/lệnh (KHÔNG nhân EV âm với sqrt(N) tránh lỗi ngược dấu!)
+        # và yêu cầu giữ đủ độ dày mẫu >= 20% tập hợp để không thu hẹp quá mức gây tê liệt bot.
         if not best_st:
+            best_fb_key = (-999999.0, -999999.0)
+            fb_min_w = max(12.0, total_resolved_w * 0.20)
             for th in candidates:
-                n_win = 0.0
-                n_loss = 0.0
-                gross_win = 0.0
-                gross_loss = 0.0
+                n_win = n_loss = gross_win = gross_loss = 0.0
+                real_n = 0
                 for t in eval_trades:
                     if t["winProb"] >= th:
-                        w = 1.0 if has_enough_post else (2.5 if t.get("isPostUpdate") else 0.5)
-                        if t["isMissedTP"]: n_win += w; gross_win += t["missedProfitUSD"] * w
-                        elif t["isSavedSL"]: n_loss += w; gross_loss += t["savedLossUSD"] * w
+                        w = t["effWeight"]
+                        if t["isMissedTP"]:
+                            n_win += w; gross_win += t["missedProfitUSD"] * w
+                            if t["isReal"]: real_n += 1
+                        elif t["isSavedSL"]:
+                            n_loss += w; gross_loss += t["savedLossUSD"] * w
+                            if t["isReal"]: real_n += 1
                 total = n_win + n_loss
-                if total >= 10:
+                if total >= fb_min_w:
                     wr = (n_win / total) * 100.0
                     pf = (gross_win / gross_loss) if gross_loss > 0 else 1.0
                     net_pnl = gross_win - gross_loss
-                    avg_win = (gross_win / n_win) if n_win > 0 else 0.0
-                    avg_loss = (gross_loss / n_loss) if n_loss > 0 else 1.0
-                    payoff_rr = (avg_win / avg_loss) if avg_loss > 0 else 1.5
-                    be_wr = (1.0 / (1.0 + max(0.3, payoff_rr))) * 100.0
-                    if net_pnl > best_u and wr >= be_wr:
-                        best_u = net_pnl
+                    ev_per_trade = net_pnl / total
+                    # Ưu tiên PF cao nhất, sau đó EV/lệnh tốt nhất (không thưởng khi giảm mẫu!)
+                    fb_key = (round(pf, 3), round(ev_per_trade, 4))
+                    if fb_key > best_fb_key:
+                        best_fb_key = fb_key
                         best_th = th
                         best_st = {
                             "testedSamples": len(eval_trades),
                             "approvedTrades": round(total, 1),
+                            "realApprovedCount": real_n,
                             "expectedWins": round(n_win, 1),
                             "expectedLosses": round(n_loss, 1),
                             "expectedWinRate": round(wr, 1),
                             "profitFactor": round(pf, 2),
+                            "expectedEvPerTradeUsd": round(ev_per_trade, 3),
                             "expectedNetPnlUsd": round(net_pnl, 2),
-                            "evalMode": "FALLBACK"
+                            "evalMode": "FALLBACK_TIME_DECAY_21D"
                         }
 
         return best_th, best_st
 
-    # Không áp trần/sàn cứng nhân tạo: Mở rộng không gian tìm kiếm từ 40.0% đến 75.0% cho AI tự quyết hoàn toàn
-    candidates_all = [round(x, 1) for x in range(40, 76, 1)]
+    # Neo dải tìm kiếm quanh priorWinProb (chặn trần <= priorWinProb - 1.5% để kèo sạch 100% luôn được duyệt, chống tê liệt bot)
+    prior_pct = prior_win * 100.0
+    min_cand = max(38.0, math.floor(prior_pct - 9.0))
+    max_cand = min(68.0, math.floor((prior_pct - 1.5) * 2.0) / 2.0)
+    if max_cand < min_cand:
+        max_cand = min_cand
+    candidates_all = []
+    cur_c = min_cand
+    while cur_c <= max_cand + 1e-9:
+        candidates_all.append(round(cur_c, 1))
+        cur_c += 0.5
     best_th_uniform, uniform_stats = optimize_segment("Uniform", recalculated_trades, candidates_all)
 
     combined_wins = uniform_stats.get("expectedWins", 0)
     combined_losses = uniform_stats.get("expectedLosses", 0)
-    combined_total = combined_wins + combined_losses
-    combined_wr = round((combined_wins / combined_total * 100.0), 1) if combined_total > 0 else 0.0
-    combined_pnl = round(uniform_stats.get("expectedNetPnlUsd", 0.0), 2)
+    combined_total = uniform_stats.get("approvedTrades", round(combined_wins + combined_losses, 1))
+    combined_wr = uniform_stats.get("expectedWinRate", 0.0)
+    combined_pnl = uniform_stats.get("expectedNetPnlUsd", 0.0)
 
     best_stats = {
-        "testedSamples": len(recalculated_trades),
+        "testedSamples": uniform_stats.get("testedSamples", len(recalculated_trades)),
         "approvedTrades": combined_total,
+        "realApprovedCount": uniform_stats.get("realApprovedCount", 0),
         "expectedWins": combined_wins,
         "expectedLosses": combined_losses,
         "expectedWinRate": combined_wr,
-        "expectedNetPnlUsd": combined_pnl
+        "profitFactor": uniform_stats.get("profitFactor", 0.0),
+        "expectedEvPerTradeUsd": uniform_stats.get("expectedEvPerTradeUsd", 0.0),
+        "expectedNetPnlUsd": combined_pnl,
+        "evalMode": uniform_stats.get("evalMode", "REAL_FIRST_TIME_DECAY_21D"),
+        "skippedUnfilled": skipped_real_unfilled,
+        "skippedOutliers": skipped_real_outlier,
     }
 
-    print(f"\n🧠 [AI Auto-Calibration] Đã tự động hiệu chuẩn ngưỡng duyệt tối ưu thực nghiệm thống nhất (Mọi coin bình đẳng):")
-    print(f"   • Ngưỡng AI tự quyết: {best_th_uniform}% (Mẫu N={uniform_stats.get('approvedTrades', 0)} | WR: {uniform_stats.get('expectedWinRate', 0)}% | PF: {uniform_stats.get('profitFactor', 0)} | PnL: +${uniform_stats.get('expectedNetPnlUsd', 0)} USD)")
-    print(f"   • Thống kê kỳ vọng tổng: {combined_wins}W / {combined_losses}L (WinRate: {combined_wr}%, Lãi ròng: +${combined_pnl} USD)")
+    print(f"\n🧠 [AI Auto-Calibration — Option 1] Đã tự động hiệu chuẩn ngưỡng tối ưu (Real 1.0x / Shadow {SHADOW_CALIB_WEIGHT}x | Decay {CALIB_TIME_DECAY_HALF_LIFE_DAYS:.0f}d | Đã lọc {skipped_real_unfilled} chưa khớp & {skipped_real_outlier} outlier):")
+    print(f"   • Ngưỡng AI tự quyết: {best_th_uniform}% (Mẫu quy đổi N={combined_total} [Real={best_stats['realApprovedCount']}] | WR: {combined_wr}% | PF: {best_stats['profitFactor']} | EV/lệnh: ${best_stats['expectedEvPerTradeUsd']} | PnL quy đổi: +${combined_pnl} USD)")
 
     return {
         "uniform": best_th_uniform,
