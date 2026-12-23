@@ -25,10 +25,10 @@
 
 const { log } = require('./logger');
 
-const BIG_WAVE_2H_PCT        = parseFloat(process.env.BTC_BIG_WAVE_2H_PCT || '1.8');
+const BIG_WAVE_2H_PCT        = parseFloat(process.env.BTC_BIG_WAVE_2H_PCT || '2.5');
 const BIG_WAVE_VOL_MULT      = parseFloat(process.env.BTC_BIG_WAVE_VOL_MULT || '1.6');
 const BIG_WAVE_WINDOW_MS     = parseInt(process.env.BTC_BIG_WAVE_WINDOW_MIN || '120', 10) * 60_000;
-const REVERSAL_BOUNCE_PCT    = parseFloat(process.env.BTC_REVERSAL_BOUNCE_PCT || '0.75');
+const REVERSAL_BOUNCE_PCT    = parseFloat(process.env.BTC_REVERSAL_BOUNCE_PCT || '1.0');
 const REVERSAL_WICK_RATIO    = parseFloat(process.env.BTC_REVERSAL_WICK_RATIO || '0.45');
 const REVERSAL_VOL_MULT      = parseFloat(process.env.BTC_REVERSAL_VOL_MULT || '1.5');
 const BREADTH_MIN_COINS      = parseInt(process.env.WAVE_BREADTH_MIN_COINS || '3', 10);
@@ -39,6 +39,56 @@ const WHIPSAW_LOCK_MS        = parseInt(process.env.BTC_WHIPSAW_LOCK_MIN || '30'
 const WHIPSAW_MAX_LOCK_MS    = parseInt(process.env.BTC_WHIPSAW_MAX_LOCK_MIN || '45', 10) * 60_000;
 const WHIPSAW_EXEMPT_SYMBOLS = new Set(['PAXG', 'XAU', 'XAG']);
 const MIN_NOTIONAL_SAFE_USDT = 5.5;
+
+function _clampWave(val, min, max) {
+  return Math.min(Math.max(val, min), max);
+}
+
+/**
+ * Tính ATR14 (%) trên nến M15 BTC đã đóng (btcM15Candles.slice(0, -1)) để co giãn ngưỡng Sóng Lớn 2H & Reversal Bounce.
+ */
+function computeWaveAtr15Pct(btcM15Candles) {
+  if (!Array.isArray(btcM15Candles) || btcM15Candles.length < 16) return null;
+  // Loại trừ nến đang chạy và (nếu đủ >= 17 nến) cả nến vừa đóng cuối cùng để cú bão đột ngột không tự thổi phồng ATR nền của chính nó
+  const closed = btcM15Candles.length >= 17 ? btcM15Candles.slice(0, -2) : btcM15Candles.slice(0, -1);
+  if (closed.length < 15) return null;
+  const trs = [];
+  for (let i = 1; i < closed.length; i++) {
+    const h = Number(closed[i].high ?? closed[i].h ?? 0);
+    const l = Number(closed[i].low ?? closed[i].l ?? 0);
+    const pc = Number(closed[i - 1].close ?? closed[i - 1].c ?? 0);
+    if (h > 0 && l > 0 && pc > 0) {
+      trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+    }
+  }
+  if (trs.length < 14) return null;
+  let atr = trs.slice(0, 14).reduce((s, v) => s + v, 0) / 14;
+  for (let i = 14; i < trs.length; i++) {
+    atr = (atr * 13 + trs[i]) / 14;
+  }
+  const refClose = Number(closed[closed.length - 1].close ?? closed[closed.length - 1].c ?? 0);
+  if (!(refClose > 0) || !(atr > 0)) return null;
+  return parseFloat(((atr / refClose) * 100).toFixed(4));
+}
+
+function getAdaptiveWaveThresholds(atr15Pct = null) {
+  const atr = Number(atr15Pct);
+  if (!Number.isFinite(atr) || atr <= 0) {
+    return {
+      adaptive: false,
+      atr15Pct: null,
+      bigWave2hPct: BIG_WAVE_2H_PCT,
+      reversalBouncePct: REVERSAL_BOUNCE_PCT,
+    };
+  }
+  const r2 = (v) => parseFloat(v.toFixed(2));
+  return {
+    adaptive: true,
+    atr15Pct: parseFloat(atr.toFixed(4)),
+    bigWave2hPct:      r2(_clampWave(5.8 * atr, BIG_WAVE_2H_PCT, 4.20)),
+    reversalBouncePct: r2(_clampWave(2.2 * atr, REVERSAL_BOUNCE_PCT, 1.80)),
+  };
+}
 
 function getWaveReversalMode() {
   const m = String(process.env.WAVE_REVERSAL_MODE || 'harvest').trim().toLowerCase();
@@ -315,11 +365,12 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
 
   const swingPct = ((highVal - lowVal) / highVal) * 100;
   const rallyPct = ((highVal - lowVal) / lowVal) * 100;
+  const waveTh = getAdaptiveWaveThresholds(computeWaveAtr15Pct(btcM15Candles));
 
-  // Chỉ ghi nhận BIG WAVE khi biên độ >= BIG_WAVE_2H_PCT (1.8%) VÀ có volume bùng nổ >= BIG_WAVE_VOL_MULT (1.6x)
+  // Chỉ ghi nhận BIG WAVE khi biên độ >= waveTh.bigWave2hPct (thích ứng ATR15, tối thiểu 2.5%) VÀ có volume bùng nổ >= BIG_WAVE_VOL_MULT (1.6x)
   if (peakVolRatio >= BIG_WAVE_VOL_MULT) {
     // Đỉnh xuất hiện trước Đáy → Sóng giảm lớn (BIG_DUMP)
-    if (highIdx < lowIdx && swingPct >= BIG_WAVE_2H_PCT) {
+    if (highIdx < lowIdx && swingPct >= waveTh.bigWave2hPct) {
       const prev = _bigWaves.BIG_DUMP;
       const isNew = !prev;
       _bigWaves.BIG_DUMP = {
@@ -331,7 +382,7 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
         volRatio: parseFloat(peakVolRatio.toFixed(2)),
         source: prev?.source || 'BTC_M15_IMPULSE_2H',
         reason: `BTC giảm mạnh -${swingPct.toFixed(2)}% trong 2h (Vol ${peakVolRatio.toFixed(1)}x MA20: $${highVal.toFixed(0)} → $${lowVal.toFixed(0)})`,
-        severity: swingPct >= 2.5 ? 'SEVERE' : 'MODERATE',
+        severity: swingPct >= Math.max(3.2, waveTh.bigWave2hPct * 1.25) ? 'SEVERE' : 'MODERATE',
         extremePrice: lowVal,
         counterFlashAt: prev?.counterFlashAt || null,
         counterFlashReason: prev?.counterFlashReason || null,
@@ -344,7 +395,7 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
       }
     }
     // Đáy xuất hiện trước Đỉnh → Sóng tăng lớn (BIG_PUMP)
-    if (lowIdx < highIdx && rallyPct >= BIG_WAVE_2H_PCT) {
+    if (lowIdx < highIdx && rallyPct >= waveTh.bigWave2hPct) {
       const prev = _bigWaves.BIG_PUMP;
       const isNew = !prev;
       _bigWaves.BIG_PUMP = {
@@ -356,7 +407,7 @@ function updateBigWaveFromBtcKlines(btcM15Candles, nowMs = Date.now()) {
         volRatio: parseFloat(peakVolRatio.toFixed(2)),
         source: prev?.source || 'BTC_M15_IMPULSE_2H',
         reason: `BTC tăng mạnh +${rallyPct.toFixed(2)}% trong 2h (Vol ${peakVolRatio.toFixed(1)}x MA20: $${lowVal.toFixed(0)} → $${highVal.toFixed(0)})`,
-        severity: rallyPct >= 2.5 ? 'SEVERE' : 'MODERATE',
+        severity: rallyPct >= Math.max(3.2, waveTh.bigWave2hPct * 1.25) ? 'SEVERE' : 'MODERATE',
         extremePrice: highVal,
         counterFlashAt: prev?.counterFlashAt || null,
         counterFlashReason: prev?.counterFlashReason || null,
@@ -505,6 +556,8 @@ function detectBtcM15Reversal(btcM15Candles, waveType, opts = {}) {
   const liveBodyPct = liveOpen > 0 ? ((curPrice - liveOpen) / liveOpen) * 100 : 0;
 
   const recent2h = btcM15Candles.slice(-9);
+  const waveTh = getAdaptiveWaveThresholds(computeWaveAtr15Pct(btcM15Candles));
+  const effBouncePct = waveTh.reversalBouncePct;
 
   if (waveType === 'BIG_DUMP') {
     // Chặn đảo chiều tăng giả khi nến M15 đang chạy thực tế ĐANG RƠI mạnh hoặc đục thủng đáy nến đóng cửa
@@ -517,8 +570,8 @@ function detectBtcM15Reversal(btcM15Candles, waveType, opts = {}) {
       ? ((curPrice - localLow) / localLow) * 100
       : 0;
 
-    if (bounceFromLowPct < REVERSAL_BOUNCE_PCT) {
-      return { confirmed: false, reason: `BOUNCE_TOO_SMALL (${bounceFromLowPct.toFixed(2)}% < ${REVERSAL_BOUNCE_PCT}%)`, bounceFromLowPct };
+    if (bounceFromLowPct < effBouncePct) {
+      return { confirmed: false, reason: `BOUNCE_TOO_SMALL (${bounceFromLowPct.toFixed(2)}% < ${effBouncePct}%)`, bounceFromLowPct };
     }
     if (bestVolRatio < REVERSAL_VOL_MULT) {
       return { confirmed: false, reason: `VOL_TOO_LOW (${bestVolRatio.toFixed(2)}x < ${REVERSAL_VOL_MULT}x)`, bounceFromLowPct, volRatio: bestVolRatio };
@@ -559,8 +612,8 @@ function detectBtcM15Reversal(btcM15Candles, waveType, opts = {}) {
       ? ((localHigh - curPrice) / localHigh) * 100
       : 0;
 
-    if (pullbackFromHighPct < REVERSAL_BOUNCE_PCT) {
-      return { confirmed: false, reason: `PULLBACK_TOO_SMALL (${pullbackFromHighPct.toFixed(2)}% < ${REVERSAL_BOUNCE_PCT}%)`, pullbackFromHighPct };
+    if (pullbackFromHighPct < effBouncePct) {
+      return { confirmed: false, reason: `PULLBACK_TOO_SMALL (${pullbackFromHighPct.toFixed(2)}% < ${effBouncePct}%)`, pullbackFromHighPct };
     }
     if (bestVolRatio < REVERSAL_VOL_MULT) {
       return { confirmed: false, reason: `VOL_TOO_LOW (${bestVolRatio.toFixed(2)}x < ${REVERSAL_VOL_MULT}x)`, pullbackFromHighPct, volRatio: bestVolRatio };
@@ -877,6 +930,8 @@ module.exports = {
   markWaveReversalTriggered,
   getWaveHarvestStatus,
   resetWaveState,
+  computeWaveAtr15Pct,
+  getAdaptiveWaveThresholds,
   BIG_WAVE_2H_PCT,
   BIG_WAVE_VOL_MULT,
   BIG_WAVE_WINDOW_MS,

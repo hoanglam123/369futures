@@ -2147,8 +2147,8 @@ async function run() {
     const t1349 = Date.UTC(2026, 11, 4, 6, 49, 41);
 
     const klinesAt1349 = [
-      ...Array.from({ length: 14 }, (_, i) => ({ openTime: t1330 - (14 - i) * 900_000, open: 51500, high: 51650, low: 51357, close: 51550, volume: 3500 })),
-      { openTime: t1330, open: 51870.1, high: 52662.8, low: 51870.1, close: 52515.0, volume: 7312 }, // Nến xanh CŨ 13:30 (đóng lúc 13:45 < 13:49:41!)
+      ...Array.from({ length: 14 }, (_, i) => ({ openTime: t1330 - (14 - i) * 900_000, open: 51500, high: 51580, low: 51420, close: 51520, volume: 3500 })),
+      { openTime: t1330, open: 51870.1, high: 52800.0, low: 51870.1, close: 52515.0, volume: 7312 }, // Nến xanh CŨ 13:30 (đóng lúc 13:45 < 13:49:41!, +2.68% 2h)
       { openTime: t1345, open: 52515.0, high: 52532.0, low: 51650.0, close: 51655.9, volume: 9500 }, // Nến đang chạy 13:45 xả đỏ -1.64%!
     ];
 
@@ -2231,8 +2231,8 @@ async function run() {
     const t1349 = Date.UTC(2026, 11, 4, 6, 49, 41);
 
     const klinesPump = [
-      ...Array.from({ length: 14 }, (_, i) => ({ openTime: t1330 - (14 - i) * 900_000, open: 51500, high: 51650, low: 51357, close: 51550, volume: 3500 })),
-      { openTime: t1330, open: 51870.1, high: 52662.8, low: 51870.1, close: 52515.0, volume: 7312 },
+      ...Array.from({ length: 14 }, (_, i) => ({ openTime: t1330 - (14 - i) * 900_000, open: 51500, high: 51580, low: 51420, close: 51520, volume: 3500 })),
+      { openTime: t1330, open: 51870.1, high: 52800.0, low: 51870.1, close: 52515.0, volume: 7312 },
       { openTime: t1345, open: 52515.0, high: 52532.0, low: 52400.0, close: 52450.0, volume: 1200 },
     ];
 
@@ -2269,8 +2269,10 @@ async function run() {
         { id: 'w_l1', symbol: 'WLONG', direction: 'LONG', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 1.10, slPrice: 0.95, leverage: 4, binanceQty: 50, binanceEntryOrderId: 'el1', binanceSlOrderId: 'sl1', binanceTpOrderId: 'tpl1' },
         // Thắng 37% TP (>= 35%, < 45%) chiều SHORT → chốt 50% + khóa SL >= +20% TP
         { id: 'w_s1', symbol: 'WSHORT', direction: 'SHORT', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 0.90, slPrice: 1.05, leverage: 4, binanceQty: 50, binanceEntryOrderId: 'es1', binanceSlOrderId: 'ss1', binanceTpOrderId: 'tps1' },
-        // Lãi vừa 22% TP chiều LONG → kéo BE ngay
+        // Lãi vừa 28% TP (>= 25% TP) chiều LONG → kéo BE ngay
         { id: 'w_m1', symbol: 'MLONG', direction: 'LONG', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 1.10, slPrice: 0.95, leverage: 3, binanceQty: 30, binanceEntryOrderId: 'em1', binanceSlOrderId: 'sm1', binanceTpOrderId: 'tpm1' },
+        // Lãi nhẹ 18% TP (< 25% TP) chiều LONG → PHẢI GIỮ SL GỐC (không bóp nghẹt BE sớm!)
+        { id: 'w_m2', symbol: 'SLIGHT', direction: 'LONG', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 1.10, slPrice: 0.95, leverage: 3, binanceQty: 30, binanceEntryOrderId: 'em2', binanceSlOrderId: 'sm2', binanceTpOrderId: 'tpm2' },
         // Đang lỗ -1.9% gãy M15 chiều LONG (như 1000CAT/CHZ) → PHẢI GIỮ NGUYÊN (KHÔNG CẮT SỚM!)
         { id: 'w_ll', symbol: 'CATLOSE', direction: 'LONG', status: 'active', entryFilled: true, entryPrice: 1.00, targetPrice: 1.10, slPrice: 0.95, leverage: 3, binanceQty: 30, binanceEntryOrderId: 'ell', binanceSlOrderId: 'sll', binanceTpOrderId: 'tpll' },
         // Đang lỗ -1.9% gãy M15 chiều SHORT (như JTO) → PHẢI GIỮ NGUYÊN (KHÔNG CẮT SỚM!)
@@ -2280,7 +2282,7 @@ async function run() {
         { id: 'w_ps', symbol: 'PSHORT', direction: 'SHORT', status: 'active', entryFilled: false, entryPrice: 1.00, targetPrice: 0.90, slPrice: 1.05, binanceEntryOrderId: 'eps' },
         { id: 'w_pg', symbol: 'PAXG', direction: 'LONG', status: 'active', entryFilled: false, entryPrice: 3000, targetPrice: 3150, slPrice: 2900, binanceEntryOrderId: 'epg' },
       ];
-      const newPrices = { WLONG: 1.038, WSHORT: 0.963, MLONG: 1.022, CATLOSE: 0.981, JTOLOSE: 1.019, PLONG: 1.01, PSHORT: 0.99, PAXG: 3010 };
+      const newPrices = { WLONG: 1.038, WSHORT: 0.963, MLONG: 1.028, SLIGHT: 1.018, CATLOSE: 0.981, JTOLOSE: 1.019, PLONG: 1.01, PSHORT: 0.99, PAXG: 3010 };
 
       const evalWhipNew = waveNew.evaluateWaveReversal({ activeTrades: newPortfolio, priceMap: newPrices, nowMs: t1349 });
       assert.strictEqual(evalWhipNew.triggered, true);
@@ -2325,14 +2327,15 @@ async function run() {
       assert.strictEqual(newPartials.length, 2, `Cả WLONG (38% TP) & WSHORT (37% TP) phải được chốt 50%, thực tế=${JSON.stringify(newPartials)}`);
       assert.ok(newPortfolio[0].slPrice >= 1.020, `WLONG phải khóa SL >= 1.020 (+20% TP), thực tế=${newPortfolio[0].slPrice}`);
       assert.ok(newPortfolio[1].slPrice <= 0.980, `WSHORT phải khóa SL <= 0.980 (+20% TP), thực tế=${newPortfolio[1].slPrice}`);
-      assert.strictEqual(newPortfolio[2].slMovedToBreakeven, true, 'MLONG (22% TP) phải kéo về Breakeven');
+      assert.strictEqual(newPortfolio[2].slMovedToBreakeven, true, 'MLONG (28% TP >= 25%) phải kéo về Breakeven');
+      assert.ok(!newPortfolio[3].slMovedToBreakeven, 'SLIGHT (18% TP < 25%) tuyệt đối không được kéo BE sớm');
       assert.strictEqual(execNew.cutWeak.length, 0, 'WHIPSAW_STORM TUYỆT ĐỐI KHÔNG cắt sớm lệnh đang âm!');
       assert.strictEqual(newFullCloses.length, 0, 'Không được đóng Market cắt lỗ lệnh nào trong WHIPSAW_STORM');
-      assert.strictEqual(newPortfolio[3].status, 'active', 'CATLOSE (-1.9% gãy M15) vẫn phải giữ nguyên Hard SL');
-      assert.strictEqual(newPortfolio[4].status, 'active', 'JTOLOSE (-1.9% gãy M15) vẫn phải giữ nguyên Hard SL');
-      assert.strictEqual(newPortfolio[5].status, 'canceled', 'Pending LIMIT LONG phải bị hủy');
-      assert.strictEqual(newPortfolio[6].status, 'canceled', 'Pending LIMIT SHORT phải bị hủy');
-      assert.strictEqual(newPortfolio[7].status, 'active', 'Pending LIMIT PAXG miễn trừ phải được giữ nguyên');
+      assert.strictEqual(newPortfolio[4].status, 'active', 'CATLOSE (-1.9% gãy M15) vẫn phải giữ nguyên Hard SL');
+      assert.strictEqual(newPortfolio[5].status, 'active', 'JTOLOSE (-1.9% gãy M15) vẫn phải giữ nguyên Hard SL');
+      assert.strictEqual(newPortfolio[6].status, 'canceled', 'Pending LIMIT LONG phải bị hủy');
+      assert.strictEqual(newPortfolio[7].status, 'canceled', 'Pending LIMIT SHORT phải bị hủy');
+      assert.strictEqual(newPortfolio[8].status, 'active', 'Pending LIMIT PAXG miễn trừ phải được giữ nguyên');
 
       // Single-shot trong cơn bão: gọi lại sau 2p KHÔNG được chạy lại hay lọt xuống cắt 1 chiều!
       const evalAgainStorm = waveNew.evaluateWaveReversal({ activeTrades: newPortfolio, priceMap: newPrices, nowMs: t1349 + 2 * 60_000 });
@@ -2343,7 +2346,8 @@ async function run() {
       const h4Positions = [
         { symbol: 'WLONG',   direction: 'LONG',  isFilled: true, qty: 50, entryPrice: 1.00, markPrice: 1.038 },
         { symbol: 'WSHORT',  direction: 'SHORT', isFilled: true, qty: 50, entryPrice: 1.00, markPrice: 0.963 },
-        { symbol: 'MSHORT',  direction: 'SHORT', isFilled: true, qty: 30, entryPrice: 1.00, markPrice: 0.978 },
+        { symbol: 'MSHORT',  direction: 'SHORT', isFilled: true, qty: 30, entryPrice: 1.00, markPrice: 0.972 },
+        { symbol: 'SLIGHT',  direction: 'SHORT', isFilled: true, qty: 30, entryPrice: 1.00, markPrice: 0.982 },
         { symbol: 'CATLOSE', direction: 'LONG',  isFilled: true, qty: 30, entryPrice: 1.00, markPrice: 0.981 },
         { symbol: 'JTOLOSE', direction: 'SHORT', isFilled: true, qty: 30, entryPrice: 1.00, markPrice: 1.019 },
         { symbol: 'PAXG',    direction: 'LONG',  isFilled: true, qty: 1,  entryPrice: 3000, markPrice: 3080  },
@@ -2352,6 +2356,7 @@ async function run() {
         WLONG:   { symbol: 'WLONG',   side: 'BUY',  entryPrice: 1.00, tierTpPrice: 1.10, tierSlPrice: 0.95, qty: 50 },
         WSHORT:  { symbol: 'WSHORT',  side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 50 },
         MSHORT:  { symbol: 'MSHORT',  side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 30 },
+        SLIGHT:  { symbol: 'SLIGHT',  side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 30 },
         CATLOSE: { symbol: 'CATLOSE', side: 'BUY',  entryPrice: 1.00, tierTpPrice: 1.10, tierSlPrice: 0.95, qty: 30 },
         JTOLOSE: { symbol: 'JTOLOSE', side: 'SELL', entryPrice: 1.00, tierTpPrice: 0.90, tierSlPrice: 1.05, qty: 30 },
         PAXG:    { symbol: 'PAXG',    side: 'BUY',  entryPrice: 3000, tierTpPrice: 3200, tierSlPrice: 2900, qty: 1  },
@@ -2395,7 +2400,8 @@ async function run() {
       assert.strictEqual(h4Lim.length, 2, 'bot-h4 phải đặt lại TP cho cả WLONG & WSHORT');
       assert.ok(h4Meta.WLONG.fractalSlPrice >= 1.020, `bot-h4 WLONG phải khóa SL >= 1.020, thực tế=${h4Meta.WLONG.fractalSlPrice}`);
       assert.ok(h4Meta.WSHORT.fractalSlPrice <= 0.980, `bot-h4 WSHORT phải khóa SL <= 0.980, thực tế=${h4Meta.WSHORT.fractalSlPrice}`);
-      assert.strictEqual(h4Meta.MSHORT.isBreakeven, true, 'bot-h4 MSHORT (22% TP) phải về Breakeven');
+      assert.strictEqual(h4Meta.MSHORT.isBreakeven, true, 'bot-h4 MSHORT (28% TP >= 25%) phải về Breakeven');
+      assert.ok(!h4Meta.SLIGHT.isBreakeven, 'bot-h4 SLIGHT (18% TP < 25%) không được kéo BE sớm');
       assert.strictEqual(execH4.cutWeak.length, 0, 'bot-h4 WHIPSAW_STORM TUYỆT ĐỐI KHÔNG cắt sớm lệnh âm');
       assert.strictEqual(h4FullClose.length, 0, 'bot-h4 không được đóng Market lệnh thua trong WHIPSAW_STORM');
       assert.ok(h4Cancels.includes('PLONG:lim_pl') && h4Cancels.includes('PSHORT:lim_ps'), 'bot-h4 phải hủy Pending LIMIT cả 2 chiều');
@@ -2471,14 +2477,14 @@ async function run() {
         const t0800 = Date.UTC(2026, 11, 6, 1, 0, 0);
         const t0816 = Date.UTC(2026, 11, 6, 1, 16, 0);
         const dump0745 = [
-          ...Array.from({ length: 14 }, (_, i) => ({ openTime: t0745 - (16 - i) * 900_000, open: 43400, high: 43459, low: 43200, close: 43300, volume: 3000 })),
-          { openTime: t0745 - 2 * 900_000, open: 43300, high: 43350, low: 42600, close: 42700, volume: 6000 },
-          { openTime: t0745 - 1 * 900_000, open: 42700, high: 42750, low: 42519, close: 42600, volume: 5500 },
+          ...Array.from({ length: 15 }, (_, i) => ({ openTime: t0745 - (17 - i) * 900_000, open: 43400, high: 43459, low: 43320, close: 43380, volume: 3000 })),
+          { openTime: t0745 - 2 * 900_000, open: 43380, high: 43400, low: 42300, close: 42400, volume: 6000 },
+          { openTime: t0745 - 1 * 900_000, open: 42400, high: 42450, low: 42150, close: 42250, volume: 5500 },
         ];
         const pump0800 = [
-          ...Array.from({ length: 14 }, (_, i) => ({ openTime: t0800 - (16 - i) * 900_000, open: 42600, high: 42700, low: 42519, close: 42650, volume: 3000 })),
-          { openTime: t0800 - 2 * 900_000, open: 42650, high: 43393, low: 42620, close: 43350, volume: 6200 },
-          { openTime: t0800 - 1 * 900_000, open: 43350, high: 43450, low: 43200, close: 43380, volume: 4000 },
+          ...Array.from({ length: 15 }, (_, i) => ({ openTime: t0800 - (17 - i) * 900_000, open: 42250, high: 42330, low: 42150, close: 42280, volume: 3000 })),
+          { openTime: t0800 - 2 * 900_000, open: 42280, high: 43420, low: 42250, close: 43380, volume: 6200 },
+          { openTime: t0800 - 1 * 900_000, open: 43380, high: 43500, low: 43250, close: 43420, volume: 4000 },
         ];
         const calm0816 = [
           ...Array.from({ length: 18 }, (_, i) => ({ openTime: t0816 - (21 - i) * 900_000, open: 43300, high: 43450, low: 43150, close: 43300, volume: 3500 })),
@@ -3990,57 +3996,71 @@ async function run() {
     assert.strictEqual(legNew.severe, legH4.severe);
     assert.strictEqual(legNew.m15VolUsdAbs, legH4.m15VolUsdAbs);
 
-    // Chế độ $80k êm (ATR15 = 0.25%) -> siết ngưỡng nhạy hơn; $45k-$47k bão (ATR15 = 0.55%) -> nới ngưỡng chống nhiễu
+    // Chế độ $80k êm (ATR15 = 0.25%) -> chạm sàn an toàn; $45k-$47k bão (ATR15 = 0.55%) -> nới ngưỡng chống nhiễu
     const calm80k = flashNew.getAdaptiveBtcFlashThresholds(0.25);
     const calm80kH4 = autoTradeH4.getAdaptiveBtcFlashThresholds(0.25);
-    assert.strictEqual(calm80k.ws60s, 0.85);
-    assert.strictEqual(calm80k.m15Body, 0.90);
-    assert.strictEqual(calm80k.severe, 1.70);
+    assert.strictEqual(calm80k.ws60s, 1.25);
+    assert.strictEqual(calm80k.ws180s, 1.85);
+    assert.strictEqual(calm80k.m15Body, 1.80);
+    assert.strictEqual(calm80k.severe, 2.50);
     assert.strictEqual(calm80kH4.ws60s, calm80k.ws60s);
     assert.strictEqual(calm80kH4.m15Body, calm80k.m15Body);
 
     const storm47k = flashNew.getAdaptiveBtcFlashThresholds(0.55);
     const storm47kH4 = autoTradeH4.getAdaptiveBtcFlashThresholds(0.55);
-    assert.strictEqual(storm47k.ws60s, 1.38);
-    assert.strictEqual(storm47k.ws180s, 1.98);
-    assert.strictEqual(storm47k.m15Body, 1.76);
-    assert.strictEqual(storm47k.severe, 2.64);
+    assert.strictEqual(storm47k.ws60s, 1.76);
+    assert.strictEqual(storm47k.ws180s, 2.53);
+    assert.strictEqual(storm47k.m15Body, 2.48);
+    assert.strictEqual(storm47k.severe, 3.30);
     assert.strictEqual(storm47kH4.ws60s, storm47k.ws60s);
     assert.strictEqual(storm47kH4.m15Body, storm47k.m15Body);
     assert.strictEqual(storm47kH4.severe, storm47k.severe);
 
-    // 2. bot-new M15 Macro Flash + ATR14 thích ứng tự động
+    // 1b. Ngưỡng Big-BTC-Wave 2H & Reversal Bounce thích ứng đồng bộ giữa bot-h4 và bot-new
+    const waveNew = require('../src/services/btcWaveHarvest');
+    const waveH4 = require('../../src/trader/btcWaveHarvest');
+    const w45kNew = waveNew.getAdaptiveWaveThresholds(0.45);
+    const w45kH4 = waveH4.getAdaptiveWaveThresholds(0.45);
+    assert.strictEqual(w45kNew.bigWave2hPct, 2.61);
+    assert.strictEqual(w45kNew.reversalBouncePct, 1.00);
+    assert.strictEqual(w45kH4.bigWave2hPct, w45kNew.bigWave2hPct);
+    assert.strictEqual(w45kH4.reversalBouncePct, w45kNew.reversalBouncePct);
+
+    // 2. bot-new M15 Macro Flash + ATR14 thích ứng (Case thật 22/12 -1.41%/-1.78% KHÔNG báo giả, Case 23/12 +2.56% BẮT CHUẨN)
     flashNew.resetFlashGuard();
+    waveNew.resetWaveState();
     try {
       const tNow = Date.now();
       const M15 = 15 * 60_000;
-      // Tạo 22 nến M15 BTC vùng $47k có ATR15 ~ 0.55% (biên độ mỗi nến ~ $258) -> ngưỡng thích ứng ws60s=1.38%, m15Body=1.76%
-      const base47k = Array.from({ length: 22 }, (_, i) => ({
+      // Case 22/12: 22 nến M15 vùng $45k-$46k có ATR15 ~ 0.42% -> ws180s=1.93%, m15Body=1.89%, bigWave2hPct=2.50%
+      const base45k = Array.from({ length: 22 }, (_, i) => ({
         openTime: tNow - (23 - i) * M15,
-        open: 47000,
-        high: 47129,
-        low: 46871,
-        close: 47010,
+        open: 45500,
+        high: 45595,
+        low: 45405,
+        close: 45510,
         volume: 2500,
       }));
-      // Nến đang chạy giảm -1.10% (nhỏ hơn ngưỡng 1.76% ở chế độ bão $47k) -> KHÔNG được báo động giả!
-      const mildBar = { openTime: tNow - 60_000, open: 47010, high: 47050, low: 46450, close: 46493, volume: 7000 };
-      const resMild = flashNew.updateBtcM15Candles([...base47k, mildBar], tNow);
-      assert.strictEqual(resMild.triggered, false, 'Giảm -1.10% ở vùng biến động cao ATR15~0.55% không được kích hoạt M15 Flash');
-      assert.ok(resMild.atr15Pct > 0.50 && resMild.atr15Pct < 0.60, `ATR15 tính được phải ~0.55%, thực tế=${resMild.atr15Pct}`);
+      // Nến M15 giảm -1.41% ($329M) & nhịp 2h -1.78% -> TUYỆT ĐỐI KHÔNG kích hoạt M15 Flash hay BigWave 2H!
+      const dec22DipBar = { openTime: tNow - 60_000, open: 45627, high: 45627, low: 44815, close: 44984, volume: 7300 };
+      const resDec22 = flashNew.updateBtcM15Candles([...base45k, dec22DipBar], tNow);
+      assert.strictEqual(resDec22.triggered, false, 'Case 22/12 giảm -1.41%/-1.78% tại ATR15~0.42% không được kích hoạt M15 Flash');
+      waveNew.updateBigWaveFromBtcKlines([...base45k, dec22DipBar], tNow);
+      assert.strictEqual(waveNew.isBigBtcWaveActive('BIG_DUMP', tNow), false, 'Case 22/12 nhịp rũ -1.78% trong 2h không được kích hoạt BIG_DUMP gây kéo BE sớm');
 
-      // Nến M15 xả mạnh thật (-1.95% thân, Vol USD $540M >= $500M) -> PHẢI kích hoạt FLASH_DUMP (Nến M15)
-      const dumpBar = { openTime: tNow - 30_000, open: 47010, high: 47020, low: 46050, close: 46093, volume: 11720 };
-      const resDump = flashNew.updateBtcM15Candles([...base47k, dumpBar], tNow + 1000);
-      assert.strictEqual(resDump.triggered, true, 'Nến M15 thân -1.95% kèm Vol $540M phải kích hoạt FLASH_DUMP');
-      assert.strictEqual(resDump.direction, 'FLASH_DUMP');
-      assert.strictEqual(flashNew.checkBtcFlashStatus().activeFlash, 'FLASH_DUMP');
+      // Case 23/12 03:15: Nến M15 bão tăng thật +2.56% ($712M >= $500M, Vol 7x) -> PHẢI kích hoạt FLASH_PUMP (Nến M15)
+      const dec23PumpBar = { openTime: tNow - 30_000, open: 45424, high: 46676, low: 45408, close: 46587, volume: 15500 };
+      const resDec23 = flashNew.updateBtcM15Candles([...base45k, dec23PumpBar], tNow + 1000);
+      assert.strictEqual(resDec23.triggered, true, 'Case 23/12 03:15 nến M15 tăng +2.56% ($712M) phải kích hoạt FLASH_PUMP');
+      assert.strictEqual(resDec23.direction, 'FLASH_PUMP');
+      assert.strictEqual(flashNew.checkBtcFlashStatus().activeFlash, 'FLASH_PUMP');
 
       // Cùng openTime gọi lại KHÔNG được kích hoạt đúp
-      const resDup = flashNew.updateBtcM15Candles([...base47k, dumpBar], tNow + 5000);
+      const resDup = flashNew.updateBtcM15Candles([...base45k, dec23PumpBar], tNow + 5000);
       assert.strictEqual(resDup.triggered, false, 'Không được trigger đúp trên cùng 1 openTime nến M15');
     } finally {
       flashNew.resetFlashGuard();
+      waveNew.resetWaveState();
       assert.strictEqual(flashNew.getBtcAtr15Pct(), null, 'resetFlashGuard phải đưa atr15Pct về null');
     }
 

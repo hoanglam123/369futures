@@ -455,14 +455,14 @@ function getAdaptiveBtcFlashThresholds(atr15Pct = btcFlashState.atr15Pct) {
   return {
     adaptive: true,
     atr15Pct: parseFloat(atr.toFixed(4)),
-    ws60s:        r2(clampFlashVal(2.5 * atr, 0.85, 1.60)),
-    ws180s:       r2(clampFlashVal(3.6 * atr, 1.20, 2.40)),
-    m1Body:       r2(clampFlashVal(2.2 * atr, 0.75, 1.40)),
-    m1Cascade:    r2(clampFlashVal(3.0 * atr, 1.00, 1.90)),
-    m15Body:      r2(clampFlashVal(3.2 * atr, 0.90, 2.00)),
-    severe:       r2(clampFlashVal(4.8 * atr, 1.70, 3.00)),
-    severeFast:   r2(clampFlashVal(4.3 * atr, 1.55, 2.70)),
-    flipOverride: r2(clampFlashVal(3.8 * atr, 1.30, 2.40)),
+    ws60s:        r2(clampFlashVal(3.2 * atr, 1.25, 2.20)),
+    ws180s:       r2(clampFlashVal(4.6 * atr, 1.85, 3.00)),
+    m1Body:       r2(clampFlashVal(2.8 * atr, 1.10, 1.80)),
+    m1Cascade:    r2(clampFlashVal(4.0 * atr, 1.60, 2.60)),
+    m15Body:      r2(clampFlashVal(4.5 * atr, 1.80, 2.80)),
+    severe:       r2(clampFlashVal(6.0 * atr, 2.50, 3.80)),
+    severeFast:   r2(clampFlashVal(5.4 * atr, 2.25, 3.40)),
+    flipOverride: r2(clampFlashVal(5.0 * atr, 2.10, 3.20)),
     m15VolRatio:  BTC_FLASH_M15_VOL_RATIO,
     m15VolUsdAbs: BTC_FLASH_M15_VOL_USD_ABS,
     m1VolUsdAbs:  BTC_FLASH_M1_VOL_USD_ABS,
@@ -819,7 +819,7 @@ async function updateBtcFlashGuard(client) {
     const lastClosed15m = klines15m[klines15m.length - 2];
     const currRunning15m = klines15m[klines15m.length - 1];
 
-    const checkCandle15m = (c) => {
+    const checkCandle15m = (c, barIdx) => {
       const open = c.open;
       const close = c.close;
       const high = c.high;
@@ -829,12 +829,17 @@ async function updateBtcFlashGuard(client) {
       const volRatio = ma20Vol15m > 0 ? (vol / ma20Vol15m) : 1.0;
       const bodyPct = ((close - open) / open) * 100;
       const rangePct = ((high - low) / (low || 1)) * 100;
+      // Dùng ATR nền chặt chẽ từ các nến trước barIdx để nến bão vừa đóng không tự thổi phồng ngưỡng của chính nó
+      const barAtr = (typeof barIdx === 'number' && barIdx >= 15)
+        ? computeBtcAtr15Pct(klines15m.slice(0, barIdx + 1))
+        : btcFlashState.atr15Pct;
+      const barTh = getAdaptiveBtcFlashThresholds(barAtr ?? btcFlashState.atr15Pct);
 
       // Bắt buộc THÂN NẾN phải giữ vững >= ±m15Body (thích ứng ATR14) kèm Vol >= 2.2x MA20 hoặc Vol USD >= $500M.
       // Triệt tiêu báo động giả khi nến chỉ quét râu rồi rút chân hồi phục hoặc khi giá BTC đổi vùng $45k <-> $80k!
-      const volQualifies = (volRatio >= th.m15VolRatio || volUsd >= th.m15VolUsdAbs);
-      const isPump = volQualifies && bodyPct >= th.m15Body;
-      const isDump = volQualifies && bodyPct <= -th.m15Body;
+      const volQualifies = (volRatio >= barTh.m15VolRatio || volUsd >= barTh.m15VolUsdAbs);
+      const isPump = volQualifies && bodyPct >= barTh.m15Body;
+      const isDump = volQualifies && bodyPct <= -barTh.m15Body;
 
       return { isPump, isDump, volRatio, bodyPct, rangePct, vol, volUsd, openTime: c.openTime || 0 };
     };
@@ -844,8 +849,8 @@ async function updateBtcFlashGuard(client) {
     const canCheckClosed15m = closedAgeMs >= 0 && closedAgeMs <= 3 * 60_000 && lastClosed15m.openTime !== btcFlashState.lastTriggeredM15OpenTime;
     const canCheckRunning15m = currRunning15m?.openTime && currRunning15m.openTime !== btcFlashState.lastTriggeredM15OpenTime;
 
-    const resRunning15m = canCheckRunning15m ? checkCandle15m(currRunning15m) : { isPump: false, isDump: false };
-    const resClosed15m  = canCheckClosed15m  ? checkCandle15m(lastClosed15m)  : { isPump: false, isDump: false };
+    const resRunning15m = canCheckRunning15m ? checkCandle15m(currRunning15m, klines15m.length - 1) : { isPump: false, isDump: false };
+    const resClosed15m  = canCheckClosed15m  ? checkCandle15m(lastClosed15m, klines15m.length - 2)  : { isPump: false, isDump: false };
 
     const activePump15m = resRunning15m.isPump ? resRunning15m : (resClosed15m.isPump ? resClosed15m : null);
     const activeDump15m = resRunning15m.isDump ? resRunning15m : (resClosed15m.isDump ? resClosed15m : null);
@@ -9106,8 +9111,8 @@ async function executeWaveReversalHarvestH4(evalResult, opts = {}) {
         continue;
       }
 
-      // ── NHÓM B: Lãi vừa (15% - harvestThreshold TP) → Kéo SL về Breakeven ngay ──
-      if (progressPct >= 15 && progressPct < harvestThreshold) {
+      // ── NHÓM B: Lãi vừa (25% - harvestThreshold TP) → Kéo SL về Breakeven ngay (tránh bóp nghẹt lệnh mới lãi < 25% TP) ──
+      if (progressPct >= 25 && progressPct < harvestThreshold) {
         const beSl = roundPx(isLong ? entryPrice * 1.0014 : entryPrice * 0.9986);
         const beBetter = !(slPrice > 0) || (isLong ? beSl > slPrice : beSl < slPrice);
         const beSafe = isLong ? (curPx > beSl * 1.0015) : (curPx < beSl * 0.9985);

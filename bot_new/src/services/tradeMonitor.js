@@ -4227,8 +4227,8 @@ async function executeWaveReversalHarvest(evalResult, opts = {}) {
         continue;
       }
 
-      // ── NHÓM B: Lãi vừa (15% - harvestThreshold TP) → Kéo SL về Breakeven ngay ──
-      if (progressPct >= 15 && progressPct < harvestThreshold) {
+      // ── NHÓM B: Lãi vừa (25% - harvestThreshold TP) → Kéo SL về Breakeven ngay (tránh bóp nghẹt lệnh mới lãi < 25% TP) ──
+      if (progressPct >= 25 && progressPct < harvestThreshold) {
         const beSl = parseFloat((isLong ? trade.entryPrice * 1.0014 : trade.entryPrice * 0.9986).toFixed(decimals));
         const beBetter = currentSl == null ? true : (isLong ? beSl > currentSl : beSl < currentSl);
         const beSafe = isLong ? (curPx > beSl * 1.0015) : (curPx < beSl * 0.9985);

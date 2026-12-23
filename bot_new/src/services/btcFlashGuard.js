@@ -101,13 +101,13 @@ function getAdaptiveBtcFlashThresholds(atr15Pct = _btcAtr15Pct) {
   return {
     adaptive: true,
     atr15Pct: parseFloat(atr.toFixed(4)),
-    ws60s:        r2(_clamp(2.5 * atr, 0.85, 1.60)),
-    ws180s:       r2(_clamp(3.6 * atr, 1.20, 2.40)),
-    m1Body:       r2(_clamp(2.2 * atr, 0.75, 1.40)),
-    m1Cascade:    r2(_clamp(3.0 * atr, 1.00, 1.90)),
-    m15Body:      r2(_clamp(3.2 * atr, 0.90, 2.00)),
-    severe:       r2(_clamp(4.8 * atr, 1.70, 3.00)),
-    flipOverride: r2(_clamp(3.8 * atr, 1.30, 2.40)),
+    ws60s:        r2(_clamp(3.2 * atr, 1.25, 2.20)),
+    ws180s:       r2(_clamp(4.6 * atr, 1.85, 3.00)),
+    m1Body:       r2(_clamp(2.8 * atr, 1.10, 1.80)),
+    m1Cascade:    r2(_clamp(4.0 * atr, 1.60, 2.60)),
+    m15Body:      r2(_clamp(4.5 * atr, 1.80, 2.80)),
+    severe:       r2(_clamp(6.0 * atr, 2.50, 3.80)),
+    flipOverride: r2(_clamp(5.0 * atr, 2.10, 3.20)),
     m15VolRatio:  M15_VOL_RATIO_MIN,
     m15VolUsdAbs: M15_VOL_USD_ABS,
     m1VolUsdAbs:  M1_VOL_USD_ABS,
@@ -259,13 +259,16 @@ function updateBtcM15Candles(klines15m, nowMs = Date.now()) {
   const evaluateBar = (idx) => {
     const c = readCandle(klines15m[idx]);
     if (!(c.open > 0) || !(c.close > 0)) return { isPump: false, isDump: false };
+    // Tính ATR nền chặt chẽ trên các nến TRƯỚC nến idx để nến bão vừa đóng không tự thổi phồng ngưỡng của chính nó
+    const barAtr = idx >= 15 ? computeBtcAtr15Pct(klines15m.slice(0, idx + 1)) : _btcAtr15Pct;
+    const barTh = getAdaptiveBtcFlashThresholds(barAtr ?? _btcAtr15Pct);
     const ma20Vol = calcBaseAvgVol(idx);
     const volRatio = ma20Vol > 0 ? (c.vol / ma20Vol) : 1.0;
     const bodyPct = ((c.close - c.open) / c.open) * 100;
-    const volQualifies = (volRatio >= th.m15VolRatio || c.volUsd >= th.m15VolUsdAbs);
+    const volQualifies = (volRatio >= barTh.m15VolRatio || c.volUsd >= barTh.m15VolUsdAbs);
     return {
-      isPump: volQualifies && bodyPct >= th.m15Body,
-      isDump: volQualifies && bodyPct <= -th.m15Body,
+      isPump: volQualifies && bodyPct >= barTh.m15Body,
+      isDump: volQualifies && bodyPct <= -barTh.m15Body,
       volRatio,
       bodyPct,
       volUsd: c.volUsd,
