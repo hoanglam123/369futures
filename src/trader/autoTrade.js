@@ -53,6 +53,7 @@ const {
   getStep,
   fetchBinanceKlines,
   getRecentFractalSwing,
+  getRecentFastFractalSwing,
   getRecentM15FractalSwing,
   fetchH1Historical,
   fetchH4Historical,
@@ -8330,10 +8331,12 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
         }
       }
 
-      // 🌊 QUÉT CẤU TRÚC SÓNG FRACTAL BẬC THANG (DUAL H1 & M15 STRUCTURE TRAILING) KHI ĐẠT >= 50% TP
-      // - Đạt 50% TP (cấu hình BE_TRIGGER_TP_PCT): Khóa ngay mốc hòa vốn Risk-Free (Entry ± 0.14% phí thực)
-      // - 50% -> 70% TP: Thang cuốn bám theo Đáy sóng H1 Williams Fractal (loại bỏ M1/M5 nhiễu)
-      // - >= 70% TP: Thang cuốn siết theo Đáy sóng M15 Williams Fractal để bảo vệ thành quả
+      // 🌊 QUÉT CẤU TRÚC SÓNG FRACTAL ĐA TẦNG (H1 → M15 5-NẾN @60% → M15 3-NẾN & M5 5-NẾN @75% → SÀN MỀM +35% TP @85%)
+      // - Đạt 50% TP (BE_TRIGGER_TP_PCT): Khóa ngay mốc hòa vốn Risk-Free (Entry ± 0.14% phí thực)
+      // - 50% -> 60% TP: bám Đáy/Đỉnh sóng H1 Williams Fractal 5 nến (giữ thoáng, chống quét râu non)
+      // - 60% -> 75% TP (hoặc >= 55% TP khi Sóng Lớn BTC): bật sớm M15 5-nến kết hợp H1 5-nến
+      // - >= 75% TP: siết sát M15 5-nến + M15 3-nến (không repaint) + M5 5-nến (tầng nhanh giữ khoảng thở >= 0.5%)
+      // - >= 85% TP: Sàn khóa lãi mềm dự phòng +35% TP khi sóng chạy dựng đứng chưa kịp tạo đáy Fractal
       if (ENABLE_TRAILING_BE && (isTrailTriggerReached || meta?.isBeTriggered)) {
         const beTriggerPctCfg = parseFloat(process.env.BE_TRIGGER_TP_PCT || '50');
         if (meta && !meta.isBeTriggered) {
@@ -8345,7 +8348,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
             meta.fractalSlPrice = initialBeSl;
             meta.fractalTf = `BREAKEVEN_${Math.round(beTriggerPctCfg)}PCT`;
           }
-          log.system(`[AutoTrade] 🌊 [Fractal Trailing SL] ${sym} (${isLong ? 'LONG' : 'SHORT'}) chạm ngưỡng ${beTriggerPctCfg}% TP -> Khóa hòa vốn Risk-Free @ $${initialBeSl.toFixed(5)} & kích hoạt Trailing H1/M15!`);
+          log.system(`[AutoTrade] 🌊 [Fractal Trailing SL] ${sym} (${isLong ? 'LONG' : 'SHORT'}) chạm ngưỡng ${beTriggerPctCfg}% TP -> Khóa hòa vốn Risk-Free @ $${initialBeSl.toFixed(5)} & kích hoạt Trailing H1/M15/M5!`);
           saveActiveTradesMetadata();
         }
 
@@ -8359,42 +8362,79 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
             const progressPct = totalTpDist > 0 ? (currentGainDist / totalTpDist) * 100 : 0;
 
             const fn = getRecentFractalSwing || getRecentM15FractalSwing;
+            const fnFast = typeof getRecentFastFractalSwing === 'function' ? getRecentFastFractalSwing : null;
             const swingBufferPct = 0.0015; // Đệm 0.15% sau râu nến
+            const fastMarkGapPct = 0.005;  // Khoảng thở tối thiểu 0.5% cho tầng nhạy M15 3-nến / M5 / Sàn mềm
 
             let bestCand = null;
+            const considerCand = (sl, tf, pivotPrice, minGapPct = 0.0005) => {
+              if (!sl || !Number.isFinite(sl) || sl <= 0) return;
+              const safe = isLong ? (markPrice > sl * (1 + minGapPct)) : (markPrice < sl * (1 - minGapPct));
+              if (!safe) return;
+              const strictlyTighter = !bestCand || (isLong ? sl > bestCand.sl + 1e-12 : sl < bestCand.sl - 1e-12);
+              if (strictlyTighter) {
+                bestCand = { sl, tf, pivotPrice };
+              }
+            };
 
-            // Tầng 3 Big-BTC-Wave (CHỈ bật khi lệnh đang cưỡi Sóng Lớn BTC cùng chiều; sóng thường giữ nguyên 70% TP):
+            // Tầng 3 Big-BTC-Wave (CHỈ bật khi lệnh đang cưỡi Sóng Lớn BTC cùng chiều):
             const bigWaveRide = btcWaveHarvest.isTradeRidingBigBtcWave(isLong ? 'LONG' : 'SHORT');
-            const m15ThresholdPct = bigWaveRide.active ? 55 : 70;
+            const m15ThresholdPct = bigWaveRide.active ? 55 : 60;
+            const fastTierActive = progressPct >= 75;
 
             // 1. Phân tầng theo quãng đường tiến tới TP:
-            if (progressPct >= m15ThresholdPct) {
-              // Vùng áp sát đích (>= 70% TP bình thường, hoặc >= 55% TP khi có Sóng Lớn BTC): Siết chặt theo M15 Williams Fractal
-              const m15s = await fetchBinanceKlines(sym, '15m', null, 30);
+            if (fastTierActive) {
+              // >= 75% TP: quét song song M15 & M5 (M15 5-nến + M15 3-nến + M5 5-nến)
+              const [m15s, m5s] = await Promise.all([
+                fetchBinanceKlines(sym, '15m', null, 30).catch(() => []),
+                fetchBinanceKlines(sym, '5m', null, 30).catch(() => []),
+              ]);
               const m15Swing = (m15s && m15s.length >= 6) ? fn(m15s, isLong) : null;
               if (m15Swing && typeof m15Swing.price === 'number') {
-                const sl = isLong ? (m15Swing.price * (1 - swingBufferPct)) : (m15Swing.price * (1 + swingBufferPct));
-                bestCand = { sl, tf: 'M15_FRACTAL', pivotPrice: m15Swing.price };
+                considerCand(isLong ? (m15Swing.price * (1 - swingBufferPct)) : (m15Swing.price * (1 + swingBufferPct)), 'M15_FRACTAL', m15Swing.price, 0.0005);
               }
-            } else {
-              // Vùng bung sóng (50% -> 70% TP): Bám theo cấu trúc H1 Williams Fractal xương sống
-              const h1s = await fetchBinanceKlines(sym, '1h', null, 30);
+              const m15Fast = (fnFast && m15s && m15s.length >= 4) ? fnFast(m15s, isLong) : null;
+              if (m15Fast && typeof m15Fast.price === 'number') {
+                considerCand(isLong ? (m15Fast.price * (1 - swingBufferPct)) : (m15Fast.price * (1 + swingBufferPct)), 'M15_3BAR_FRACTAL', m15Fast.price, fastMarkGapPct);
+              }
+              const m5Swing = (m5s && m5s.length >= 6) ? fn(m5s, isLong) : null;
+              if (m5Swing && typeof m5Swing.price === 'number') {
+                considerCand(isLong ? (m5Swing.price * (1 - swingBufferPct)) : (m5Swing.price * (1 + swingBufferPct)), 'M5_FRACTAL', m5Swing.price, fastMarkGapPct);
+              }
+            } else if (progressPct >= m15ThresholdPct) {
+              // 60% -> 75% TP (hoặc >= 55% TP khi có Sóng Lớn BTC): kết hợp M15 5-nến + H1 5-nến
+              const [m15s, h1s] = await Promise.all([
+                fetchBinanceKlines(sym, '15m', null, 30).catch(() => []),
+                fetchBinanceKlines(sym, '1h', null, 30).catch(() => []),
+              ]);
               const h1Swing = (h1s && h1s.length >= 6) ? fn(h1s, isLong) : null;
               if (h1Swing && typeof h1Swing.price === 'number') {
-                const sl = isLong ? (h1Swing.price * (1 - swingBufferPct)) : (h1Swing.price * (1 + swingBufferPct));
-                bestCand = { sl, tf: 'H1_FRACTAL', pivotPrice: h1Swing.price };
+                considerCand(isLong ? (h1Swing.price * (1 - swingBufferPct)) : (h1Swing.price * (1 + swingBufferPct)), 'H1_FRACTAL', h1Swing.price, 0.0005);
               }
+              const m15Swing = (m15s && m15s.length >= 6) ? fn(m15s, isLong) : null;
+              if (m15Swing && typeof m15Swing.price === 'number') {
+                considerCand(isLong ? (m15Swing.price * (1 - swingBufferPct)) : (m15Swing.price * (1 + swingBufferPct)), 'M15_FRACTAL', m15Swing.price, 0.0005);
+              }
+            } else {
+              // 50% -> 60% TP: bám cấu trúc H1 Williams Fractal xương sống
+              const h1s = await fetchBinanceKlines(sym, '1h', null, 30).catch(() => []);
+              const h1Swing = (h1s && h1s.length >= 6) ? fn(h1s, isLong) : null;
+              if (h1Swing && typeof h1Swing.price === 'number') {
+                considerCand(isLong ? (h1Swing.price * (1 - swingBufferPct)) : (h1Swing.price * (1 + swingBufferPct)), 'H1_FRACTAL', h1Swing.price, 0.0005);
+              }
+            }
+
+            // Tầng 3a: Sàn khóa lãi mềm dự phòng >= 85% TP -> khóa tối thiểu +35% TP (cách mark >= 0.5%)
+            if (totalTpDist > 0 && progressPct >= 85) {
+              const softFloor = isLong ? (entryPrice + totalTpDist * 0.35) : (entryPrice - totalTpDist * 0.35);
+              considerCand(softFloor, 'SOFT_LOCK_35PCT', softFloor, fastMarkGapPct);
             }
 
             // Tầng 3b: Sàn khóa lãi bậc thang CHỈ khi đang trong Sóng Lớn BTC (>= 55% TP khóa +20% TP, >= 70% TP khóa +40% TP)
             if (bigWaveRide.active && totalTpDist > 0 && progressPct >= 55) {
               const lockRatio = progressPct >= 70 ? 0.40 : 0.20;
               const floorSl = isLong ? (entryPrice + totalTpDist * lockRatio) : (entryPrice - totalTpDist * lockRatio);
-              const floorSafe = isLong ? (markPrice > floorSl * 1.0015) : (markPrice < floorSl * 0.9985);
-              const floorTighter = !bestCand || (isLong ? floorSl > bestCand.sl : floorSl < bestCand.sl);
-              if (floorSafe && floorTighter) {
-                bestCand = { sl: floorSl, tf: `WAVE_LOCK_${Math.round(lockRatio * 100)}PCT`, pivotPrice: floorSl };
-              }
+              considerCand(floorSl, `WAVE_LOCK_${Math.round(lockRatio * 100)}PCT`, floorSl, 0.0015);
             }
 
             // 2. Chốt chặn sàn tối thiểu (Floor Guard): Entry ± 0.14% phí thực

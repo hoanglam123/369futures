@@ -90,27 +90,35 @@ loadActiveShadows();
 /**
  * Áp dụng Williams Fractal Trailing SL (thuần toán học — dùng chung cho live & unit test)
  */
-function applyFractalTrailingSl(pos, candles, tfLabel = 'H1', tfMs = 3600_000) {
-  if (!pos || !pos.isBeTriggered || !Array.isArray(candles) || candles.length < 6) return false;
+function applyFractalTrailingSl(pos, candles, tfLabel = 'H1', tfMs = 3600_000, opts = {}) {
+  const useFast3Bar = Boolean(opts.useFast3Bar);
+  const minBars = useFast3Bar ? 4 : 6;
+  if (!pos || !pos.isBeTriggered || !Array.isArray(candles) || candles.length < minBars) return false;
   const cache = getCandleCache();
-  if (!cache || typeof cache.getRecentFractalSwing !== 'function') return false;
+  const fn = useFast3Bar ? cache?.getRecentFastFractalSwing : cache?.getRecentFractalSwing;
+  if (typeof fn !== 'function') return false;
 
   const isLong = pos.direction === 'LONG' || pos.direction === 'BUY';
   const entryTs = pos.fillTimestamp || pos.openedAtMs || 0;
   const filtered = entryTs > 1e12
     ? candles.filter(c => (c.openTime || c.t || 0) >= (entryTs - 2 * tfMs))
     : candles;
-  if (filtered.length < 6) return false;
+  if (filtered.length < minBars) return false;
 
-  const swing = cache.getRecentFractalSwing(filtered, isLong);
+  const swing = fn(filtered, isLong);
   if (!swing || typeof swing.price !== 'number' || swing.price <= 0) return false;
 
   const candidateSl = isLong ? swing.price * 0.9985 : swing.price * 1.0015;
   const beFloor = isLong ? (pos.entryPrice * 1.0014) : (pos.entryPrice * 0.9986);
   const aboveBeFloor = isLong ? (candidateSl >= beFloor) : (candidateSl <= beFloor);
   const isBetter = isLong ? (candidateSl > pos.slPrice) : (candidateSl < pos.slPrice);
+  const curPx = typeof opts.currentPrice === 'number' && opts.currentPrice > 0 ? opts.currentPrice : null;
+  const minGap = typeof opts.minMarkGapPct === 'number' ? opts.minMarkGapPct : 0;
+  const safeFromMark = !curPx || minGap <= 0
+    ? true
+    : (isLong ? (curPx > candidateSl * (1 + minGap)) : (curPx < candidateSl * (1 - minGap)));
 
-  if (aboveBeFloor && isBetter) {
+  if (aboveBeFloor && isBetter && safeFromMark) {
     pos.slPrice = candidateSl;
     pos.tierSlPrice = candidateSl;
     log.system(`[ShadowTracker] [Shadow PnL] 🌊 [Fractal ${tfLabel} Trailing SL] ${pos.symbol} (${pos.direction}) dời SL ảo về $${candidateSl.toFixed(4)}!`);
@@ -362,25 +370,52 @@ function updateShadowPrices(prices) {
       }
     }
 
-    // Giai đoạn 2: Dual H1/M15 Williams Fractal Trailing SL (50%-70% TP bám H1, >=70% TP siết M15, throttle 60s)
+    // Giai đoạn 2: Multi-Tier Williams Fractal Trailing SL đồng bộ 100% live Exit Engine
+    // (50%-60% H1 5-nến, 60%-75% M15 5-nến, >=75% M15 5-nến + M15 3-nến + M5 5-nến [gap>=0.5%], >=85% Sàn mềm +35% TP)
     if (pos.isBeTriggered && totalTpDist > 0 && !isTestSymbol(pos.symbol) &&
         (!pos._lastFractalCheck || (now - pos._lastFractalCheck >= 60_000))) {
       pos._lastFractalCheck = now;
       const curGainDist = isLong ? (price - entry) : (entry - price);
       const progressPct = (curGainDist / totalTpDist) * 100;
-      const useM15 = progressPct >= 70;
-      const tfLabel = useM15 ? 'M15' : 'H1';
-      const tfMs = useM15 ? 15 * 60_000 : 3600_000;
+
+      // Sàn khóa lãi mềm +35% TP khi áp sát đích >= 85% TP
+      if (progressPct >= 85) {
+        const softFloor = isLong ? (entry + totalTpDist * 0.35) : (entry - totalTpDist * 0.35);
+        const softBetter = isLong ? (softFloor > pos.slPrice) : (softFloor < pos.slPrice);
+        const softSafe = isLong ? (price > softFloor * 1.005) : (price < softFloor * 0.995);
+        if (softBetter && softSafe) {
+          pos.slPrice = softFloor;
+          pos.tierSlPrice = softFloor;
+          stateMutated = true;
+          log.system(`[ShadowTracker] [Shadow PnL] 🔒 [Soft Profit Lock 35% TP] ${pos.symbol} (${pos.direction}) dời SL ảo về $${softFloor.toFixed(4)}!`);
+        }
+      }
+
       const cache = getCandleCache();
       if (cache) {
-        const fetchPromise = useM15
-          ? (typeof cache.fetchM15Recent === 'function' ? cache.fetchM15Recent(pos.symbol, 30) : Promise.resolve([]))
-          : (typeof cache.fetchH1Historical === 'function' ? cache.fetchH1Historical(pos.symbol) : Promise.resolve([]));
-        fetchPromise.then((candles) => {
-          if (applyFractalTrailingSl(pos, candles, tfLabel, tfMs)) {
-            saveActiveShadows();
-          }
-        }).catch(() => {});
+        if (progressPct >= 75) {
+          const pM15 = typeof cache.fetchM15Recent === 'function' ? cache.fetchM15Recent(pos.symbol, 30) : Promise.resolve([]);
+          const pM5  = typeof cache.fetchM5Recent  === 'function' ? cache.fetchM5Recent(pos.symbol, 30)  : Promise.resolve([]);
+          Promise.all([pM15, pM5]).then(([m15c, m5c]) => {
+            let moved = false;
+            if (applyFractalTrailingSl(pos, m15c, 'M15', 15 * 60_000)) moved = true;
+            if (applyFractalTrailingSl(pos, m15c, 'M15 (3-nến)', 15 * 60_000, { useFast3Bar: true, currentPrice: price, minMarkGapPct: 0.005 })) moved = true;
+            if (applyFractalTrailingSl(pos, m5c,  'M5', 5 * 60_000, { currentPrice: price, minMarkGapPct: 0.005 })) moved = true;
+            if (moved) saveActiveShadows();
+          }).catch(() => {});
+        } else if (progressPct >= 60) {
+          const pM15 = typeof cache.fetchM15Recent === 'function' ? cache.fetchM15Recent(pos.symbol, 30) : Promise.resolve([]);
+          pM15.then((m15c) => {
+            if (applyFractalTrailingSl(pos, m15c, 'M15', 15 * 60_000)) saveActiveShadows();
+          }).catch(() => {});
+        } else {
+          const pH1 = typeof cache.fetchH1Recent === 'function'
+            ? cache.fetchH1Recent(pos.symbol, 30)
+            : (typeof cache.fetchH1Historical === 'function' ? cache.fetchH1Historical(pos.symbol) : Promise.resolve([]));
+          pH1.then((h1c) => {
+            if (applyFractalTrailingSl(pos, h1c, 'H1', 3600_000)) saveActiveShadows();
+          }).catch(() => {});
+        }
       }
     }
 

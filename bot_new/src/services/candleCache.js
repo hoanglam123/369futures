@@ -43,6 +43,7 @@ const HIST_CACHE_FILE_D1 = path.join(SHARED_DATA_DIR, 'd1_history_cache.json');
 const _h1HistCache = {};
 const _h4HistCache = {};
 const _d1HistCache = {};
+const _m5RecentCache  = new Map(); // sym -> { ts, candles }
 const _m15RecentCache = new Map(); // sym -> { ts, candles }
 const _h1RecentCache  = new Map(); // sym -> { ts, candles }
 
@@ -51,7 +52,21 @@ const STALE_MS_H1 = 45 * 60 * 1000;    // 45 phút (đảm bảo nến H1 vừa 
 const STALE_MS_H4 = 6 * 3600 * 1000;   // 6 giờ
 const STALE_MS_D1 = 30 * 3600 * 1000;  // 30 giờ
 const H4_MS       = 4 * 3600 * 1000;   // 4 giờ (biên đóng nến H4 chuẩn UTC: 00/04/08/12/16/20 UTC)
-const M15_TTL_MS  = 3 * 60 * 1000;     // 3 phút cache RAM cho M15
+const M5_TTL_MS   = 90 * 1000;         // 90 giây cache RAM cho M5 (tự vô hiệu ngay khi sang cây nến M5 mới)
+const M15_TTL_MS  = 3 * 60 * 1000;     // 3 phút cache RAM cho M15/H1 (tự vô hiệu ngay khi qua biên đóng nến)
+const M5_BUCKET_MS  = 5 * 60 * 1000;
+const M15_BUCKET_MS = 15 * 60 * 1000;
+const H1_BUCKET_MS  = 60 * 60 * 1000;
+
+/**
+ * Kiểm tra thời điểm cache (cachedTs) và hiện tại (nowMs) có cùng nằm trong một cây nến khung bucketMs hay không.
+ * Nếu vừa vượt qua biên đóng nến (:00, :05, :15, :30, :45...) -> trả false để ép làm mới ngay lập tức,
+ * tránh độ trễ tối đa 3 phút khi Fractal vừa xác nhận sau cây nến mới đóng.
+ */
+function isSameCandleBucket(cachedTs, nowMs, bucketMs) {
+  if (!cachedTs || !nowMs || !bucketMs || bucketMs <= 0) return false;
+  return Math.floor(cachedTs / bucketMs) === Math.floor(nowMs / bucketMs);
+}
 
 const _diskIndexes = {};     // filePath -> Map<sym, { start, len }>
 const _fileMtimes = {};      // filePath -> stat.mtimeMs đã lập chỉ mục
@@ -498,25 +513,61 @@ async function fetchD1Historical(symbol) {
 }
 
 /**
- * Lấy nến M15 gần nhất với RAM cache TTL 3 phút (dùng cho Risk Gatekeeper & Fractal M15 Trailing SL)
+ * Lấy nến M5 gần nhất với RAM cache TTL 90s + tự vô hiệu ngay khi sang cây nến M5 mới (:00/:05/:10...)
+ * (dùng cho Fractal M5 Trailing SL khi giá áp sát đích >= 75% TP).
  */
-async function fetchM15Recent(symbol, limit = 30, options = {}) {
+async function fetchM5Recent(symbol, limit = 30, options = {}) {
   const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
-  const now = Date.now();
-  const effTtlMs = (typeof options?.maxAgeMs === 'number' && options.maxAgeMs >= 0) ? options.maxAgeMs : M15_TTL_MS;
-  const cached = _m15RecentCache.get(cleanSym);
-  if (cached && (now - cached.ts < effTtlMs) && cached.candles.length >= Math.min(limit, 10)) {
+  const now = typeof options?.nowMs === 'number' ? options.nowMs : Date.now();
+  const effTtlMs = (typeof options?.maxAgeMs === 'number' && options.maxAgeMs >= 0) ? options.maxAgeMs : M5_TTL_MS;
+  const cached = _m5RecentCache.get(cleanSym);
+  if (cached && (now - cached.ts < effTtlMs) && isSameCandleBucket(cached.ts, now, M5_BUCKET_MS) && cached.candles.length >= Math.min(limit, 10)) {
     return cached.candles;
   }
   if (isIpBanned()) {
     return cached?.candles || [];
   }
-  const raw = await fetchBinanceKlines(cleanSym, '15m', null, limit);
+  const fetchFn = typeof options?.fetchFn === 'function' ? options.fetchFn : fetchBinanceKlines;
+  const raw = await fetchFn(cleanSym, '5m', null, limit);
+  if (raw && raw.length > 0) {
+    if (_m5RecentCache.size >= 50) {
+      for (const [k, v] of _m5RecentCache.entries()) {
+        if (now - v.ts >= M5_TTL_MS || !isSameCandleBucket(v.ts, now, M5_BUCKET_MS)) _m5RecentCache.delete(k);
+      }
+      while (_m5RecentCache.size >= 50) {
+        const firstKey = _m5RecentCache.keys().next().value;
+        if (!firstKey) break;
+        _m5RecentCache.delete(firstKey);
+      }
+    }
+    _m5RecentCache.set(cleanSym, { ts: now, candles: raw });
+    return raw;
+  }
+  return cached?.candles || [];
+}
+
+/**
+ * Lấy nến M15 gần nhất với RAM cache TTL 3 phút + tự vô hiệu ngay khi qua biên đóng nến M15 (:00/:15/:30/:45)
+ * (dùng cho Risk Gatekeeper & Fractal M15 Trailing SL)
+ */
+async function fetchM15Recent(symbol, limit = 30, options = {}) {
+  const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
+  const now = typeof options?.nowMs === 'number' ? options.nowMs : Date.now();
+  const effTtlMs = (typeof options?.maxAgeMs === 'number' && options.maxAgeMs >= 0) ? options.maxAgeMs : M15_TTL_MS;
+  const cached = _m15RecentCache.get(cleanSym);
+  if (cached && (now - cached.ts < effTtlMs) && isSameCandleBucket(cached.ts, now, M15_BUCKET_MS) && cached.candles.length >= Math.min(limit, 10)) {
+    return cached.candles;
+  }
+  if (isIpBanned()) {
+    return cached?.candles || [];
+  }
+  const fetchFn = typeof options?.fetchFn === 'function' ? options.fetchFn : fetchBinanceKlines;
+  const raw = await fetchFn(cleanSym, '15m', null, limit);
   if (raw && raw.length > 0) {
     // Dọn entry M15 hết hạn và giới hạn tối đa 50 coin nóng trong RAM
     if (_m15RecentCache.size >= 50) {
       for (const [k, v] of _m15RecentCache.entries()) {
-        if (now - v.ts >= M15_TTL_MS) _m15RecentCache.delete(k);
+        if (now - v.ts >= M15_TTL_MS || !isSameCandleBucket(v.ts, now, M15_BUCKET_MS)) _m15RecentCache.delete(k);
       }
       while (_m15RecentCache.size >= 50) {
         const firstKey = _m15RecentCache.keys().next().value;
@@ -531,26 +582,28 @@ async function fetchM15Recent(symbol, limit = 30, options = {}) {
 }
 
 /**
- * Lấy nến H1 tươi gần nhất (mặc định 30 nến) với RAM cache TTL 3 phút — đồng bộ bot-h4 cho Fractal H1 Trailing SL (50%-70% TP).
+ * Lấy nến H1 tươi gần nhất (mặc định 30 nến) với RAM cache TTL 3 phút + tự vô hiệu ngay khi qua biên đóng nến H1 (:00)
+ * — đồng bộ bot-h4 cho Fractal H1 Trailing SL (50%-60% TP).
  * Fallback về fetchH1Historical nếu đang bị IP ban hoặc gọi API lỗi.
  */
 async function fetchH1Recent(symbol, limit = 30, options = {}) {
   const cleanSym = symbol.toUpperCase().replace(/USDT$/, '');
-  const now = Date.now();
+  const now = typeof options?.nowMs === 'number' ? options.nowMs : Date.now();
   const effTtlMs = (typeof options?.maxAgeMs === 'number' && options.maxAgeMs >= 0) ? options.maxAgeMs : M15_TTL_MS;
   const cached = _h1RecentCache.get(cleanSym);
-  if (cached && (now - cached.ts < effTtlMs) && cached.candles.length >= Math.min(limit, 10)) {
+  if (cached && (now - cached.ts < effTtlMs) && isSameCandleBucket(cached.ts, now, H1_BUCKET_MS) && cached.candles.length >= Math.min(limit, 10)) {
     return cached.candles;
   }
   if (isIpBanned()) {
     if (cached?.candles?.length >= 6) return cached.candles;
     return await fetchH1Historical(cleanSym).catch(() => []);
   }
-  const raw = await fetchBinanceKlines(cleanSym, '1h', null, limit);
+  const fetchFn = typeof options?.fetchFn === 'function' ? options.fetchFn : fetchBinanceKlines;
+  const raw = await fetchFn(cleanSym, '1h', null, limit);
   if (raw && raw.length > 0) {
     if (_h1RecentCache.size >= 50) {
       for (const [k, v] of _h1RecentCache.entries()) {
-        if (now - v.ts >= M15_TTL_MS) _h1RecentCache.delete(k);
+        if (now - v.ts >= M15_TTL_MS || !isSameCandleBucket(v.ts, now, H1_BUCKET_MS)) _h1RecentCache.delete(k);
       }
       while (_h1RecentCache.size >= 50) {
         const firstKey = _h1RecentCache.keys().next().value;
@@ -592,6 +645,36 @@ function getRecentFractalSwing(candles, isLong) {
     } else {
       if (c.high >= p1.high && c.high >= p2.high && c.high >= n1.high && c.high >= n2.high &&
           (c.high > p1.high || c.high > n1.high)) {
+        return { price: c.high, time: c.openTime || 0, idx };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Tìm Đáy/Đỉnh sóng nhanh theo mô hình Fractal 3 nến (1 nến trước + nến tâm + 1 nến sau đã đóng).
+ * Bỏ qua nến cuối cùng đang chạy để KHÔNG repaint; dùng ở vùng áp sát đích (>= 75% TP)
+ * giúp giảm độ trễ xác nhận trên M15 từ 30–45p xuống 15p.
+ * @param {Array} candles - Mảng nến { openTime, open, high, low, close }
+ * @param {boolean} isLong - true: tìm Đáy sóng | false: tìm Đỉnh sóng
+ * @returns {{ price: number, time: number, idx: number } | null}
+ */
+function getRecentFastFractalSwing(candles, isLong) {
+  if (!Array.isArray(candles) || candles.length < 4) return null;
+  // Bỏ nến cuối cùng (index = length - 1) đang chạy; nến tâm hợp lệ lớn nhất là length - 3
+  for (let idx = candles.length - 3; idx >= 1; idx--) {
+    const c = candles[idx];
+    const p1 = candles[idx - 1];
+    const n1 = candles[idx + 1];
+    if (!c || !p1 || !n1) continue;
+
+    if (isLong) {
+      if (c.low <= p1.low && c.low <= n1.low && (c.low < p1.low || c.low < n1.low)) {
+        return { price: c.low, time: c.openTime || 0, idx };
+      }
+    } else {
+      if (c.high >= p1.high && c.high >= n1.high && (c.high > p1.high || c.high > n1.high)) {
         return { price: c.high, time: c.openTime || 0, idx };
       }
     }
@@ -674,6 +757,9 @@ function findSwingPoints(candles, leftStrength = 3, rightStrength = 3) {
 
 function pruneExpiredCandleCaches(now = Date.now()) {
   const maxAge = M15_TTL_MS * 2;
+  for (const [k, v] of _m5RecentCache.entries()) {
+    if (!v || (now - v.ts >= M5_TTL_MS * 2)) _m5RecentCache.delete(k);
+  }
   for (const [k, v] of _m15RecentCache.entries()) {
     if (!v || (now - v.ts >= maxAge)) _m15RecentCache.delete(k);
   }
@@ -686,12 +772,15 @@ module.exports = {
   fetchH1Historical,
   fetchH4Historical,
   fetchD1Historical,
+  fetchM5Recent,
   fetchM15Recent,
   fetchH1Recent,
   fetchBinanceKlines,
   calculateATR,
   findSwingPoints,
   getRecentFractalSwing,
+  getRecentFastFractalSwing,
+  isSameCandleBucket,
   isCacheStale,
   isBtcH4BarBoundaryStale,
   shouldResetToLatestFetch,
@@ -705,6 +794,7 @@ module.exports = {
   _h1HistCache,
   _h4HistCache,
   _d1HistCache,
+  _m5RecentCache,
   _m15RecentCache,
   _h1RecentCache
 };

@@ -3609,6 +3609,35 @@ function getRecentFractalSwing(klines, isLong) {
   return null;
 }
 
+/**
+ * Tìm Đáy/Đỉnh sóng nhanh theo mô hình Fractal 3 nến (1 nến trước + nến tâm + 1 nến sau đã đóng).
+ * Bỏ qua nến cuối cùng đang chạy để KHÔNG repaint; dùng ở vùng áp sát đích (>= 75% TP).
+ * @param {Array} klines
+ * @param {boolean} isLong
+ * @returns {{ price: number, candleTime: number, idx: number }|null}
+ */
+function getRecentFastFractalSwing(klines, isLong) {
+  if (!Array.isArray(klines) || klines.length < 4) return null;
+  const closed = klines.slice(0, -1);
+  if (closed.length < 3) return null;
+  for (let idx = closed.length - 2; idx >= 1; idx--) {
+    const mid = closed[idx];
+    const p1 = closed[idx - 1];
+    const n1 = closed[idx + 1];
+    if (!mid || !p1 || !n1) continue;
+    if (isLong) {
+      if (mid.low <= p1.low && mid.low <= n1.low && (mid.low < p1.low || mid.low < n1.low)) {
+        return { price: mid.low, candleTime: mid.openTime, idx };
+      }
+    } else {
+      if (mid.high >= p1.high && mid.high >= n1.high && (mid.high > p1.high || mid.high > n1.high)) {
+        return { price: mid.high, candleTime: mid.openTime, idx };
+      }
+    }
+  }
+  return null;
+}
+
 // Giữ getRecentM15FractalSwing để tương thích ngược 100%
 const getRecentM15FractalSwing = getRecentFractalSwing;
 
@@ -3621,6 +3650,7 @@ module.exports = {
   getGridStepPct, isGridWidthValid, GRID_MIN_PCT, GRID_MIN_PCT_TOP30, GRID_MIN_PCT_TOP100: GRID_MIN_PCT_TOP30, GRID_MAX_PCT, getMinGridPct, isTop100Symbol, isTop30Symbol, isTop50Symbol, getMarketCapRank,
   isSymbolInGridBlacklist, getGridBlacklistInfo, addToGridBlacklist, classifyCandleGeometry,
   getRecentFractalSwing,
+  getRecentFastFractalSwing,
   getRecentM15FractalSwing,
   fetchH1Historical,
   fetchH4Historical,

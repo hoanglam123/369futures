@@ -114,6 +114,7 @@ module.exports = {
   addToGridBlacklist: core.addToGridBlacklist,
   classifyCandleGeometry: core.classifyCandleGeometry,
   getRecentFractalSwing: core.getRecentFractalSwing,
+  getRecentFastFractalSwing: core.getRecentFastFractalSwing,
   getRecentM15FractalSwing: core.getRecentM15FractalSwing,
   fetchH1Historical: core.fetchH1Historical,
   fetchH4Historical: core.fetchH4Historical,

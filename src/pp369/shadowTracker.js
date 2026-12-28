@@ -420,37 +420,74 @@ function updateShadowPrices(priceMap) {
       }
     }
 
-    // Giai đoạn 2: Khi đã qua BE 50% TP, bám sóng H1 (50%-70% TP) & M15 (>=70% TP), throttle 60s/shadow
+    // Giai đoạn 2: Multi-Tier Williams Fractal Trailing SL đồng bộ 100% live Exit Engine (throttle 60s/shadow)
+    // (50%-60% H1 5-nến, 60%-75% M15 5-nến, >=75% M15 5-nến + M15 3-nến + M5 5-nến [gap>=0.5%], >=85% Sàn mềm +35% TP)
     if (p.isBeTriggered && totalTpDist > 0 && (!p._lastFractalShadowCheck || (now - p._lastFractalShadowCheck >= 60_000))) {
       p._lastFractalShadowCheck = now;
       const curGainDist = isLong ? (currentPrice - entry) : (entry - currentPrice);
       const progressPct = (curGainDist / totalTpDist) * 100;
-      const tfInterval = progressPct >= 70 ? '15m' : '1h';
-      const tfLabel = progressPct >= 70 ? 'M15' : 'H1';
-      const tfMs = tfInterval === '15m' ? 15 * 60_000 : 3600_000;
+
+      if (progressPct >= 85) {
+        const softFloor = isLong ? (entry + totalTpDist * 0.35) : (entry - totalTpDist * 0.35);
+        const softBetter = isLong ? (softFloor > p.tierSlPrice) : (softFloor < p.tierSlPrice);
+        const softSafe = isLong ? (currentPrice > softFloor * 1.005) : (currentPrice < softFloor * 0.995);
+        if (softBetter && softSafe) {
+          p.tierSlPrice = softFloor;
+          stateMutated = true;
+          _logger.system(`[Shadow PnL] 🔒 [Soft Profit Lock 35% TP] ${p.symbol} (${p.signal}, ${progressPct.toFixed(0)}% TP) dời SL về $${softFloor.toFixed(4)}!`);
+        }
+      }
+
       const core = getCoreModule();
       if (core && typeof core.fetchBinanceKlines === 'function') {
         const fn = core.getRecentFractalSwing || core.getRecentM15FractalSwing;
+        const fnFast = typeof core.getRecentFastFractalSwing === 'function' ? core.getRecentFastFractalSwing : null;
         if (typeof fn === 'function') {
-          core.fetchBinanceKlines(p.symbol, tfInterval, null, 30).then((klines) => {
-            if (!Array.isArray(klines) || klines.length < 6) return;
-            const entryTs = p.fillTimestamp || p.entryTimestamp || 0;
+          const entryTs = p.fillTimestamp || p.entryTimestamp || 0;
+          const beFloor = isLong ? (entry * 1.0014) : (entry * 0.9986);
+          const tryApplyShadowSwing = (klines, swingFn, tfLabel, tfMs, minBars, minMarkGapPct = 0) => {
+            if (!Array.isArray(klines) || klines.length < minBars || typeof swingFn !== 'function') return false;
             const filtered = entryTs > 1e12
               ? klines.filter(c => (c.openTime || c.t || 0) >= (entryTs - 2 * tfMs))
               : klines;
-            if (filtered.length < 6) return;
-            const swing = fn(filtered, isLong);
-            if (!swing || typeof swing.price !== 'number') return;
+            if (filtered.length < minBars) return false;
+            const swing = swingFn(filtered, isLong);
+            if (!swing || typeof swing.price !== 'number') return false;
             const candidateSl = isLong ? swing.price * 0.9985 : swing.price * 1.0015;
-            const beFloor = isLong ? (entry * 1.0014) : (entry * 0.9986);
             const aboveBeFloor = isLong ? (candidateSl >= beFloor) : (candidateSl <= beFloor);
             const isBetter = isLong ? (candidateSl > p.tierSlPrice) : (candidateSl < p.tierSlPrice);
-            if (aboveBeFloor && isBetter) {
+            const safeFromMark = minMarkGapPct <= 0
+              ? true
+              : (isLong ? (currentPrice > candidateSl * (1 + minMarkGapPct)) : (currentPrice < candidateSl * (1 - minMarkGapPct)));
+            if (aboveBeFloor && isBetter && safeFromMark) {
               p.tierSlPrice = candidateSl;
-              saveActiveShadowPositions();
               _logger.system(`[Shadow PnL] 🌊 [Fractal ${tfLabel} Trailing SL] ${p.symbol} (${p.signal}, ${progressPct.toFixed(0)}% TP) dời SL về $${candidateSl.toFixed(4)}!`);
+              return true;
             }
-          }).catch(() => {});
+            return false;
+          };
+
+          if (progressPct >= 75) {
+            Promise.all([
+              core.fetchBinanceKlines(p.symbol, '15m', null, 30).catch(() => []),
+              core.fetchBinanceKlines(p.symbol, '5m', null, 30).catch(() => []),
+            ]).then(([m15k, m5k]) => {
+              let moved = false;
+              if (tryApplyShadowSwing(m15k, fn, 'M15', 15 * 60_000, 6, 0)) moved = true;
+              if (tryApplyShadowSwing(m15k, fnFast, 'M15 (3-nến)', 15 * 60_000, 4, 0.005)) moved = true;
+              if (tryApplyShadowSwing(m5k, fn, 'M5', 5 * 60_000, 6, 0.005)) moved = true;
+              if (moved) saveActiveShadowPositions();
+            }).catch(() => {});
+          } else {
+            const tfInterval = progressPct >= 60 ? '15m' : '1h';
+            const tfLabel = progressPct >= 60 ? 'M15' : 'H1';
+            const tfMs = tfInterval === '15m' ? 15 * 60_000 : 3600_000;
+            core.fetchBinanceKlines(p.symbol, tfInterval, null, 30).then((klines) => {
+              if (tryApplyShadowSwing(klines, fn, tfLabel, tfMs, 6, 0)) {
+                saveActiveShadowPositions();
+              }
+            }).catch(() => {});
+          }
         }
       }
     }

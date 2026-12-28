@@ -2108,7 +2108,7 @@ async function run() {
       // 3. Kiểm tra Tầng 3 + Dashboard API + Telegram /closeall trên bot-h4
       const h4AutoSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
       const h4SrvSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'dashboard', 'server.js'), 'utf8');
-      assert.ok(h4AutoSrc.includes('const m15ThresholdPct = bigWaveRide.active ? 55 : 70;') && h4AutoSrc.includes('WAVE_LOCK_'), 'bot-h4 checkTrailingSL phải có Tầng 3 Big-BTC-Wave');
+      assert.ok(h4AutoSrc.includes('const m15ThresholdPct = bigWaveRide.active ? 55 : 60;') && h4AutoSrc.includes('WAVE_LOCK_') && h4AutoSrc.includes('SOFT_LOCK_35PCT'), 'bot-h4 checkTrailingSL phải có Tầng 3 Big-BTC-Wave + Multi-Tier Fractal');
       assert.ok(h4SrvSrc.includes("'/api/wave-harvest'"), 'bot-h4 Dashboard phải có GET /api/wave-harvest');
       assert.strictEqual(typeof tgH4.COMMANDS['/closeall'], 'function', 'bot-h4 Telegram phải đăng ký /closeall');
 
@@ -4205,6 +4205,111 @@ async function run() {
     const r = spawnSync(pyBin, ['-c', pyScript], { cwd: path.join(__dirname, '..', '..'), encoding: 'utf8', timeout: 15000 });
     assert.strictEqual(r.status, 0, `Python trainer test failed: ${r.stderr || r.stdout}`);
     assert.ok((r.stdout || '').includes('PY_TRAINER_TEST_OK'), `Unexpected output: ${r.stdout}`);
+  });
+
+  await test('Multi-Tier Responsive Fractal Trailing SL (60% M15, 75% M15-3Bar/M5 + 0.5% gap, 85% Soft Floor +35% TP) & Candle-Boundary Cache Invalidation', async () => {
+    const cc = require('../src/services/candleCache');
+    const coreH4 = require('../../src/pp369/core');
+
+    // 1. Candle-boundary cache invalidation: cùng bucket -> cache hit, vượt biên :15 / :05 -> ép fetch lại ngay
+    const tBeforeM15 = Date.parse('2026-12-28T01:14:50Z');
+    const tSameM15   = Date.parse('2026-12-28T01:14:58Z');
+    const tAfterM15  = Date.parse('2026-12-28T01:15:02Z');
+    assert.strictEqual(cc.isSameCandleBucket(tBeforeM15, tSameM15, 15 * 60_000), true);
+    assert.strictEqual(cc.isSameCandleBucket(tBeforeM15, tAfterM15, 15 * 60_000), false);
+
+    let m15Fetches = 0;
+    const mockFetchKlines = async (sym, interval) => {
+      m15Fetches++;
+      return Array.from({ length: 12 }, (_, i) => ({ openTime: i * 900_000, open: 10, high: 11, low: 9, close: 10.5, volume: 100 }));
+    };
+    cc._m15RecentCache.delete('TESTBOUND');
+    await cc.fetchM15Recent('TESTBOUND', 30, { nowMs: tBeforeM15, fetchFn: mockFetchKlines });
+    assert.strictEqual(m15Fetches, 1);
+    await cc.fetchM15Recent('TESTBOUND', 30, { nowMs: tSameM15, fetchFn: mockFetchKlines });
+    assert.strictEqual(m15Fetches, 1, 'Trong cùng nến M15 phải dùng cache RAM (0 REST call thừa)');
+    await cc.fetchM15Recent('TESTBOUND', 30, { nowMs: tAfterM15, fetchFn: mockFetchKlines });
+    assert.strictEqual(m15Fetches, 2, 'Ngay khi bước qua biên đóng nến M15 (:15:02) phải vô hiệu hóa cache và fetch nến mới ngay');
+    cc._m15RecentCache.delete('TESTBOUND');
+
+    // 2. getRecentFastFractalSwing (3-bar non-repainting) đồng bộ trên cả bot-new & bot-h4
+    const fastLongBars = [
+      { openTime: 1, open: 102, high: 103, low: 101.5, close: 102 },
+      { openTime: 2, open: 101, high: 102, low: 100.5, close: 101.2 }, // 3-bar pivot low = 100.5 (không đủ 5-bar!)
+      { openTime: 3, open: 102, high: 104, low: 101.8, close: 103.5 }, // 1 nến đóng xác nhận
+      { openTime: 4, open: 103.5, high: 105, low: 99.0, close: 104 },  // nến đang chạy (phải bỏ qua -> 0 repaint)
+    ];
+    assert.strictEqual(cc.getRecentFractalSwing(fastLongBars, true), null, '5-bar không được khớp mảng 4 nến');
+    const swNew = cc.getRecentFastFractalSwing(fastLongBars, true);
+    const swH4  = coreH4.getRecentFastFractalSwing(fastLongBars, true);
+    assert.ok(swNew && swNew.price === 100.5, `bot-new 3-bar phải tìm đáy 100.5 (bỏ qua nến sống 99.0), got=${JSON.stringify(swNew)}`);
+    assert.ok(swH4 && swH4.price === 100.5, `bot-h4 3-bar phải tìm đáy 100.5, got=${JSON.stringify(swH4)}`);
+
+    const mockClient = {
+      cancelAlgoOrder: async () => {},
+      placeStopOrder: async () => ({ algoId: `sl_${Math.random().toString(36).slice(2, 8)}` }),
+    };
+
+    // 3. 62% TP: M15 5-nến bật sớm từ 60% TP (trước đây phải đợi 70% TP)
+    const tr62 = {
+      id: 't_frac_62', symbol: 'SKYAI', direction: 'LONG', status: 'active', entryFilled: true,
+      entryPrice: 100, targetPrice: 110, slPrice: 100.14, currentSlPrice: 100.14,
+      slMovedToBreakeven: true, leverage: 2, binanceSlOrderId: 'sl_be_62',
+    };
+    const r62 = await tradeMonitorNew.checkAndApplyFractalTrailingSL(tr62, 106.2, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: mockClient,
+      bigWaveActive: false, h1Candles: [], m15Candles: makeBullishFractalCandles(103.0), retryDelayMs: 1,
+    });
+    assert.strictEqual(r62.moved, true, `62% TP phải kích hoạt M15 5-nến sớm: ${JSON.stringify(r62)}`);
+    assert.strictEqual(r62.tf, 'M15');
+    assert.strictEqual(tr62.fractalTf, 'M15_FRACTAL');
+    assert.ok(tr62.slPrice > 102.8 && tr62.slPrice < 103.0);
+
+    // 4. 78% TP: M15 5-nến không có đáy trên BE, nhưng M15 3-nến có đáy 105.0 (cách mark 107.8 > 0.5%) -> phải dời SL
+    const tr78 = {
+      id: 't_frac_78', symbol: 'CATI', direction: 'LONG', status: 'active', entryFilled: true,
+      entryPrice: 100, targetPrice: 110, slPrice: 100.14, currentSlPrice: 100.14,
+      slMovedToBreakeven: true, leverage: 3, binanceSlOrderId: 'sl_be_78',
+    };
+    const m15Only3Bar = [
+      { openTime: 1, open: 102, high: 103, low: 101.0, close: 102 },
+      { openTime: 2, open: 104, high: 106, low: 103.5, close: 105.5 },
+      { openTime: 3, open: 106, high: 107, low: 105.8, close: 106.5 },
+      { openTime: 4, open: 105.5, high: 106.5, low: 105.0, close: 106.2 }, // 3-bar pivot low = 105.0 (n2 chưa có -> 5-bar không nhận!)
+      { openTime: 5, open: 106.2, high: 108.0, low: 106.0, close: 107.6 },
+      { openTime: 6, open: 107.6, high: 108.2, low: 107.2, close: 107.8 }, // live bar
+    ];
+    const r78 = await tradeMonitorNew.checkAndApplyFractalTrailingSL(tr78, 107.8, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: mockClient,
+      bigWaveActive: false, m15Candles: m15Only3Bar, m5Candles: [], retryDelayMs: 1,
+    });
+    assert.strictEqual(r78.moved, true, `78% TP phải bắt được M15 3-nến: ${JSON.stringify(r78)}`);
+    assert.strictEqual(r78.tf, 'M15_3BAR');
+    assert.strictEqual(tr78.fractalTf, 'M15_3BAR_FRACTAL');
+    assert.ok(tr78.slPrice > 104.8 && tr78.slPrice < 105.0);
+
+    // 4b. Chốt khoảng thở 0.5%: nếu M5 5-nến quá sát giá hiện tại (< 0.5%) phải TỪ CHỐI chống quét râu non
+    const rTooClose = await tradeMonitorNew.checkAndApplyFractalTrailingSL(tr78, 107.8, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: mockClient,
+      bigWaveActive: false, m15Candles: [], m5Candles: makeBullishFractalCandles(107.65), retryDelayMs: 1,
+    });
+    assert.strictEqual(rTooClose.moved, false, 'M5 quá sát markPrice (< 0.5%) phải bị chặn chống quét râu');
+    assert.strictEqual(rTooClose.reason, 'UNSAFE_VS_MARK');
+
+    // 5. 88% TP (sóng dựng đứng, không có bất kỳ Fractal nào trên BE, BTC bình thường) -> Sàn khóa lãi mềm +35% TP (= 103.5)
+    const tr88 = {
+      id: 't_frac_88', symbol: 'BTW', direction: 'LONG', status: 'active', entryFilled: true,
+      entryPrice: 100, targetPrice: 110, slPrice: 100.14, currentSlPrice: 100.14,
+      slMovedToBreakeven: true, leverage: 2, binanceSlOrderId: 'sl_be_88',
+    };
+    const r88 = await tradeMonitorNew.checkAndApplyFractalTrailingSL(tr88, 108.8, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: mockClient,
+      bigWaveActive: false, m15Candles: [], m5Candles: [], retryDelayMs: 1,
+    });
+    assert.strictEqual(r88.moved, true, `88% TP phải kích hoạt Sàn khóa lãi mềm +35% TP: ${JSON.stringify(r88)}`);
+    assert.strictEqual(r88.stage, 'SOFT_FLOOR');
+    assert.strictEqual(tr88.fractalTf, 'SOFT_LOCK_35PCT');
+    assert.ok(Math.abs(tr88.slPrice - 103.5) < 0.01, `Soft floor 35% TP phải là 103.5, got=${tr88.slPrice}`);
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);

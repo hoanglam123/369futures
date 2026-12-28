@@ -18,11 +18,14 @@ const binanceStream  = require('./binanceStream');
 const bracketManager = require('./bracketManager');
 const btcWaveHarvest = require('./btcWaveHarvest');
 const { isIpBanned } = require('./rateLimitGuard');
-const { fetchH1Recent, fetchM15Recent, getRecentFractalSwing } = require('./candleCache');
+const { fetchH1Recent, fetchM15Recent, fetchM5Recent, getRecentFractalSwing, getRecentFastFractalSwing } = require('./candleCache');
 
 const ENABLE_FRACTAL_TRAILING = process.env.ENABLE_FRACTAL_TRAILING !== 'false';
 const FRACTAL_CHECK_INTERVAL_MS = 20_000; // Quét lại tối đa mỗi 20s/vị thế (đồng bộ bot-h4)
 const FRACTAL_SWING_BUFFER_PCT  = 0.0015; // Đệm 0.15% sau râu nến Williams Fractal
+const FAST_FRACTAL_MARK_GAP_PCT = 0.005;  // Khoảng thở tối thiểu 0.5% so với giá hiện tại cho M15 3-nến / M5 / Sàn mềm (chống quét râu non)
+const SOFT_PROFIT_FLOOR_TRIGGER_PCT = 85; // >= 85% TP: bật sàn khóa lãi mềm dự phòng khi sóng chạy dựng đứng
+const SOFT_PROFIT_FLOOR_LOCK_RATIO  = 0.35; // Khóa tối thiểu +35% quãng đường TP (chỉ kích hoạt nếu cách mark >= 0.5%)
 
 const NEWS_CHAT_ID = process.env.TELEGRAM_NEWS_CHAT_ID || null;
 
@@ -3573,14 +3576,17 @@ function classifySyncCloseByFillPrice(trade, fillPrice) {
 }
 
 /**
- * Quản lý SL hợp nhất chuẩn bot-h4 (đã loại bỏ cơ chế TP1/TP2 cũ):
- * - Giai đoạn 1 (Risk-Free Breakeven @ >= 35% TP):
- *   Tự động kéo Hard STOP_MARKET SL về Entry ± phí (+1% ROI vốn) khi giá đi >= 35% quãng đường tới TP.
- * - Giai đoạn 2 (Williams Fractal H1/M15 Trailing SL):
- *   + 35% -> 70% TP: bám theo đáy/đỉnh sóng Williams Fractal 5 nến khung H1 (đệm 0.15%)
- *   + >= 70% TP: siết chặt theo Williams Fractal 5 nến khung M15 (đệm 0.15%)
- * - Chốt chặn bánh cóc 1 chiều (One-Way Ratchet): chỉ dời SL tốt hơn mức SL chặt nhất hiện có (getTightestCurrentSl)
- *   và đảm bảo nằm an toàn phía sau markPrice để tránh lỗi -2021.
+ * Quản lý SL hợp nhất đa tầng (đồng bộ bot-h4):
+ * - Giai đoạn 1 (Risk-Free Breakeven @ >= 50% TP):
+ *   Tự động kéo Hard STOP_MARKET SL về Entry ± 0.14% phí khứ hồi thực tế.
+ * - Giai đoạn 2 (Multi-Tier Williams Fractal Trailing SL):
+ *   + 50% -> 60% TP: bám đáy/đỉnh sóng Williams Fractal 5 nến khung H1 (đệm 0.15%, giữ thoáng chống quét râu non)
+ *   + 60% -> 75% TP (hoặc >= 55% khi có Sóng Lớn BTC): bật sớm M15 Fractal 5 nến kết hợp H1 (chọn mức chặt nhất)
+ *   + >= 75% TP: siết sát với M15 Fractal 5 nến + M15 3 nến (không repaint) + M5 Fractal 5 nến
+ *     (các tầng nhạy M15 3-nến & M5 bắt buộc giữ khoảng thở >= 0.5% so với giá hiện tại)
+ *   + >= 85% TP: Sàn khóa lãi mềm dự phòng +35% TP khi sóng dựng đứng chưa kịp tạo đáy Fractal (khoảng thở >= 0.5%)
+ * - Giai đoạn 3 (Sóng Lớn BTC BigWave): khóa sàn +20% TP (>=55%) / +40% TP (>=70%) khi cưỡi sóng lớn BTC.
+ * - Chốt chặn bánh cóc 1 chiều (One-Way Ratchet): tuyệt đối không kéo SL đi lùi.
  */
 async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
   if (!ENABLE_FRACTAL_TRAILING && !opts.forceEnable) return { moved: false, reason: 'DISABLED' };
@@ -3633,31 +3639,58 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     }
   }
 
-  // ── 2. Tính mốc Williams Fractal H1 / M15 + Tầng 3 Big-BTC-Wave (CHỈ khi lệnh đang cưỡi Sóng Lớn BTC) ──
+  // ── 2. Tính mốc Williams Fractal đa tầng (H1 → M15 5-nến → M15 3-nến & M5 5-nến) + Sàn khóa lãi ──
   const bigWaveRide = opts.bigWaveActive !== undefined
     ? { active: Boolean(opts.bigWaveActive), waveType: opts.bigWaveActive ? (isLong ? 'BIG_PUMP' : 'BIG_DUMP') : null }
     : btcWaveHarvest.isTradeRidingBigBtcWave(trade.direction, nowMs);
 
-  // Sóng BTC bình thường: M15 Fractal bật từ 70% TP & không có sàn bậc thang.
-  // CHỈ khi đang trong Sóng Lớn BTC cùng chiều (BIG_DUMP cho SHORT / BIG_PUMP cho LONG):
-  //   - Bật M15 Fractal sớm từ 55% TP để bám sát đỉnh/đáy cơn sóng 1h-2h
-  //   - Khóa lãi sàn bậc thang: >= 55% TP khóa tối thiểu +20% TP; >= 70% TP khóa tối thiểu +40% TP
-  const m15ThresholdPct = bigWaveRide.active ? 55 : 70;
-  const tfLabel = progressPct >= m15ThresholdPct ? 'M15' : 'H1';
-  let candles = null;
-  if (tfLabel === 'M15') {
-    candles = opts.m15Candles || await fetchM15Recent(trade.symbol, 30).catch(() => []);
+  // Ngưỡng kích hoạt từng tầng:
+  // - 50% -> 60% TP (bình thường): H1 5-nến
+  // - 60% -> 75% TP (hoặc >= 55% TP khi Sóng Lớn BTC): M15 5-nến + H1 5-nến (chọn mức chặt nhất)
+  // - >= 75% TP: M15 5-nến + M15 3-nến + M5 5-nến (chọn mức chặt nhất, tầng nhanh giữ khoảng thở >= 0.5%)
+  const m15ThresholdPct = bigWaveRide.active ? 55 : 60;
+  const fastTierActive  = progressPct >= 75;
+  const useM15          = progressPct >= m15ThresholdPct;
+  const primaryTfLabel  = fastTierActive ? 'M15' : (useM15 ? 'M15' : 'H1');
+
+  // Nếu caller chủ động inject nến mock trong unit test, không tự gọi HTTP ra ngoài cho khung không truyền
+  const hasMockCandles = opts.h1Candles !== undefined || opts.m15Candles !== undefined || opts.m5Candles !== undefined;
+
+  let h1Candles = [];
+  let m15Candles = [];
+  let m5Candles = [];
+
+  if (fastTierActive) {
+    const [m15Res, m5Res, h1Res] = await Promise.all([
+      opts.m15Candles !== undefined ? Promise.resolve(opts.m15Candles) : (!hasMockCandles ? fetchM15Recent(trade.symbol, 30, { nowMs }).catch(() => []) : Promise.resolve([])),
+      opts.m5Candles  !== undefined ? Promise.resolve(opts.m5Candles)  : (!hasMockCandles ? fetchM5Recent(trade.symbol, 30, { nowMs }).catch(() => [])  : Promise.resolve([])),
+      opts.h1Candles  !== undefined ? Promise.resolve(opts.h1Candles)  : Promise.resolve([]),
+    ]);
+    m15Candles = Array.isArray(m15Res) ? m15Res.slice(-30) : [];
+    m5Candles  = Array.isArray(m5Res)  ? m5Res.slice(-30)  : [];
+    h1Candles  = Array.isArray(h1Res)  ? h1Res.slice(-30)  : [];
+  } else if (useM15) {
+    const [m15Res, h1Res] = await Promise.all([
+      opts.m15Candles !== undefined ? Promise.resolve(opts.m15Candles) : (!hasMockCandles ? fetchM15Recent(trade.symbol, 30, { nowMs }).catch(() => []) : Promise.resolve([])),
+      opts.h1Candles  !== undefined ? Promise.resolve(opts.h1Candles)  : (!hasMockCandles ? fetchH1Recent(trade.symbol, 30, { nowMs }).catch(() => [])  : Promise.resolve([])),
+    ]);
+    m15Candles = Array.isArray(m15Res) ? m15Res.slice(-30) : [];
+    h1Candles  = Array.isArray(h1Res)  ? h1Res.slice(-30)  : [];
   } else {
-    candles = opts.h1Candles || await fetchH1Recent(trade.symbol, 30).catch(() => []);
+    const h1Res = opts.h1Candles !== undefined
+      ? opts.h1Candles
+      : (!hasMockCandles ? await fetchH1Recent(trade.symbol, 30, { nowMs }).catch(() => []) : []);
+    h1Candles = Array.isArray(h1Res) ? h1Res.slice(-30) : [];
   }
 
-  // Dùng trực tiếp 30 nến gần nhất giống bot-h4 (không khóa cứng 4-5h đầu cho H1; One-Way Ratchet + sàn BE 0.14% đảm bảo không bao giờ kéo lùi SL)
-  const recentCandles = Array.isArray(candles) ? candles.slice(-30) : [];
-
   let validFractalPrice = null;
+  let winningFractalTf = primaryTfLabel;
+  let winningFractalCode = `${primaryTfLabel}_FRACTAL`;
+  let winningFractalLabel = `Fractal ${primaryTfLabel}`;
   let fractalRejectReason = 'NO_FRACTAL_SWING';
-  const swing = recentCandles.length >= 6 ? getRecentFractalSwing(recentCandles, isLong) : null;
-  if (swing && typeof swing.price === 'number') {
+
+  const evaluateSwingCandidate = (swing, tfKey, tfCode, labelText, minMarkGapPct) => {
+    if (!swing || typeof swing.price !== 'number' || swing.price <= 0) return;
     const rawCandidate = isLong
       ? swing.price * (1 - FRACTAL_SWING_BUFFER_PCT)
       : swing.price * (1 + FRACTAL_SWING_BUFFER_PCT);
@@ -3668,16 +3701,67 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
       : true;
     const isLargeEnoughDelta = !currentSl || Math.abs(candidateSl - currentSl) / currentSl >= 0.001;
     const isSafeFromMark = isLong
-      ? (currentPrice > candidateSl * 1.001)
-      : (currentPrice < candidateSl * 0.999);
+      ? (currentPrice > candidateSl * (1 + minMarkGapPct))
+      : (currentPrice < candidateSl * (1 - minMarkGapPct));
 
-    if (!isBetterSl) fractalRejectReason = 'NOT_BETTER_THAN_CURRENT_SL';
-    else if (!isLargeEnoughDelta) fractalRejectReason = 'DELTA_TOO_SMALL';
-    else if (!isSafeFromMark) fractalRejectReason = 'UNSAFE_VS_MARK';
-    else validFractalPrice = candidateSl;
+    if (!isBetterSl) {
+      if (validFractalPrice == null) fractalRejectReason = 'NOT_BETTER_THAN_CURRENT_SL';
+      return;
+    }
+    if (!isLargeEnoughDelta) {
+      if (validFractalPrice == null && fractalRejectReason === 'NO_FRACTAL_SWING') fractalRejectReason = 'DELTA_TOO_SMALL';
+      return;
+    }
+    if (!isSafeFromMark) {
+      if (validFractalPrice == null && fractalRejectReason === 'NO_FRACTAL_SWING') fractalRejectReason = 'UNSAFE_VS_MARK';
+      return;
+    }
+
+    // Chỉ thay thế khi chặt hơn RÕ RỆT so với ứng viên trước đó (khi bằng giá, giữ nhãn 5-nến chặt hơn)
+    const strictlyTighter = validFractalPrice == null ||
+      (isLong ? candidateSl > validFractalPrice + 1e-12 : candidateSl < validFractalPrice - 1e-12);
+    if (strictlyTighter) {
+      validFractalPrice = candidateSl;
+      winningFractalTf = tfKey;
+      winningFractalCode = tfCode;
+      winningFractalLabel = labelText;
+    }
+  };
+
+  // Đánh giá theo thứ tự từ chuẩn (5 nến) → nhạy (3 nến / M5) để giữ nhãn chuẩn khi trùng mức đáy/đỉnh
+  if (h1Candles.length >= 6) {
+    evaluateSwingCandidate(getRecentFractalSwing(h1Candles, isLong), 'H1', 'H1_FRACTAL', 'Fractal H1', 0.001);
+  }
+  if (m15Candles.length >= 6) {
+    evaluateSwingCandidate(getRecentFractalSwing(m15Candles, isLong), 'M15', 'M15_FRACTAL', 'Fractal M15', 0.001);
+  }
+  if (fastTierActive && m15Candles.length >= 4) {
+    evaluateSwingCandidate(getRecentFastFractalSwing(m15Candles, isLong), 'M15_3BAR', 'M15_3BAR_FRACTAL', 'Fractal M15 (3-nến)', FAST_FRACTAL_MARK_GAP_PCT);
+  }
+  if (fastTierActive && m5Candles.length >= 6) {
+    evaluateSwingCandidate(getRecentFractalSwing(m5Candles, isLong), 'M5', 'M5_FRACTAL', 'Fractal M5', FAST_FRACTAL_MARK_GAP_PCT);
   }
 
-  // Tầng 3b: Sàn khóa lãi bậc thang (CHỈ áp dụng khi bigWaveRide.active === true!)
+  // Tầng 3a: Sàn khóa lãi mềm dự phòng khi sóng dựng đứng áp sát đích (>= 85% TP -> khóa tối thiểu +35% TP)
+  let validSoftFloorPrice = null;
+  if (progressPct >= SOFT_PROFIT_FLOOR_TRIGGER_PCT) {
+    const rawSoftFloor = isLong
+      ? trade.entryPrice + totalTpDist * SOFT_PROFIT_FLOOR_LOCK_RATIO
+      : trade.entryPrice - totalTpDist * SOFT_PROFIT_FLOOR_LOCK_RATIO;
+    const softFloorSl = parseFloat(rawSoftFloor.toFixed(decimals));
+    const isBetterSoft = currentSl != null
+      ? (isLong ? softFloorSl > currentSl : softFloorSl < currentSl)
+      : true;
+    const isLargeSoftDelta = !currentSl || Math.abs(softFloorSl - currentSl) / currentSl >= 0.001;
+    const isSafeSoftFloor = isLong
+      ? (currentPrice > softFloorSl * (1 + FAST_FRACTAL_MARK_GAP_PCT))
+      : (currentPrice < softFloorSl * (1 - FAST_FRACTAL_MARK_GAP_PCT));
+    if (isBetterSoft && isLargeSoftDelta && isSafeSoftFloor) {
+      validSoftFloorPrice = softFloorSl;
+    }
+  }
+
+  // Tầng 3b: Sàn khóa lãi bậc thang Sóng Lớn BTC (CHỈ áp dụng khi bigWaveRide.active === true!)
   let validWaveFloorPrice = null;
   let waveFloorPctLabel = null;
   if (bigWaveRide.active && progressPct >= 55) {
@@ -3699,13 +3783,23 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     }
   }
 
-  // ── 3. Chọn MỘT đích duy nhất chặt nhất giữa Fractal, Wave Floor (khi có sóng lớn BTC) & Breakeven ──
+  // ── 3. Chọn MỘT đích duy nhất chặt nhất giữa Fractal, Soft Floor (>=85% TP), Wave Floor & Breakeven ──
   let bestTrailingPrice = validFractalPrice;
   let bestTrailingSource = validFractalPrice != null ? 'FRACTAL' : null;
+
+  if (validSoftFloorPrice != null) {
+    const softTighter = bestTrailingPrice == null ||
+      (isLong ? validSoftFloorPrice > bestTrailingPrice : validSoftFloorPrice < bestTrailingPrice);
+    if (softTighter) {
+      bestTrailingPrice = validSoftFloorPrice;
+      bestTrailingSource = 'SOFT_FLOOR';
+    }
+  }
+
   if (validWaveFloorPrice != null) {
-    const floorTighterThanFractal = bestTrailingPrice == null ||
+    const floorTighter = bestTrailingPrice == null ||
       (isLong ? validWaveFloorPrice > bestTrailingPrice : validWaveFloorPrice < bestTrailingPrice);
-    if (floorTighterThanFractal) {
+    if (floorTighter) {
       bestTrailingPrice = validWaveFloorPrice;
       bestTrailingSource = 'WAVE_FLOOR';
     }
@@ -3719,7 +3813,10 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
   if (useTrailing) {
     const prevSl = currentSl;
     const isWaveFloorWin = bestTrailingSource === 'WAVE_FLOOR';
-    const labelStr = isWaveFloorWin ? `BigWave Lock ${waveFloorPctLabel}` : `Fractal ${tfLabel}`;
+    const isSoftFloorWin = bestTrailingSource === 'SOFT_FLOOR';
+    const labelStr = isWaveFloorWin
+      ? `BigWave Lock ${waveFloorPctLabel}`
+      : (isSoftFloorWin ? `Soft Profit Lock ${Math.round(SOFT_PROFIT_FLOOR_LOCK_RATIO * 100)}% TP` : winningFractalLabel);
     if (client && hasExchangePos) {
       const res = await bracketManager.ratchetTrailingFractal({
         client,
@@ -3739,7 +3836,9 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     }
 
     trade.fractalSlPrice = bestTrailingPrice;
-    trade.fractalTf = isWaveFloorWin ? `WAVE_LOCK_${waveFloorPctLabel}` : `${tfLabel}_FRACTAL`;
+    trade.fractalTf = isWaveFloorWin
+      ? `WAVE_LOCK_${waveFloorPctLabel}`
+      : (isSoftFloorWin ? `SOFT_LOCK_${Math.round(SOFT_PROFIT_FLOOR_LOCK_RATIO * 100)}PCT` : winningFractalCode);
     if (progressPct >= beTriggerPct && (isLong ? bestTrailingPrice > trade.entryPrice : bestTrailingPrice < trade.entryPrice)) {
       trade.slMovedToBreakeven = true;
     }
@@ -3748,7 +3847,8 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     const lev = trade.leverage || 1;
     const isProfitLock = isLong ? (bestTrailingPrice > trade.entryPrice) : (bestTrailingPrice < trade.entryPrice);
     const lockedRoi = ((Math.abs(bestTrailingPrice - trade.entryPrice) / trade.entryPrice) * lev * 100) * (isProfitLock ? 1 : -1);
-    log.trade(`[${isWaveFloorWin ? 'BigWave Profit Lock' : 'Fractal Trailing SL'}] 🌊 ${trade.symbol} ${trade.direction} (${labelStr}, ${progressPct.toFixed(0)}% TP): Dời SL ${fmtPrice(prevSl)} → ${fmtPrice(bestTrailingPrice)} (Khóa ${lockedRoi >= 0 ? '+' : ''}${lockedRoi.toFixed(1)}% vốn)`);
+    const logCategory = isWaveFloorWin ? 'BigWave Profit Lock' : (isSoftFloorWin ? 'Soft Profit Lock' : 'Fractal Trailing SL');
+    log.trade(`[${logCategory}] 🌊 ${trade.symbol} ${trade.direction} (${labelStr}, ${progressPct.toFixed(0)}% TP): Dời SL ${fmtPrice(prevSl)} → ${fmtPrice(bestTrailingPrice)} (Khóa ${lockedRoi >= 0 ? '+' : ''}${lockedRoi.toFixed(1)}% vốn)`);
 
     if (!opts.silent) {
       const dirLabel = isLong ? '🟢 LONG' : '🔴 SHORT';
@@ -3756,12 +3856,16 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
       const roiSign = lockedRoi >= 0 ? '+' : '';
       const fractalTitle = isWaveFloorWin
         ? `⚡ <b>KHÓA LÃI SÓNG LỚN BTC (${waveFloorPctLabel} | ${roiSign}${lockedRoi.toFixed(1)}% vốn) — ${trade.symbol} ${dirLabel}${levTag}</b>`
-        : (isProfitLock
-          ? `🚀 <b>KHÓA LÃI SÓNG ${tfLabel} FRACTAL (${roiSign}${lockedRoi.toFixed(1)}% vốn) — ${trade.symbol} ${dirLabel}${levTag}</b>`
-          : `🌊 <b>NÂNG SL BÁM SÓNG ${tfLabel} FRACTAL (${roiSign}${lockedRoi.toFixed(1)}% vốn) — ${trade.symbol} ${dirLabel}${levTag}</b>`);
+        : (isSoftFloorWin
+          ? `🔒 <b>KHÓA LÃI SÀN MỀM (${Math.round(SOFT_PROFIT_FLOOR_LOCK_RATIO * 100)}% TP | ${roiSign}${lockedRoi.toFixed(1)}% vốn) — ${trade.symbol} ${dirLabel}${levTag}</b>`
+          : (isProfitLock
+            ? `🚀 <b>KHÓA LÃI SÓNG ${winningFractalTf} FRACTAL (${roiSign}${lockedRoi.toFixed(1)}% vốn) — ${trade.symbol} ${dirLabel}${levTag}</b>`
+            : `🌊 <b>NÂNG SL BÁM SÓNG ${winningFractalTf} FRACTAL (${roiSign}${lockedRoi.toFixed(1)}% vốn) — ${trade.symbol} ${dirLabel}${levTag}</b>`));
       const footerLine = isWaveFloorWin
         ? `<i>🌊 Đang trong Sóng Lớn BTC — tự động nâng sàn khóa lãi bảo vệ thành quả sóng</i>`
-        : `<i>🌊 Đã dời Hard STOP_MARKET SL trên Binance bám sát đáy/đỉnh Williams Fractal ${tfLabel}${bigWaveRide.active ? ' (Sóng Lớn BTC: kích hoạt sớm từ 55% TP)' : ''}</i>`;
+        : (isSoftFloorWin
+          ? `<i>🔒 Giá đã áp sát đích (>= ${SOFT_PROFIT_FLOOR_TRIGGER_PCT}% TP) — tự động kéo sàn khóa lãi dự phòng bảo toàn thành quả</i>`
+          : `<i>🌊 Đã dời Hard STOP_MARKET SL trên Binance bám sát đáy/đỉnh Williams ${winningFractalLabel}${bigWaveRide.active ? ' (Sóng Lớn BTC: kích hoạt sớm từ 55% TP)' : ''}</i>`);
       const notifyFn = typeof opts.sendMessagesFn === 'function' ? opts.sendMessagesFn : sendMessages;
       notifyFn([
         `${fractalTitle}\n` +
@@ -3780,8 +3884,10 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
 
     return {
       moved: true,
-      stage: isWaveFloorWin ? 'WAVE_FLOOR' : 'FRACTAL',
-      tf: isWaveFloorWin ? `WAVE_LOCK_${waveFloorPctLabel}` : tfLabel,
+      stage: isWaveFloorWin ? 'WAVE_FLOOR' : (isSoftFloorWin ? 'SOFT_FLOOR' : 'FRACTAL'),
+      tf: isWaveFloorWin
+        ? `WAVE_LOCK_${waveFloorPctLabel}`
+        : (isSoftFloorWin ? `SOFT_LOCK_${Math.round(SOFT_PROFIT_FLOOR_LOCK_RATIO * 100)}PCT` : winningFractalTf),
       bigWaveActive: bigWaveRide.active,
       prevSl,
       newSl: bestTrailingPrice,
@@ -3825,7 +3931,7 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
             `📈 Giá HT:  <code>${fmtPrice(currentPrice)}</code>  <i>(${progressPct.toFixed(0)}% quãng đường TP)</i>\n` +
             `🔒 SL mới:  <code>${fmtPrice(validBePrice)}</code>  <i>(Hòa vốn + phí 0.14%)</i>\n` +
             `🎯 TP giữ:  <code>${fmtPrice(trade.targetPrice)}</code>\n` +
-            `<i>🌊 Bắt đầu kích hoạt Williams Fractal Trailing SL (H1 → M15)</i>`,
+            `<i>🌊 Bắt đầu kích hoạt Williams Fractal Trailing SL (H1 → M15 → M5)</i>`,
           ]).then(() => {
             log.telegram(`Gửi alert Breakeven ${trade.symbol} thành công`);
           }).catch(e => {
@@ -3839,7 +3945,7 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     }
   }
 
-  return { moved: false, reason: fractalRejectReason, currentSl, tf: tfLabel };
+  return { moved: false, reason: fractalRejectReason, currentSl, tf: primaryTfLabel };
 }
 
 /**
