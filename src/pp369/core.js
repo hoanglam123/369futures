@@ -229,13 +229,23 @@ function clearYearlyCaches() {
   _botNewH1RefLoadedAt = 0;
 }
 
-// ─── Lọc coin theo độ rộng grid (Sàn an toàn vật lý - Sanity Guard) ───────────
-// Sàn vật lý tối thiểu để đảm bảo đủ biên độ dao động, tránh bẫy nhiễu nến cắn SL:
-// - Top 30 Blue Chip (BTC, ETH, BNB...): Thanh khoản dày, râu ngắn -> tối thiểu >= 2.2%
-// - Altcoin / Midcap / Lowcap: Râu dài, biến động mạnh -> BẮT BUỘC tối thiểu >= 3.2%
-const GRID_MIN_PCT = 3.2;          // Sàn vật lý Altcoin/Midcap/Lowcap: tối thiểu 3.2%
-const GRID_MIN_PCT_TOP30 = 2.2;    // Sàn vật lý Top 30 Blue Chip: tối thiểu 2.2%
+// ─── Lọc coin theo độ rộng grid (Đồng bộ 100% với bot-new: 2.0% – 30.0% cho mọi coin) ───
+const GRID_MIN_PCT = 2.0;          // Sàn vật lý đồng bộ bot-new: tối thiểu 2.0% cho mọi coin
+const GRID_MIN_PCT_TOP30 = 2.0;    // Đồng bộ 2.0% với bot-new (giữ hằng số tương thích ngược)
 const GRID_MAX_PCT = 30;           // Trần vật lý 30%
+const UNIVERSE_EXCLUDED_STABLECOINS = new Set(['USDT', 'USDC', 'BUSD', 'DAI', 'TUSD', 'FDUSD', 'EUR', 'GBP']);
+
+/**
+ * Kiểm tra mã coin có hợp lệ vào Vũ trụ giao dịch không (đồng bộ bot-new dynamicUniverse.js):
+ * - Loại Stablecoins (USDT, USDC, BUSD, DAI, TUSD, FDUSD, EUR, GBP)
+ * - Chỉ giữ mã chuẩn ký tự A-Z, 0-9 (không chứa hậu tố hợp đồng kỳ hạn hay ký tự đặc biệt)
+ */
+function isEligibleUniverseSymbol(symbol) {
+  if (!symbol) return false;
+  const cleanSym = String(symbol).toUpperCase().replace(/USDT$/, '');
+  if (!cleanSym || UNIVERSE_EXCLUDED_STABLECOINS.has(cleanSym)) return false;
+  return /^[A-Z0-9]+$/.test(cleanSym);
+}
 
 let _top100SymbolsCache = null;
 let _top100CacheTime = 0;
@@ -333,9 +343,7 @@ function getGridStepPct(h1Entry, currentPrice) {
 }
 
 /**
- * Kiểm tra coin có nằm trong ngưỡng grid cho phép không.
- * Top 100 marketcap: 2% – 25%
- * Coin còn lại: 3% – 25%
+ * Kiểm tra coin có nằm trong ngưỡng grid cho phép không (đồng bộ bot-new: 2.0% – 30.0% cho mọi coin).
  * @param {{ step: number, openPrice: number, symbol?: string }} h1Entry
  * @param {number} [currentPrice]
  * @param {string} [symbol]
@@ -3647,7 +3655,7 @@ module.exports = {
   initH4Cache, getYearStartMs, getYearLabel, isH4YearCandleClosed, clearYearlyCaches, tryBuildYearlyH4FromLocalCaches,
   get YEAR_START_MS() { return getYearStartMs(); },
   fetchBinanceKlines, fetchH4Reference, buildLevelGrid,
-  getGridStepPct, isGridWidthValid, GRID_MIN_PCT, GRID_MIN_PCT_TOP30, GRID_MIN_PCT_TOP100: GRID_MIN_PCT_TOP30, GRID_MAX_PCT, getMinGridPct, isTop100Symbol, isTop30Symbol, isTop50Symbol, getMarketCapRank,
+  getGridStepPct, isGridWidthValid, isEligibleUniverseSymbol, GRID_MIN_PCT, GRID_MIN_PCT_TOP30, GRID_MIN_PCT_TOP100: GRID_MIN_PCT_TOP30, GRID_MAX_PCT, getMinGridPct, isTop100Symbol, isTop30Symbol, isTop50Symbol, getMarketCapRank,
   isSymbolInGridBlacklist, getGridBlacklistInfo, addToGridBlacklist, classifyCandleGeometry,
   getRecentFractalSwing,
   getRecentFastFractalSwing,

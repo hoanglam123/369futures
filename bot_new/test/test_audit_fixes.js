@@ -4312,6 +4312,33 @@ async function run() {
     assert.ok(Math.abs(tr88.slPrice - 103.5) < 0.01, `Soft floor 35% TP phải là 103.5, got=${tr88.slPrice}`);
   });
 
+  await test('Đồng bộ lọc Coin & Grid 2.0%-30.0% giữa bot-h4 và bot-new (loại Stablecoin, sàn 2.0% đồng nhất)', async () => {
+    const coreH4 = require('../../src/pp369/core');
+    const dynNew = require('../src/services/dynamicUniverse');
+
+    assert.strictEqual(coreH4.GRID_MIN_PCT, 2.0);
+    assert.strictEqual(coreH4.GRID_MIN_PCT_TOP30, 2.0);
+    assert.strictEqual(coreH4.GRID_MAX_PCT, 30);
+    assert.strictEqual(dynNew.GRID_MIN_PCT, 2.0);
+    assert.strictEqual(dynNew.GRID_MAX_PCT, 30.0);
+    assert.strictEqual(coreH4.getMinGridPct('BTC'), 2.0);
+    assert.strictEqual(coreH4.getMinGridPct('RANDOM_ALT'), 2.0);
+
+    // Altcoin có grid 2.5% -> trước kia bot-h4 loại (<3.2%), nay cả 2 bot đều chấp nhận (>=2.0%)
+    assert.strictEqual(coreH4.isGridWidthValid({ step: 0.03, openPrice: 1.2 }, 1.2, 'RANDOM_ALT'), true);
+    assert.strictEqual(dynNew.isGridWidthValid(1.2), true);
+    // Coin có grid 1.9% (<2.0%) hoặc 31% (>30%) -> cả 2 bot đều loại
+    assert.strictEqual(coreH4.isGridWidthValid({ step: 0.03, openPrice: 1.58 }, 1.58, 'BTC'), false);
+    assert.strictEqual(coreH4.isGridWidthValid({ step: 0.3, openPrice: 0.96 }, 0.96, 'RANDOM_ALT'), false);
+
+    // Loại Stablecoin & ký tự đặc biệt giống bot-new
+    assert.strictEqual(coreH4.isEligibleUniverseSymbol('USDC'), false);
+    assert.strictEqual(coreH4.isEligibleUniverseSymbol('FDUSD'), false);
+    assert.strictEqual(coreH4.isEligibleUniverseSymbol('BTC_260626'), false);
+    assert.strictEqual(coreH4.isEligibleUniverseSymbol('BTC'), true);
+    assert.strictEqual(coreH4.isEligibleUniverseSymbol('1000PEPE'), true);
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

@@ -5,23 +5,28 @@ require('dotenv').config({ override: true });
 const fs = require('fs');
 const path = require('path');
 const { startAutoTrade } = require('../src/trader/autoTrade');
-const { loadLeverageBrackets } = require('../src/trader/binance');
-const { initH4Cache, isGridWidthValid, GRID_MIN_PCT, GRID_MAX_PCT, getYearStartMs, isH4YearCandleClosed, updatePricesRest, getMarkPrice } = require('../src/pp369');
+const { loadStepSizes, loadLeverageBrackets } = require('../src/trader/binance');
+const { initH4Cache, isGridWidthValid, isEligibleUniverseSymbol, GRID_MIN_PCT, GRID_MAX_PCT, getYearStartMs, isH4YearCandleClosed, updatePricesRest, getMarkPrice } = require('../src/pp369');
 const { notifyBotStart } = require('../src/pp369/telegram');
 
 async function main() {
   let coins = [];
   const filePath = path.join(__dirname, '../data/step_sizes.json');
 
+  // Đồng bộ bot-new: làm mới danh sách cặp Futures USDT-M Perpetual active (cache 12h) trước khi lọc Universe
+  await loadStepSizes().catch(err => console.warn('[AutoTrade] Không thể làm mới step_sizes trước khi lọc coin:', err.message));
+
   if (fs.existsSync(filePath)) {
     try {
       const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
       const stepSizes = data.stepSizes || {};
       
-      // Lấy toàn bộ danh sách mã có trong stepSizes
+      // Lấy toàn bộ cặp USDT-M Perpetual đang TRADING & loại stablecoins/ký tự đặc biệt (đồng bộ bot-new)
       const allSymbols = Object.keys(stepSizes)
         .filter(sym => sym.endsWith('USDT') && !sym.includes('_'))
-        .map(sym => sym.replace('USDT', ''));
+        .map(sym => sym.replace('USDT', ''))
+        .filter(sym => isEligibleUniverseSymbol(sym));
+      const activeSet = new Set(allSymbols);
       
       // Gọi initH4Cache để kiểm tra và nạp nến H4 đầu năm hiện tại (chỉ sau 04:00:15 UTC ngày 01/01)
       const currentYearStart = getYearStartMs();
@@ -43,7 +48,7 @@ async function main() {
       const allValid = yearClosed
         ? Object.entries(updatedH4Cache)
             .filter(([sym, e]) => {
-              if (e.yearStart !== currentYearStart || e.failed) return false;
+              if (!activeSet.has(sym) || e.yearStart !== currentYearStart || e.failed) return false;
               const currentPrice = getMarkPrice(sym);
               return isGridWidthValid(e, currentPrice, sym);
             })
@@ -53,7 +58,7 @@ async function main() {
       const filtered = yearClosed
         ? Object.entries(updatedH4Cache)
             .filter(([sym, e]) => {
-              if (e.yearStart !== currentYearStart || e.failed) return false;
+              if (!activeSet.has(sym) || e.yearStart !== currentYearStart || e.failed) return false;
               const currentPrice = getMarkPrice(sym);
               return !isGridWidthValid(e, currentPrice, sym);
             })

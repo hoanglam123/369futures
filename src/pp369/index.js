@@ -96,6 +96,7 @@ module.exports = {
   getStep: core.getStep,
   getGridStepPct: core.getGridStepPct,
   isGridWidthValid: core.isGridWidthValid,
+  isEligibleUniverseSymbol: core.isEligibleUniverseSymbol,
   GRID_MIN_PCT: core.GRID_MIN_PCT,
   GRID_MIN_PCT_TOP30: core.GRID_MIN_PCT_TOP30,
   GRID_MIN_PCT_TOP100: core.GRID_MIN_PCT_TOP30,

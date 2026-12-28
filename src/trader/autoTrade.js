@@ -70,6 +70,7 @@ const {
   onPriceUpdate,
   score369Method,
   isGridWidthValid,
+  isEligibleUniverseSymbol,
   getMinGridPct,
   GRID_MAX_PCT,
   initH4Cache,
@@ -3087,10 +3088,17 @@ async function startAutoTrade(coins) {
       if (!fs.existsSync(cachePath)) return;
       const cacheData = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
       const h4Cache = cacheData.h4Cache || {};
+      const activeStepSyms = new Set(
+        Object.keys(cacheData.stepSizes || {})
+          .filter(s => s.endsWith('USDT') && !s.includes('_'))
+          .map(s => s.replace('USDT', ''))
+          .filter(s => isEligibleUniverseSymbol(s))
+      );
       const curYearStart = getYearStartMs();
       const newList = Object.entries(h4Cache)
         .filter(([sym, e]) => {
-          if (e.yearStart !== curYearStart || e.failed) return false;
+          if (activeStepSyms.size > 0 && !activeStepSyms.has(sym)) return false;
+          if (!isEligibleUniverseSymbol(sym) || e.yearStart !== curYearStart || e.failed) return false;
           const currentPrice = getMarkPrice(sym);
           return isGridWidthValid(e, currentPrice, sym);
         })
@@ -3244,7 +3252,8 @@ async function startAutoTrade(coins) {
           const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
           const stepSymbols = Object.keys(data.stepSizes || {})
             .filter(s => s.endsWith('USDT') && !s.includes('_'))
-            .map(s => s.replace('USDT', ''));
+            .map(s => s.replace('USDT', ''))
+            .filter(s => isEligibleUniverseSymbol(s));
           if (stepSymbols.length > 0) allSymbols = stepSymbols;
         } catch (_) {}
       }
@@ -3260,9 +3269,16 @@ async function startAutoTrade(coins) {
         try {
           const updatedData = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
           const updatedH4Cache = updatedData.h4Cache || {};
+          const activeStepSet = new Set(
+            Object.keys(updatedData.stepSizes || {})
+              .filter(s => s.endsWith('USDT') && !s.includes('_'))
+              .map(s => s.replace('USDT', ''))
+              .filter(s => isEligibleUniverseSymbol(s))
+          );
           const newList = Object.entries(updatedH4Cache)
             .filter(([sym, e]) => {
-              if (e.yearStart !== curYearStart || e.failed) return false;
+              if (activeStepSet.size > 0 && !activeStepSet.has(sym)) return false;
+              if (!isEligibleUniverseSymbol(sym) || e.yearStart !== curYearStart || e.failed) return false;
               const currentPrice = getMarkPrice(sym);
               return isGridWidthValid(e, currentPrice, sym);
             })
