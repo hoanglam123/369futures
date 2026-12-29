@@ -162,15 +162,15 @@ function makeFractalCandles(lows, highs) {
       direction: 'LONG',
       entryPrice: 100,
       targetPrice: 120,
-      slPrice: 96,
-      currentSlPrice: 96,
+      slPrice: 86.67,
+      currentSlPrice: 86.67,
       leverage: 5,
       entryFilled: true,
       status: 'active',
       binanceSlOrderId: 'SL_INIT',
     };
 
-    // 3a. Chưa đủ 50% TP (giá 105 = 25% TP và 108 = 40% TP) -> không dời
+    // 3a. Chưa đủ min(50% TP, 0.75R) (giá 105 = 25% TP / 0.38R và 108 = 40% TP / 0.60R) -> không dời
     const r0 = await tradeMonitor.checkAndApplyFractalTrailingSL(trade, 105, {
       client: mockClient, forceCheck: true, skipSave: true
     });

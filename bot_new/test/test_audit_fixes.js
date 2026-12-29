@@ -80,8 +80,8 @@ async function run() {
       leverage: 10,
       binanceSlOrderId: 'old_sl_1',
     };
-    // 40% TP (2040) -> CHƯA đủ 50% TP, không được kéo BE sớm
-    const resEarly = await tradeMonitorNew.checkAndApplyFractalTrailingSL(trade, 2040, {
+    // 30% TP / 0.60R (2030) -> CHƯA đủ min(50% TP, 0.75R), không được kéo BE sớm
+    const resEarly = await tradeMonitorNew.checkAndApplyFractalTrailingSL(trade, 2030, {
       forceEnable: true,
       forceCheck: true,
       skipSave: true,
@@ -4389,6 +4389,75 @@ async function run() {
 
     const closedRev = { symbol: 'ADA', direction: 'LONG', status: 'reversed', closedAt: new Date(t0).toISOString() };
     assert.strictEqual(tradeMonitorNew.evaluatePostCloseCooldown(closedRev, 'SHORT', t0 + 10 * 60_000).skip, true, 'Trạng thái reversed vẫn phải giữ cơ chế pendingReversalEntry');
+  });
+
+  await test('R-Capped Breakeven min(50% TP, 0.75R) & Early M15 Fractal @ 1.0R cho lệnh TP xa khi BTC Sideway (CẢ 2 bot)', async () => {
+    const mockClient = {
+      cancelAlgoOrder: async () => {},
+      placeStopOrder: async () => ({ algoId: `sl_${Math.random().toString(36).slice(2, 8)}` }),
+    };
+
+    // 1. Lệnh TP xa 2.8R giống AKE SHORT (Entry 100, SL 106 [6%], TP 83.2 [16.8% -> 2.8R])
+    const farShort = {
+      id: 't_ake_rcap', symbol: 'AKE', direction: 'SHORT', status: 'active', entryFilled: true,
+      entryPrice: 100, targetPrice: 83.2, slPrice: 106, currentSlPrice: 106, slPct: 6.0,
+      leverage: 2, binanceSlOrderId: 'sl_ake_init',
+    };
+    // +0.60R (giá 96.4 = 21.4% TP) -> CHƯA đủ 0.75R
+    const r06 = await tradeMonitorNew.checkAndApplyFractalTrailingSL(farShort, 96.4, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: mockClient,
+      bigWaveActive: false, h1Candles: [], m15Candles: [], retryDelayMs: 1,
+    });
+    assert.strictEqual(r06.moved, false);
+    assert.strictEqual(r06.reason, 'BELOW_BE_TRIGGER');
+
+    // +0.80R (giá 95.2 = 28.6% TP, trước kia không kịp BE vì < 50% TP!) -> PHẢI KHÓA BE NGAY tại 0.75R
+    const r08 = await tradeMonitorNew.checkAndApplyFractalTrailingSL(farShort, 95.2, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: mockClient,
+      bigWaveActive: false, h1Candles: [], m15Candles: [], retryDelayMs: 1,
+    });
+    assert.strictEqual(r08.moved, true, `Lệnh 2.8R lãi +0.80R phải khóa BE sớm theo trần 0.75R: ${JSON.stringify(r08)}`);
+    assert.strictEqual(r08.stage, 'BREAKEVEN');
+    assert.strictEqual(r08.tf, 'BE_0.75R');
+    assert.strictEqual(farShort.slMovedToBreakeven, true);
+    assert.ok(farShort.slPrice < 100 && farShort.slPrice >= 99.8, `BE SHORT phải ~99.86, got=${farShort.slPrice}`);
+
+    // +1.05R (giá 93.7 = 37.5% TP, dưới 60% TP cũ!) -> PHẢI BẬT SỚM FRACTAL M15 5-nến khóa lãi dương
+    const m15ShortSwing = [
+      { openTime: 1, open: 97, high: 97.5, low: 96, close: 96.5 },
+      { openTime: 2, open: 96.5, high: 97.2, low: 96, close: 96.8 },
+      { openTime: 3, open: 96.8, high: 98.0, low: 96.5, close: 97.0 }, // 5-bar swing high = 98.0 -> candidate SL = 98.0 * 1.0015 = 98.147
+      { openTime: 4, open: 97.0, high: 97.3, low: 95.5, close: 95.8 },
+      { openTime: 5, open: 95.8, high: 96.2, low: 94.0, close: 94.2 },
+      { openTime: 6, open: 94.2, high: 94.5, low: 93.5, close: 93.7 }, // live bar
+    ];
+    const r105 = await tradeMonitorNew.checkAndApplyFractalTrailingSL(farShort, 93.7, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: mockClient,
+      bigWaveActive: false, h1Candles: [], m15Candles: m15ShortSwing, retryDelayMs: 1,
+    });
+    assert.strictEqual(r105.moved, true, `Lệnh 2.8R lãi +1.05R phải bật sớm M15 Fractal dù mới 37.5% TP: ${JSON.stringify(r105)}`);
+    assert.strictEqual(r105.tf, 'M15');
+    assert.strictEqual(farShort.fractalTf, 'M15_FRACTAL');
+    assert.ok(farShort.slPrice > 98.0 && farShort.slPrice < 98.3, `M15 Fractal SHORT phải ~98.147, got=${farShort.slPrice}`);
+
+    // 2. Lệnh 1.5R chuẩn (Entry 100, SL 94 [6%], TP 109 [9% -> 1.5R]): 40% TP (0.60R) vẫn không kéo non
+    const stdLong = {
+      id: 't_std_15r', symbol: 'HOME', direction: 'LONG', status: 'active', entryFilled: true,
+      entryPrice: 100, targetPrice: 109, slPrice: 94, currentSlPrice: 94, slPct: 6.0,
+      leverage: 2, binanceSlOrderId: 'sl_std_init',
+    };
+    const rStd40 = await tradeMonitorNew.checkAndApplyFractalTrailingSL(stdLong, 103.6, {
+      forceEnable: true, forceCheck: true, skipSave: true, silent: true, client: mockClient,
+      bigWaveActive: false, h1Candles: [], m15Candles: [], retryDelayMs: 1,
+    });
+    assert.strictEqual(rStd40.moved, false);
+    assert.strictEqual(rStd40.reason, 'BELOW_BE_TRIGGER');
+
+    // 3. Kiểm tra đồng bộ mã nguồn bot-h4 (autoTrade.js + shadowTracker.js)
+    const h4AutoSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    const h4ShSrc   = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'pp369', 'shadowTracker.js'), 'utf8');
+    assert.ok(h4AutoSrc.includes('BE_TRIGGER_MAX_R') && h4AutoSrc.includes('FRACTAL_M15_TRIGGER_R'), 'bot-h4 autoTrade.js phải đồng bộ trần BE 0.75R và mở sớm M15 ở 1.0R');
+    assert.ok(h4ShSrc.includes('BE_TRIGGER_MAX_R') && h4ShSrc.includes('FRACTAL_M15_TRIGGER_R'), 'bot-h4 shadowTracker.js phải đồng bộ trần BE 0.75R và mở sớm M15 ở 1.0R');
   });
 
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);

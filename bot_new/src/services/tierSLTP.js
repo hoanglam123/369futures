@@ -724,9 +724,13 @@ async function calculateTierSLTP(
     };
   }
 
-  // 6. THIẾT LẬP MỐC BREAKEVEN 50% TP (mặc định 50% thay vì 35% để chống quét râu non) VÀ ĐỆM PHÍ THỰC 0.14% GIÁ
+  // 6. THIẾT LẬP MỐC BREAKEVEN KHÓA TRẦN THEO R-MULTIPLE: min(50% TP, 0.75R) + ĐỆM PHÍ THỰC 0.14% GIÁ
+  // Lệnh 1.5R giữ nguyên 50% TP (= 0.75R); lệnh TP xa (2.0R-2.8R) tự khóa hòa vốn sớm tại +0.75R thay vì bị kéo xa theo TP khi BTC sideway
   const beTriggerRatio = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
-  const fractalTriggerDist = finalTpDist * beTriggerRatio;
+  const beMaxR = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
+  const fractalTriggerDist = slDist > 0
+    ? Math.min(finalTpDist * beTriggerRatio, slDist * beMaxR)
+    : (finalTpDist * beTriggerRatio);
   const beTriggerPrice = isLong ? (entryPrice + fractalTriggerDist) : (entryPrice - fractalTriggerDist);
   const beFeeBuffer = entryPrice * 0.0014; // Đệm phí round-trip thực tế 0.14% giá (độc lập với đòn bẩy)
   const beSlPrice = isLong ? (entryPrice + beFeeBuffer) : (entryPrice - beFeeBuffer);

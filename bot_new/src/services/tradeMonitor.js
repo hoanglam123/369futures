@@ -26,6 +26,8 @@ const FRACTAL_SWING_BUFFER_PCT  = 0.0015; // Đệm 0.15% sau râu nến William
 const FAST_FRACTAL_MARK_GAP_PCT = 0.005;  // Khoảng thở tối thiểu 0.5% so với giá hiện tại cho M15 3-nến / M5 / Sàn mềm (chống quét râu non)
 const SOFT_PROFIT_FLOOR_TRIGGER_PCT = 85; // >= 85% TP: bật sàn khóa lãi mềm dự phòng khi sóng chạy dựng đứng
 const SOFT_PROFIT_FLOOR_LOCK_RATIO  = 0.35; // Khóa tối thiểu +35% quãng đường TP (chỉ kích hoạt nếu cách mark >= 0.5%)
+const BE_TRIGGER_MAX_R          = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75'))); // Trần BE theo R-multiple: min(50% TP, 0.75R)
+const FRACTAL_M15_TRIGGER_R     = Math.max(0.8, Math.min(2.0, parseFloat(process.env.FRACTAL_M15_TRIGGER_R || '1.0'))); // Bật sớm Fractal M15 5-nến khi lãi >= 1.0R trên lệnh TP xa
 
 const NEWS_CHAT_ID = process.env.TELEGRAM_NEWS_CHAT_ID || null;
 
@@ -3666,9 +3668,30 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     return { moved: false, reason: 'TP_ALREADY_REACHED', progressPct };
   }
 
-  const beTriggerPct = Math.max(35, Math.min(85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50')));
+  // Khoảng SL gốc (bất biến sau khi SL dời lên BE/Fractal) để tính R-multiple chuẩn xác
+  let origSlDist = 0;
+  if (typeof trade.slPct === 'number' && trade.slPct > 0) {
+    origSlDist = trade.entryPrice * (trade.slPct / 100);
+  } else if (typeof trade.originalSlPrice === 'number' && trade.originalSlPrice > 0) {
+    origSlDist = Math.abs(trade.entryPrice - trade.originalSlPrice);
+  } else if (!trade.slMovedToBreakeven && !trade.fractalTrailingActive && typeof trade.slPrice === 'number' && trade.slPrice > 0) {
+    const slIsBehind = isLong ? (trade.slPrice < trade.entryPrice) : (trade.slPrice > trade.entryPrice);
+    if (slIsBehind) {
+      origSlDist = Math.abs(trade.entryPrice - trade.slPrice);
+      trade.originalSlPrice = trade.slPrice;
+    }
+  }
+  const gainR = origSlDist > 0 ? (currentGainDist / origSlDist) : 0;
+
+  const beTriggerPctCfg = Math.max(35, Math.min(85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50')));
+  const rCapBeDist = origSlDist > 0 ? (origSlDist * BE_TRIGGER_MAX_R) : Infinity;
+  const tpRatioBeDist = totalTpDist * (beTriggerPctCfg / 100);
+  const effBeTriggerDist = Math.min(tpRatioBeDist, rCapBeDist);
+  const beTriggerPct = totalTpDist > 0 ? (effBeTriggerDist / totalTpDist) * 100 : beTriggerPctCfg;
+  const triggeredByRCap = origSlDist > 0 && rCapBeDist < tpRatioBeDist - 1e-12;
+
   if (progressPct < beTriggerPct && !trade.fractalTrailingActive && !trade.slMovedToBreakeven) {
-    return { moved: false, reason: 'BELOW_BE_TRIGGER', progressPct, beTriggerPct };
+    return { moved: false, reason: 'BELOW_BE_TRIGGER', progressPct, beTriggerPct, gainR };
   }
 
   const decimals = trade.entryPrice >= 100 ? 2 : (trade.entryPrice >= 1 ? 4 : 6);
@@ -3706,12 +3729,12 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
     : btcWaveHarvest.isTradeRidingBigBtcWave(trade.direction, nowMs);
 
   // Ngưỡng kích hoạt từng tầng:
-  // - 50% -> 60% TP (bình thường): H1 5-nến
-  // - 60% -> 75% TP (hoặc >= 55% TP khi Sóng Lớn BTC): M15 5-nến + H1 5-nến (chọn mức chặt nhất)
+  // - 50% (hoặc 0.75R) -> 60% TP (bình thường, < 1.0R): H1 5-nến
+  // - >= 60% TP HOẶC >= 1.0R lãi (hoặc >= 55% TP khi Sóng Lớn BTC): bật sớm M15 5-nến + H1 5-nến (chọn mức chặt nhất)
   // - >= 75% TP: M15 5-nến + M15 3-nến + M5 5-nến (chọn mức chặt nhất, tầng nhanh giữ khoảng thở >= 0.5%)
   const m15ThresholdPct = bigWaveRide.active ? 55 : 60;
   const fastTierActive  = progressPct >= 75;
-  const useM15          = progressPct >= m15ThresholdPct;
+  const useM15          = progressPct >= m15ThresholdPct || (origSlDist > 0 && gainR >= FRACTAL_M15_TRIGGER_R);
   const primaryTfLabel  = fastTierActive ? 'M15' : (useM15 ? 'M15' : 'H1');
 
   // Nếu caller chủ động inject nến mock trong unit test, không tự gọi HTTP ra ngoài cho khung không truyền
@@ -3981,15 +4004,16 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
       if (beOk) {
         if (!opts.skipSave) saveTrades();
         const bePctLabel = Math.round(beTriggerPct);
-        log.trade(`[Risk-Free BE @ ${bePctLabel}% TP] 🛡️ ${trade.symbol} ${trade.direction} (${progressPct.toFixed(0)}% TP): Dời SL ${fmtPrice(prevSl)} → ${fmtPrice(validBePrice)} (Khóa hòa vốn + phí 0.14%)`);
+        const beTagLabel = triggeredByRCap ? `${BE_TRIGGER_MAX_R}R / ${bePctLabel}% TP` : `${bePctLabel}% TP`;
+        log.trade(`[Risk-Free BE @ ${beTagLabel}] 🛡️ ${trade.symbol} ${trade.direction} (${progressPct.toFixed(0)}% TP${origSlDist > 0 ? ` / +${gainR.toFixed(2)}R` : ''}): Dời SL ${fmtPrice(prevSl)} → ${fmtPrice(validBePrice)} (Khóa hòa vốn + phí 0.14%)`);
         if (!opts.silent) {
           const dirLabel = isLong ? '🟢 LONG' : '🔴 SHORT';
           const notifyFn = typeof opts.sendMessagesFn === 'function' ? opts.sendMessagesFn : sendMessages;
           notifyFn([
-            `🛡️ <b>RISK-FREE BREAKEVEN (${bePctLabel}% TP) — ${trade.symbol} ${dirLabel}${trade.leverage ? ` ⚡x${trade.leverage}` : ''}</b>\n` +
+            `🛡️ <b>RISK-FREE BREAKEVEN (${beTagLabel}) — ${trade.symbol} ${dirLabel}${trade.leverage ? ` ⚡x${trade.leverage}` : ''}</b>\n` +
             `━━━━━━━━━━━━━━━━\n` +
             `💰 Entry:   <code>${fmtPrice(trade.entryPrice)}</code>\n` +
-            `📈 Giá HT:  <code>${fmtPrice(currentPrice)}</code>  <i>(${progressPct.toFixed(0)}% quãng đường TP)</i>\n` +
+            `📈 Giá HT:  <code>${fmtPrice(currentPrice)}</code>  <i>(${progressPct.toFixed(0)}% quãng đường TP${origSlDist > 0 ? ` | +${gainR.toFixed(2)}R` : ''})</i>\n` +
             `🔒 SL mới:  <code>${fmtPrice(validBePrice)}</code>  <i>(Hòa vốn + phí 0.14%)</i>\n` +
             `🎯 TP giữ:  <code>${fmtPrice(trade.targetPrice)}</code>\n` +
             `<i>🌊 Bắt đầu kích hoạt Williams Fractal Trailing SL (H1 → M15 → M5)</i>`,
@@ -3999,7 +4023,7 @@ async function checkAndApplyFractalTrailingSL(trade, currentPrice, opts = {}) {
             log.warn(`Gửi alert Breakeven ${trade.symbol} lỗi`, { error: e?.message || String(e) });
           });
         }
-        return { moved: true, stage: 'BREAKEVEN', tf: `BE_${bePctLabel}PCT`, prevSl, newSl: validBePrice, progressPct, lockedRoi: 1 };
+        return { moved: true, stage: 'BREAKEVEN', tf: triggeredByRCap ? `BE_${BE_TRIGGER_MAX_R}R` : `BE_${bePctLabel}PCT`, prevSl, newSl: validBePrice, progressPct, gainR, lockedRoi: 1 };
       }
     } finally {
       trade._beInFlight = false;

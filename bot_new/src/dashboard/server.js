@@ -1025,7 +1025,11 @@ function handleApi(req, res) {
         const slPct = sh.slPct || Math.abs((slPrice - entryPrice) / entryPrice) * 100;
         const tpPct = sh.tpPct || Math.abs((tpPrice - entryPrice) / entryPrice) * 100;
         const beRatio = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
-        const beTriggerPrice = sh.beTriggerPrice || (isLong ? entryPrice + (tpPrice - entryPrice) * beRatio : entryPrice - (entryPrice - tpPrice) * beRatio);
+        const beMaxR = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
+        const slDistSh = Math.abs(entryPrice - slPrice);
+        const tpDistSh = Math.abs(tpPrice - entryPrice);
+        const beDistSh = slDistSh > 0 ? Math.min(tpDistSh * beRatio, slDistSh * beMaxR) : (tpDistSh * beRatio);
+        const beTriggerPrice = sh.beTriggerPrice || (isLong ? entryPrice + beDistSh : entryPrice - beDistSh);
         const beSlPrice = isLong ? entryPrice * 1.0014 : entryPrice * 0.9986;
 
         // Đồng bộ margin hiển thị theo đúng công thức .env của bot-new (tính % theo NAV/Wallet Balance, chặn trần theo Available)

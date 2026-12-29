@@ -1908,9 +1908,13 @@ async function calculateTierSLTP(
     };
   }
 
-  // 6. THIẾT LẬP MỐC BREAKEVEN 50% TP (mặc định 50% thay vì 35% để chống quét râu non) VÀ ĐỆM PHÍ THỰC 0.14% GIÁ
+  // 6. THIẾT LẬP MỐC BREAKEVEN KHÓA TRẦN THEO R-MULTIPLE: min(50% TP, 0.75R) + ĐỆM PHÍ THỰC 0.14% GIÁ
+  // Lệnh 1.5R giữ nguyên 50% TP (= 0.75R); lệnh TP xa (2.0R-2.8R) tự khóa hòa vốn sớm tại +0.75R thay vì bị kéo xa theo TP khi BTC sideway
   const beTriggerRatio = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
-  const fractalTriggerDist = finalTpDist * beTriggerRatio;
+  const beMaxR = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
+  const fractalTriggerDist = slDist > 0
+    ? Math.min(finalTpDist * beTriggerRatio, slDist * beMaxR)
+    : (finalTpDist * beTriggerRatio);
   const beTriggerPrice = isLong ? (entryPrice + fractalTriggerDist) : (entryPrice - fractalTriggerDist);
   const beFeeBuffer = entryPrice * 0.0014; // Đệm phí round-trip thực tế 0.14% giá (độc lập với đòn bẩy)
   const beSlPrice = isLong ? (entryPrice + beFeeBuffer) : (entryPrice - beFeeBuffer);
@@ -7769,9 +7773,15 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
           targetTpPriceExact = meta.tierTpPrice;
         }
         const bePctCfg = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
+        const beMaxRCfg = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
+        const origSlDistMeta = Math.abs(entryPrice - meta.tierSlPrice);
+        const origTpDistMeta = Math.abs(meta.tierTpPrice - entryPrice);
+        const effBeDistMeta = origSlDistMeta > 0
+          ? Math.min(origTpDistMeta * bePctCfg, origSlDistMeta * beMaxRCfg)
+          : (origTpDistMeta * bePctCfg);
         trailTriggerPriceExact = isLong
-          ? Number((entryPrice + Math.abs(meta.tierTpPrice - entryPrice) * bePctCfg).toFixed(8))
-          : Number((entryPrice - Math.abs(meta.tierTpPrice - entryPrice) * bePctCfg).toFixed(8));
+          ? Number((entryPrice + effBeDistMeta).toFixed(8))
+          : Number((entryPrice - effBeDistMeta).toFixed(8));
         // 🌊 M15 FRACTAL WAVE TRAILING SL:
         // SL bám theo đáy/đỉnh sóng Williams Fractal 5 nến đã xác nhận trên M15
         const staleBePrice = isLong ? Number((entryPrice + beBuffer).toFixed(8)) : Number((entryPrice - beBuffer).toFixed(8));
@@ -8379,6 +8389,11 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
             const currentGainDist = isLong ? (markPrice - entryPrice) : (entryPrice - markPrice);
             const totalTpDist = targetTpPriceExact ? Math.abs(targetTpPriceExact - entryPrice) : 0;
             const progressPct = totalTpDist > 0 ? (currentGainDist / totalTpDist) * 100 : 0;
+            const origSlDistH4 = (meta?.tierSlPrice && entryPrice)
+              ? Math.abs(entryPrice - meta.tierSlPrice)
+              : (meta?.slDistance > 0 ? meta.slDistance : (meta?.slPct > 0 ? entryPrice * (meta.slPct / 100) : 0));
+            const gainR = origSlDistH4 > 0 ? (currentGainDist / origSlDistH4) : 0;
+            const fractalM15TrigR = Math.max(0.8, Math.min(2.0, parseFloat(process.env.FRACTAL_M15_TRIGGER_R || '1.0')));
 
             const fn = getRecentFractalSwing || getRecentM15FractalSwing;
             const fnFast = typeof getRecentFastFractalSwing === 'function' ? getRecentFastFractalSwing : null;
@@ -8400,6 +8415,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
             const bigWaveRide = btcWaveHarvest.isTradeRidingBigBtcWave(isLong ? 'LONG' : 'SHORT');
             const m15ThresholdPct = bigWaveRide.active ? 55 : 60;
             const fastTierActive = progressPct >= 75;
+            const useM15Early = progressPct >= m15ThresholdPct || (origSlDistH4 > 0 && gainR >= fractalM15TrigR);
 
             // 1. Phân tầng theo quãng đường tiến tới TP:
             if (fastTierActive) {
@@ -8420,7 +8436,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
               if (m5Swing && typeof m5Swing.price === 'number') {
                 considerCand(isLong ? (m5Swing.price * (1 - swingBufferPct)) : (m5Swing.price * (1 + swingBufferPct)), 'M5_FRACTAL', m5Swing.price, fastMarkGapPct);
               }
-            } else if (progressPct >= m15ThresholdPct) {
+            } else if (useM15Early) {
               // 60% -> 75% TP (hoặc >= 55% TP khi có Sóng Lớn BTC): kết hợp M15 5-nến + H1 5-nến
               const [m15s, h1s] = await Promise.all([
                 fetchBinanceKlines(sym, '15m', null, 30).catch(() => []),

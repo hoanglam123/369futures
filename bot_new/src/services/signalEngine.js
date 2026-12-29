@@ -510,9 +510,11 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
       ) {
         const isLongDir = direction === 'LONG';
         const beRatio = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
-        const beTriggerPrice = isLongDir
-          ? (entryPrice + (tierSetup.tpPrice - entryPrice) * beRatio)
-          : (entryPrice - (entryPrice - tierSetup.tpPrice) * beRatio);
+        const beMaxR = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
+        const slDistSh = Math.abs(entryPrice - tierSetup.slPrice);
+        const tpDistSh = Math.abs(tierSetup.tpPrice - entryPrice);
+        const beDistSh = slDistSh > 0 ? Math.min(tpDistSh * beRatio, slDistSh * beMaxR) : (tpDistSh * beRatio);
+        const beTriggerPrice = isLongDir ? (entryPrice + beDistSh) : (entryPrice - beDistSh);
         registerShadowTrade({
           ...setup,
           entryPrice,
@@ -743,7 +745,9 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
       const compactTp = symTickSize ? roundTpConservative(rawCompactTp, symTickSize, isLongDir) : parseFloat(rawCompactTp.toFixed(entryPrice >= 100 ? 2 : (entryPrice >= 1 ? 4 : 6)));
       const newTpDist = Math.abs(compactTp - entryPrice);
       const beRatio = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
-      const rawBe = isLongDir ? (entryPrice + newTpDist * beRatio) : (entryPrice - newTpDist * beRatio);
+      const beMaxR = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
+      const beDistBl = slDist > 0 ? Math.min(newTpDist * beRatio, slDist * beMaxR) : (newTpDist * beRatio);
+      const rawBe = isLongDir ? (entryPrice + beDistBl) : (entryPrice - beDistBl);
       const newBe = symTickSize ? roundTpConservative(rawBe, symTickSize, isLongDir) : parseFloat(rawBe.toFixed(entryPrice >= 100 ? 2 : (entryPrice >= 1 ? 4 : 6)));
       tierSetup = {
         ...tierSetup,

@@ -169,11 +169,15 @@ function registerShadowTrade(sig, vetoReason = 'AI_VETO') {
     ? (sig.winProbability <= 1 ? sig.winProbability * 100 : sig.winProbability)
     : null;
 
-  // Đồng bộ mốc BE @ 50% TP (BE_TRIGGER_TP_PCT)
+  // Đồng bộ mốc BE khóa trần theo R-multiple: min(50% TP, 0.75R)
   const beTriggerRatio = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
+  const beMaxR = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
+  const initSlDist = Math.abs(entry - sl);
+  const initTpDist = Math.abs(tp - entry);
+  const initBeDist = initSlDist > 0 ? Math.min(initTpDist * beTriggerRatio, initSlDist * beMaxR) : (initTpDist * beTriggerRatio);
   const beTriggerPrice = (typeof sig.beTriggerPrice === 'number' && sig.beTriggerPrice > 0)
     ? sig.beTriggerPrice
-    : (isLong ? (entry + (tp - entry) * beTriggerRatio) : (entry - (entry - tp) * beTriggerRatio));
+    : (isLong ? (entry + initBeDist) : (entry - initBeDist));
 
   // Kiểm tra trạng thái khớp Limit: nếu không truyền markPrice (VD unit test), mặc định khớp ngay tại entry
   const currentMark = parseFloat(sig.markPrice ?? sig.currentPrice ?? entry);
@@ -349,11 +353,18 @@ function updateShadowPrices(prices) {
     const prevSlPrice = pos.slPrice;
 
     const totalTpDist = Math.abs(pos.tpPrice - entry);
-    const liveBeTriggerPrice = totalTpDist > 0
-      ? (isLong ? entry + totalTpDist * beTriggerRatioLive : entry - totalTpDist * beTriggerRatioLive)
+    const origSlRef = (typeof pos.originalSlPrice === 'number' && pos.originalSlPrice > 0)
+      ? Math.abs(entry - pos.originalSlPrice)
+      : (typeof pos.slPct === 'number' && pos.slPct > 0 ? entry * (pos.slPct / 100) : 0);
+    const beMaxRLive = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
+    const effLiveBeDist = totalTpDist > 0
+      ? (origSlRef > 0 ? Math.min(totalTpDist * beTriggerRatioLive, origSlRef * beMaxRLive) : (totalTpDist * beTriggerRatioLive))
+      : 0;
+    const liveBeTriggerPrice = effLiveBeDist > 0
+      ? (isLong ? entry + effLiveBeDist : entry - effLiveBeDist)
       : pos.beTriggerPrice;
 
-    // Giai đoạn 1: Dời BE @ 50% TP kèm đệm phí 0.14%
+    // Giai đoạn 1: Dời BE @ min(50% TP, 0.75R) kèm đệm phí 0.14%
     if (!pos.isBeTriggered && typeof liveBeTriggerPrice === 'number' && liveBeTriggerPrice > 0) {
       const hitBeTrigger = isLong ? (candleHigh >= liveBeTriggerPrice) : (candleLow <= liveBeTriggerPrice);
       if (hitBeTrigger) {
@@ -365,18 +376,21 @@ function updateShadowPrices(prices) {
           pos.slPrice = beFeeSl;
           pos.tierSlPrice = beFeeSl;
           stateMutated = true;
-          log.system(`[ShadowTracker] [Shadow PnL] ⚖️ [Breakeven ${Math.round(beTriggerRatioLive * 100)}% TP] ${pos.symbol} (${pos.direction}) chạm mốc BE ($${liveBeTriggerPrice.toFixed(4)}) -> Khóa SL hòa vốn + phí 0.14% @ $${beFeeSl.toFixed(4)}!`);
+          const beLabelPct = totalTpDist > 0 ? Math.round((effLiveBeDist / totalTpDist) * 100) : Math.round(beTriggerRatioLive * 100);
+          log.system(`[ShadowTracker] [Shadow PnL] ⚖️ [Breakeven ${beLabelPct}% TP] ${pos.symbol} (${pos.direction}) chạm mốc BE ($${liveBeTriggerPrice.toFixed(4)}) -> Khóa SL hòa vốn + phí 0.14% @ $${beFeeSl.toFixed(4)}!`);
         }
       }
     }
 
     // Giai đoạn 2: Multi-Tier Williams Fractal Trailing SL đồng bộ 100% live Exit Engine
-    // (50%-60% H1 5-nến, 60%-75% M15 5-nến, >=75% M15 5-nến + M15 3-nến + M5 5-nến [gap>=0.5%], >=85% Sàn mềm +35% TP)
+    // (BE -> 60% H1 5-nến, >=60% TP hoặc >=1.0R bật M15 5-nến, >=75% M15 5-nến + M15 3-nến + M5 5-nến [gap>=0.5%], >=85% Sàn mềm +35% TP)
     if (pos.isBeTriggered && totalTpDist > 0 && !isTestSymbol(pos.symbol) &&
         (!pos._lastFractalCheck || (now - pos._lastFractalCheck >= 60_000))) {
       pos._lastFractalCheck = now;
       const curGainDist = isLong ? (price - entry) : (entry - price);
       const progressPct = (curGainDist / totalTpDist) * 100;
+      const shadowGainR = origSlRef > 0 ? (curGainDist / origSlRef) : 0;
+      const m15TrigR = Math.max(0.8, Math.min(2.0, parseFloat(process.env.FRACTAL_M15_TRIGGER_R || '1.0')));
 
       // Sàn khóa lãi mềm +35% TP khi áp sát đích >= 85% TP
       if (progressPct >= 85) {
@@ -403,7 +417,7 @@ function updateShadowPrices(prices) {
             if (applyFractalTrailingSl(pos, m5c,  'M5', 5 * 60_000, { currentPrice: price, minMarkGapPct: 0.005 })) moved = true;
             if (moved) saveActiveShadows();
           }).catch(() => {});
-        } else if (progressPct >= 60) {
+        } else if (progressPct >= 60 || (origSlRef > 0 && shadowGainR >= m15TrigR)) {
           const pM15 = typeof cache.fetchM15Recent === 'function' ? cache.fetchM15Recent(pos.symbol, 30) : Promise.resolve([]);
           pM15.then((m15c) => {
             if (applyFractalTrailingSl(pos, m15c, 'M15', 15 * 60_000)) saveActiveShadows();

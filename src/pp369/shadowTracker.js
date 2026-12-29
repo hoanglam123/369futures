@@ -394,14 +394,19 @@ function updateShadowPrices(priceMap) {
     const prevSlPrice = p.tierSlPrice;
 
     // 🌊 ĐỒNG BỘ 100% EXIT ENGINE LIVE BOT-H4:
-    // - Giai đoạn 1 (BE @ 50% TP theo BE_TRIGGER_TP_PCT): Kéo SL về Entry ± 0.14% đệm phí thực
-    // - Giai đoạn 2 (Dual H1/M15 Williams Fractal Trailing SL — bỏ M5/M1 nhiễu):
-    //   + 50% -> 70% TP: bám theo đáy/đỉnh sóng H1 (đệm 0.15%)
-    //   + >= 70% TP: siết theo đáy/đỉnh sóng M15 (đệm 0.15%)
+    // - Giai đoạn 1 (BE @ min(50% TP, 0.75R)): Kéo SL về Entry ± 0.14% đệm phí thực
+    // - Giai đoạn 2 (Multi-Tier Fractal Trailing SL): H1 -> M15 (>=60% TP hoặc >=1.0R) -> M15 3-nến & M5 (>=75% TP) -> Sàn mềm +35% TP (>=85% TP)
     const beTriggerRatioLive = Math.max(0.35, Math.min(0.85, parseFloat(process.env.BE_TRIGGER_TP_PCT || '50') / 100));
+    const beMaxRLive = Math.max(0.5, Math.min(1.5, parseFloat(process.env.BE_TRIGGER_MAX_R || '0.75')));
     const totalTpDist = Math.abs(p.tierTpPrice - entry);
-    const liveBeTriggerPrice = totalTpDist > 0
-      ? (isLong ? entry + totalTpDist * beTriggerRatioLive : entry - totalTpDist * beTriggerRatioLive)
+    const origSlRef = (typeof p.originalSlPrice === 'number' && p.originalSlPrice > 0)
+      ? Math.abs(entry - p.originalSlPrice)
+      : (typeof p.slPct === 'number' && p.slPct > 0 ? entry * (p.slPct / 100) : 0);
+    const effBeDistLive = totalTpDist > 0
+      ? (origSlRef > 0 ? Math.min(totalTpDist * beTriggerRatioLive, origSlRef * beMaxRLive) : (totalTpDist * beTriggerRatioLive))
+      : 0;
+    const liveBeTriggerPrice = effBeDistLive > 0
+      ? (isLong ? entry + effBeDistLive : entry - effBeDistLive)
       : p.beTriggerPrice;
 
     if (!p.isBeTriggered && typeof liveBeTriggerPrice === 'number' && liveBeTriggerPrice > 0) {
@@ -415,17 +420,20 @@ function updateShadowPrices(priceMap) {
         const isBetterThanCurrent = isLong ? (beFeeSl > p.tierSlPrice) : (beFeeSl < p.tierSlPrice);
         if (isBetterThanCurrent) {
           p.tierSlPrice = beFeeSl;
-          _logger.system(`[Shadow PnL] ⚖️ [Breakeven ${Math.round(beTriggerRatioLive * 100)}% TP] ${p.symbol} (${p.signal}) chạm mốc BE ($${liveBeTriggerPrice.toFixed(4)}) -> Khóa SL hòa vốn + phí 0.14% @ $${beFeeSl.toFixed(4)}!`);
+          const beLabelPct = totalTpDist > 0 ? Math.round((effBeDistLive / totalTpDist) * 100) : Math.round(beTriggerRatioLive * 100);
+          _logger.system(`[Shadow PnL] ⚖️ [Breakeven ${beLabelPct}% TP] ${p.symbol} (${p.signal}) chạm mốc BE ($${liveBeTriggerPrice.toFixed(4)}) -> Khóa SL hòa vốn + phí 0.14% @ $${beFeeSl.toFixed(4)}!`);
         }
       }
     }
 
     // Giai đoạn 2: Multi-Tier Williams Fractal Trailing SL đồng bộ 100% live Exit Engine (throttle 60s/shadow)
-    // (50%-60% H1 5-nến, 60%-75% M15 5-nến, >=75% M15 5-nến + M15 3-nến + M5 5-nến [gap>=0.5%], >=85% Sàn mềm +35% TP)
+    // (BE->60% H1 5-nến, >=60% TP hoặc >=1.0R bật M15 5-nến, >=75% M15 5-nến + M15 3-nến + M5 5-nến [gap>=0.5%], >=85% Sàn mềm +35% TP)
     if (p.isBeTriggered && totalTpDist > 0 && (!p._lastFractalShadowCheck || (now - p._lastFractalShadowCheck >= 60_000))) {
       p._lastFractalShadowCheck = now;
       const curGainDist = isLong ? (currentPrice - entry) : (entry - currentPrice);
       const progressPct = (curGainDist / totalTpDist) * 100;
+      const shadowGainR = origSlRef > 0 ? (curGainDist / origSlRef) : 0;
+      const m15TrigR = Math.max(0.8, Math.min(2.0, parseFloat(process.env.FRACTAL_M15_TRIGGER_R || '1.0')));
 
       if (progressPct >= 85) {
         const softFloor = isLong ? (entry + totalTpDist * 0.35) : (entry - totalTpDist * 0.35);
@@ -479,8 +487,9 @@ function updateShadowPrices(priceMap) {
               if (moved) saveActiveShadowPositions();
             }).catch(() => {});
           } else {
-            const tfInterval = progressPct >= 60 ? '15m' : '1h';
-            const tfLabel = progressPct >= 60 ? 'M15' : 'H1';
+            const useM15Sh = progressPct >= 60 || (origSlRef > 0 && shadowGainR >= m15TrigR);
+            const tfInterval = useM15Sh ? '15m' : '1h';
+            const tfLabel = useM15Sh ? 'M15' : 'H1';
             const tfMs = tfInterval === '15m' ? 15 * 60_000 : 3600_000;
             core.fetchBinanceKlines(p.symbol, tfInterval, null, 30).then((klines) => {
               if (tryApplyShadowSwing(klines, fn, tfLabel, tfMs, 6, 0)) {
