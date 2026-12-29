@@ -17,7 +17,7 @@ const axios                       = require('axios');
 const { calculateTierSLTP }       = require('./tierSLTP');
 const { evaluateSignal }          = require('./riskGatekeeper');
 const { isDirectionLocked }       = require('./directionalCircuitBreaker');
-const { isSymbolInCooldown }      = require('./cooldownManager');
+const { isSymbolInCooldown, getRemainingCooldownHours } = require('./cooldownManager');
 const { isLevelBounceCooldown }   = require('./bounceCancel');
 const { checkBtcFlashStatus }     = require('./btcFlashGuard');
 const { recordOppositeBreadthSignal, checkWhipsawEntryFreeze } = require('./btcWaveHarvest');
@@ -352,9 +352,10 @@ async function generateQuantitativeTrade(setup, marketData = null, options = {})
     return null;
   }
 
-  // ─── CHỐT CHẶN 2: COOLDOWN TỪNG COIN (SL COOLDOWN) ───────────────
-  if (isSymbolInCooldown(symbol)) {
-    log.system(`[AutoTrade] 🛑 [VETO Cooldown] ${symbol} ${direction}: Coin đang trong thời gian hồi chiêu sau SL`);
+  // ─── CHỐT CHẶN 2: COOLDOWN TỪNG COIN PHÂN TÁCH THEO CHIỀU (6H CÙNG CHIỀU SL / 2H NGƯỢC CHIỀU / 2.5H BTC FLASH) ───
+  if (isSymbolInCooldown(symbol, direction)) {
+    const remH = typeof getRemainingCooldownHours === 'function' ? getRemainingCooldownHours(symbol, direction) : 0;
+    log.system(`[AutoTrade] 🛑 [VETO Cooldown] ${symbol} ${direction}: Coin đang trong thời gian hồi chiêu sau SL (còn ${remH}h)`);
     if (!isReeval) registerShadowTrade(setup, 'SYMBOL_IN_SL_COOLDOWN');
     return null;
   }

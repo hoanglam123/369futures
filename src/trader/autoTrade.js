@@ -2382,7 +2382,9 @@ async function startAutoTrade(coins) {
         log.system(`[AutoTrade] 🛑 Lệnh Stop-Market SL khớp cho ${sym} @ $${exitPx} (${exitType}, ROI ${estRoi.toFixed(2)}%)! Tự động dọn dẹp TP đối ứng...`);
         await autoCleanOppositeOrder({ client, sym, filledType: 'SL', meta });
         if (!isTrailingProfit && !hasTakenPartial && estRoi < -1.0) {
-          addSymbolToCooldown(sym, 6.0, 'SL_NORMAL');
+          const slDir = isLongPos ? 'LONG' : 'SHORT';
+          const isFlashSl = Boolean(checkBtcFlashGatekeeper(slDir)?.isLocked);
+          addSymbolToCooldown(sym, null, isFlashSl ? 'BTC_FLASH_SL' : 'SL_NORMAL', slDir);
         }
         recordTradeExit({
           tradeId: resolveTradeDatasetId(sym, meta, 'wsSL', fillData.orderId),
@@ -4056,7 +4058,7 @@ async function startAutoTrade(coins) {
         // Lọc sẵn coin chắc chắn không vào lệnh & xoay vòng Top 8 cuốn chiếu (TTL 2 phút) để không bị kẹt lặp lại 8 coin cũ
         const eligibleNearby = [];
         for (const sym of scanNearby) {
-          if (processingSymbols.has(sym) || isShadowPositionActive(sym) || isSymbolInCooldown(sym)) continue;
+          if (processingSymbols.has(sym) || isShadowPositionActive(sym)) continue;
           const p = getMarkPrice(sym);
           const lv = levelCache[sym];
           if (!p || !lv?.longEntry || !lv?.shortEntry) continue;
@@ -4064,6 +4066,7 @@ async function startAutoTrade(coins) {
           const dLong = Math.abs(p - lv.longEntry) / p;
           const dShort = Math.abs(lv.shortEntry - p) / p;
           const nearestDir = dLong <= dShort ? 'LONG' : 'SHORT';
+          if (isSymbolInCooldown(sym, nearestDir)) continue;
           const nearestLevel = nearestDir === 'LONG' ? lv.longEntry : lv.shortEntry;
           const distPct = Math.min(dLong, dShort);
 
@@ -4307,7 +4310,7 @@ async function startAutoTrade(coins) {
       if (origSlDist <= 0 || remSlDist < origSlDist * 0.50) continue;
 
       // Điều kiện 2b: Tái kiểm tra toàn bộ chốt chặn rủi ro trước khi bắn MARKET đảo chiều
-      if (isSymbolInCooldown(sym)) continue;
+      if (isSymbolInCooldown(sym, rev.direction)) continue;
       if (isDirectionLocked(rev.direction)?.isLocked) continue;
       if (isRealTradingSuspended()?.isSuspended) continue;
       if (btcWaveHarvest.checkWhipsawEntryFreeze(sym)?.blocked) continue;
@@ -4611,7 +4614,7 @@ async function startAutoTrade(coins) {
           && scoreGap <= nearMissGap + 1e-9
           && Date.now() >= nearMissExp
           && !hasActiveShadowPosition(sym, sig.signal)
-          && !isSymbolInCooldown(sym)
+          && !isSymbolInCooldown(sym, sig.signal)
           && !isBounceCooldown(sym, sig.targetLevel)
           && !isDirectionLocked(sig.signal).isLocked
           && !btcWaveHarvest.checkWhipsawEntryFreeze(sym).blocked;
@@ -4771,11 +4774,11 @@ async function startAutoTrade(coins) {
         return;
       }
 
-      // ── SL COOLDOWN GUARD: Tránh tái vào lệnh liên tục sau khi dính SL ──
-      if (isSymbolInCooldown(sym)) {
-        const remH = getRemainingCooldownHours(sym);
+      // ── SL COOLDOWN GUARD: Phân tách theo chiều (6h cùng chiều SL / 2h ngược chiều / 2.5h BTC Flash) ──
+      if (isSymbolInCooldown(sym, sig.signal)) {
+        const remH = getRemainingCooldownHours(sym, sig.signal);
         if (_shouldLogSignal(sym, sig.signal, sig.targetLevel, 'cooldown_active', 30 * 60 * 1000)) {
-          log.system(`[AutoTrade] ⏸️ ${sym} đang trong thời gian SL Cooldown (${remH}h còn lại) — Đăng ký Shadow theo dõi nhịp hồi phục.`);
+          log.system(`[AutoTrade] ⏸️ ${sym} (${sig.signal}) đang trong thời gian SL Cooldown (${remH}h còn lại) — Đăng ký Shadow theo dõi nhịp hồi phục.`);
         }
         // Đăng ký vị thế Shadow với thông số thực tế để AI theo dõi PnL hồi phục của coin này
         let prelimSetupCd = null;
@@ -6312,7 +6315,7 @@ async function checkH1RetestSignals(client, activeSymbols, leverageInfo = {}, ac
       }
 
       // ── SL COOLDOWN GUARD CHO H1 RETEST ──
-      if (isSymbolInCooldown(sym)) {
+      if (isSymbolInCooldown(sym, signal)) {
         delete lowScoreWatchlist[sym];
         continue;
       }
@@ -6896,7 +6899,7 @@ async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, ac
         (activeSymbols && activeSymbols.has(sym)) ||
         lastActivePositions.has(sym) ||
         livePositionSyms.has(sym) ||
-        isSymbolInCooldown(sym) ||
+        isSymbolInCooldown(sym, direction) ||
         isDirectionLocked(direction).isLocked ||
         btcWaveHarvest.checkWhipsawEntryFreeze(sym).blocked ||
         isBounceCooldown(sym, parseFloat(sh.entryPrice || 0))
@@ -7960,7 +7963,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
                   pnlPercent: roi
                 });
 
-                addSymbolToCooldown(sym, null, 'DEFENSIVE_EARLY_CUT');
+                addSymbolToCooldown(sym, null, 'DEFENSIVE_EARLY_CUT', isLong ? 'LONG' : 'SHORT');
                 continue;
               } catch (e) {
                 justClosedByBot.delete(sym);
@@ -8027,7 +8030,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
               pnlPercent: roi
             });
           }
-          addSymbolToCooldown(sym, null, 'HARD_MAX_LOSS');
+          addSymbolToCooldown(sym, null, 'HARD_MAX_LOSS', isLong ? 'LONG' : 'SHORT');
         } catch (e) {
           justClosedByBot.delete(sym);
           log.error(`[AutoTrade] [Hard Max Loss Guard] Lỗi đóng vị thế ${sym}: ${e.message}`);
@@ -8240,7 +8243,7 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
             });
           }
           if (meta?.isPanicEscape) {
-            addSymbolToCooldown(sym, null, 'PANIC_ESCAPE');
+            addSymbolToCooldown(sym, null, 'PANIC_ESCAPE', isLong ? 'LONG' : 'SHORT');
           }
         } catch (e) {
           justClosedByBot.delete(sym);
@@ -8718,8 +8721,9 @@ async function checkTrailingSL(client, defaultLeverage, leverageInfo, activeSymb
             const estPnlUsd = (roi / 100) * (meta?.margin || 0);
             const isActualLoss = (typeLabel === 'Stop Loss' && !partialClosedSymbols.has(sym)) && (roi < -1.0 || estPnlUsd < -0.5);
             if (isActualLoss) {
-              addSymbolToCooldown(sym, 8.0, 'VIRTUAL_SL_LOSS');
-              log.system(`[CooldownManager] ⏳ Đưa ${sym} vào Cooldown 8 giờ do Virtual SL / Lỗ âm (${roi.toFixed(2)}%)`);
+              const vDir = isLong ? 'LONG' : 'SHORT';
+              const isFlashV = Boolean(checkBtcFlashGatekeeper(vDir)?.isLocked);
+              addSymbolToCooldown(sym, null, isFlashV ? 'BTC_FLASH_VIRTUAL_SL' : 'VIRTUAL_SL_LOSS', vDir);
             }
           } catch (e) {
             justClosedByBot.delete(sym);
@@ -8923,8 +8927,9 @@ async function notifyRealClose(client, sym, prevPos, meta) {
 
     const isActualRealLoss = (exitType === 'SL' && !partialClosedSymbols.has(sym)) && (realizedProfit < -0.5 || roi < -1.0);
     if (isActualRealLoss) {
-      addSymbolToCooldown(sym, 8.0, 'SL_LOSS');
-      log.system(`[CooldownManager] ⏳ Đưa ${sym} vào Cooldown 8 giờ do khớp SL sàn / Lỗ âm (PnL: $${realizedProfit.toFixed(2)}, ROI: ${roi.toFixed(2)}%)`);
+      const rDir = prevPos.isLong ? 'LONG' : 'SHORT';
+      const isFlashR = Boolean(checkBtcFlashGatekeeper(rDir)?.isLocked);
+      addSymbolToCooldown(sym, null, isFlashR ? 'BTC_FLASH_SL_LOSS' : 'SL_LOSS', rDir);
     }
 
     const pnlSign = realizedProfit >= 0 ? '+' : '';

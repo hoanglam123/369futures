@@ -5,9 +5,18 @@ const path = require('path');
 const { log } = require('../pp369/_logger');
 
 const COOLDOWN_FILE = path.join(process.cwd(), 'data', 'sl_cooldown.json');
+const OPPOSITE_DIR_MAX_HOURS = parseFloat(process.env.SL_COOLDOWN_OPPOSITE_HOURS || '2.0');
 
-// Memory cache: sym -> expiryTimestampMs
+// Memory cache: sym -> { expiry, oppositeExpiry, direction, hours, oppositeHours, reason, updatedAt }
 let _cooldownMap = {};
+
+function _normDir(direction) {
+  if (!direction) return null;
+  const d = String(direction).toUpperCase().trim();
+  if (d === 'LONG' || d === 'BUY') return 'LONG';
+  if (d === 'SHORT' || d === 'SELL') return 'SHORT';
+  return null;
+}
 
 function loadCooldowns() {
   try {
@@ -32,60 +41,79 @@ function saveCooldowns() {
 // Initial load
 loadCooldowns();
 
+function _resolveEntryExpiry(entry, direction) {
+  if (!entry) return 0;
+  if (typeof entry !== 'object') return Number(entry) || 0;
+  const reqDir = _normDir(direction);
+  const entryDir = _normDir(entry.direction);
+  if (reqDir && entryDir && reqDir !== entryDir && typeof entry.oppositeExpiry === 'number') {
+    return entry.oppositeExpiry;
+  }
+  return Number(entry.expiry) || 0;
+}
+
 /**
- * Kiểm tra xem symbol có đang trong thời gian Cooldown không.
+ * Kiểm tra xem symbol (và chiều lệnh nếu truyền) có đang trong thời gian Cooldown không.
+ * - Cùng chiều bị SL: khóa theo expiry đầy đủ (VD 6.0h SL thường / 2.5h BTC Flash).
+ * - Chiều ngược lại: mở sớm sau oppositeExpiry (tối đa 2.0h) để bắt kịp sóng phá mốc.
+ * - Nếu không truyền direction: giữ nguyên tương thích ngược theo expiry đầy đủ.
  * @param {string} sym Tên coin (ví dụ 'BTC', 'PIEVERSE')
+ * @param {string|null} [direction] 'LONG' | 'SHORT' | null
+ * @param {number} [nowMs]
  * @returns {boolean} true nếu đang cooldown, false nếu được phép giao dịch
  */
-function isSymbolInCooldown(sym) {
-  const cleanSym = sym.replace('USDT', '');
+function isSymbolInCooldown(sym, direction = null, nowMs = Date.now()) {
+  const cleanSym = String(sym || '').replace('USDT', '').toUpperCase();
   const entry = _cooldownMap[cleanSym];
   if (!entry) return false;
 
-  const expiry = typeof entry === 'object' ? entry.expiry : entry;
-  const now = Date.now();
-  if (now < expiry) {
-    return true;
+  const maxExpiry = typeof entry === 'object' ? (Number(entry.expiry) || 0) : (Number(entry) || 0);
+  if (nowMs >= maxExpiry) {
+    delete _cooldownMap[cleanSym];
+    saveCooldowns();
+    return false;
   }
 
-  // Đã hết hạn -> xóa khỏi cache
-  delete _cooldownMap[cleanSym];
-  saveCooldowns();
-  return false;
+  const effExpiry = _resolveEntryExpiry(entry, direction);
+  return nowMs < effExpiry;
 }
 
 /**
- * Lấy số giờ còn lại trong thời gian Cooldown.
- * @param {string} sym 
+ * Lấy số giờ còn lại trong thời gian Cooldown (có hỗ trợ phân tách theo chiều).
+ * @param {string} sym
+ * @param {string|null} [direction]
+ * @param {number} [nowMs]
  * @returns {number} Số giờ còn lại (ví dụ 5.4)
  */
-function getRemainingCooldownHours(sym) {
-  const cleanSym = sym.replace('USDT', '');
+function getRemainingCooldownHours(sym, direction = null, nowMs = Date.now()) {
+  const cleanSym = String(sym || '').replace('USDT', '').toUpperCase();
   const entry = _cooldownMap[cleanSym];
   if (!entry) return 0;
 
-  const expiry = typeof entry === 'object' ? entry.expiry : entry;
-  const now = Date.now();
-  if (now >= expiry) return 0;
+  const effExpiry = _resolveEntryExpiry(entry, direction);
+  if (nowMs >= effExpiry) return 0;
 
-  return parseFloat(((expiry - now) / (3600 * 1000)).toFixed(1));
+  return parseFloat(((effExpiry - nowMs) / (3600 * 1000)).toFixed(1));
 }
 
 /**
- * Thêm một coin vào danh sách Cooldown sau khi bị dính SL / thoát lệnh.
- * Thời gian cooldown được tính toán động (AI dynamic) dựa trên nguyên nhân và loại thoát lệnh:
- * - 'BTC_DUMP' / 'MARKET_CRASH' / 'FLASH': 2.5h (sốc nến toàn thị trường, coin riêng lẻ chưa hẳn vỡ cản)
- * - 'HARD_MAX_LOSS' / 'BREAK_SUPPORT' / 'TREND_BROKEN': 16.0h (vỡ cản mạnh/trend xả dài hạn, tránh bắt dao rơi liên tục)
- * - 'PANIC' / 'EMERGENCY': 8.0h (thoát khẩn cấp)
- * - 'SL_NORMAL' / default: 5.0h (đủ 1-2 chu kỳ M15/H1 tái tích luỹ thay vì 12h cứng)
- * 
- * @param {string} sym 
+ * Thêm một coin vào danh sách Cooldown phân tách theo chiều sau khi bị dính SL / thoát lệnh:
+ * - 'BTC_DUMP' / 'MARKET_CRASH' / 'FLASH': 2.5h cùng chiều / 2.0h ngược chiều
+ * - 'DEFENSIVE' / 'EARLY_CUT': 1.5h
+ * - 'HARD_MAX_LOSS' / 'BREAK_SUPPORT' / 'TREND_BROKEN': 16.0h cùng chiều / 2.0h ngược chiều
+ * - 'PANIC' / 'EMERGENCY': 8.0h cùng chiều / 2.0h ngược chiều
+ * - 'SL_NORMAL' / default: 6.0h cùng chiều / 2.0h ngược chiều
+ *
+ * @param {string} sym
  * @param {number|null} hours Nếu truyền số cụ thể sẽ dùng số đó, nếu null/undefined sẽ tự tính theo reason
  * @param {string} reason Nguyên nhân dính SL / exit
+ * @param {string|null} [direction] Chiều lệnh vừa thua ('LONG' | 'SHORT' | null)
+ * @param {number} [nowMs]
  */
-function addSymbolToCooldown(sym, hours = null, reason = 'SL_NORMAL') {
-  const cleanSym = sym.replace('USDT', '');
-  
+function addSymbolToCooldown(sym, hours = null, reason = 'SL_NORMAL', direction = null, nowMs = Date.now()) {
+  const cleanSym = String(sym || '').replace('USDT', '').toUpperCase();
+  const normDir = _normDir(direction);
+
   let effHours = hours;
   if (!effHours || typeof effHours !== 'number' || isNaN(effHours) || effHours <= 0) {
     const r = (reason || '').toUpperCase();
@@ -98,34 +126,42 @@ function addSymbolToCooldown(sym, hours = null, reason = 'SL_NORMAL') {
     } else if (r.includes('PANIC') || r.includes('EMERGENCY')) {
       effHours = 8.0;
     } else {
-      effHours = 6.0; // Cooldown Guard 6h chuẩn Roadmap chống Revenge Trading
+      effHours = parseFloat(process.env.TRADE_COOLDOWN_HOURS || '6') || 6.0;
     }
   }
 
-  const expiry = Date.now() + effHours * 3600 * 1000;
+  const oppCap = (Number.isFinite(OPPOSITE_DIR_MAX_HOURS) && OPPOSITE_DIR_MAX_HOURS >= 0) ? OPPOSITE_DIR_MAX_HOURS : 2.0;
+  const oppHours = normDir ? Math.min(effHours, oppCap) : effHours;
+
+  const expiry = nowMs + effHours * 3600 * 1000;
+  const oppositeExpiry = nowMs + oppHours * 3600 * 1000;
   _cooldownMap[cleanSym] = {
     expiry,
+    oppositeExpiry,
+    direction: normDir,
     hours: effHours,
+    oppositeHours: oppHours,
     reason: reason || 'SL_NORMAL',
-    updatedAt: Date.now()
+    updatedAt: nowMs
   };
   saveCooldowns();
 
   const expiryTimeStr = new Date(expiry).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
-  log.system(`[CooldownManager] ⏸️ Kích hoạt Dynamic Cooldown ${effHours}h cho ${cleanSym} (Lý do: ${reason}) đến ${expiryTimeStr}.`);
+  const dirNote = normDir ? ` [Cùng chiều ${normDir}: ${effHours}h | Ngược chiều: ${oppHours}h]` : ` [${effHours}h]`;
+  log.system(`[CooldownManager] ⏸️ Kích hoạt Dynamic Cooldown${dirNote} cho ${cleanSym} (Lý do: ${reason}) đến ${expiryTimeStr}.`);
 }
 
 /**
  * Xóa Cooldown thủ công cho một coin (nếu cần).
  */
 function clearCooldown(sym) {
-  const cleanSym = sym.replace('USDT', '');
+  const cleanSym = String(sym || '').replace('USDT', '').toUpperCase();
   delete _cooldownMap[cleanSym];
   saveCooldowns();
 }
 
 function getTimeInCooldownHours(sym) {
-  const cleanSym = sym.replace('USDT', '');
+  const cleanSym = String(sym || '').replace('USDT', '').toUpperCase();
   const entry = _cooldownMap[cleanSym];
   if (!entry || !entry.updatedAt) return 0;
   return (Date.now() - entry.updatedAt) / (3600 * 1000);

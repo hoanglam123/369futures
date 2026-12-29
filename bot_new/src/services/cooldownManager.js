@@ -1,14 +1,17 @@
 'use strict';
 
 /**
- * Cooldown Manager — Phase 4 Hồi chiêu từng coin sau khi dính SL
+ * Cooldown Manager — Phase 4 Hồi chiêu thông minh theo chiều sau khi dính SL
  *
- * Chống tâm lý vào lệnh trả thù (Revenge trading) sau khi vừa bị quét SL.
- * - Mặc định khóa 6.0 giờ cho coin dính SL.
- * - Tự động điều chỉnh thời gian theo lý do:
- *   + BTC Flash Dump/Market Crash: 2.5h
- *   + Thoát bảo vệ hòa vốn / cắt non: 1.5h
- *   + Phá vỡ xu hướng mạnh (Trend broken): 16.0h
+ * Chống vào lệnh bắt dao rơi nối đuôi (Revenge trading) sau khi vừa bị quét SL,
+ * nhưng KHÔNG khóa cứng mù quáng chiều đảo sóng đối diện:
+ * - Cùng chiều vừa dính SL: mặc định 6.0 giờ (đủ 1.5 cây H4 tái cấu trúc).
+ * - Chiều ngược lại (thuận sóng phá mốc): rút xuống tối đa 2.0 giờ.
+ * - Tự động điều chỉnh thời gian động theo nguyên nhân:
+ *   + BTC Flash Dump/Pump / Market Crash: 2.5h (cùng chiều) / 2.0h (ngược chiều)
+ *   + Cắt phòng thủ sớm (DEFENSIVE / EARLY_CUT / BE): 1.5h
+ *   + Thoát khẩn cấp (PANIC / EMERGENCY): 8.0h (cùng chiều) / 2.0h (ngược chiều)
+ *   + Phá vỡ xu hướng mạnh / Hard Max Loss: 16.0h (cùng chiều) / 2.0h (ngược chiều)
  */
 
 const fs   = require('fs');
@@ -16,8 +19,17 @@ const path = require('path');
 const { log } = require('./logger');
 
 const COOLDOWN_FILE = path.join(__dirname, '..', '..', 'data', 'sl_cooldown.json');
+const OPPOSITE_DIR_MAX_HOURS = parseFloat(process.env.SL_COOLDOWN_OPPOSITE_HOURS || '2.0');
 
 let _cooldownMap = {};
+
+function _normDir(direction) {
+  if (!direction) return null;
+  const d = String(direction).toUpperCase().trim();
+  if (d === 'LONG' || d === 'BUY') return 'LONG';
+  if (d === 'SHORT' || d === 'SELL') return 'SHORT';
+  return null;
+}
 
 function loadCooldowns() {
   try {
@@ -43,36 +55,47 @@ function saveCooldowns() {
 
 loadCooldowns();
 
-function isSymbolInCooldown(sym) {
+function _resolveEntryExpiry(entry, direction) {
+  if (!entry) return 0;
+  if (typeof entry !== 'object') return Number(entry) || 0;
+  const reqDir = _normDir(direction);
+  const entryDir = _normDir(entry.direction);
+  if (reqDir && entryDir && reqDir !== entryDir && typeof entry.oppositeExpiry === 'number') {
+    return entry.oppositeExpiry;
+  }
+  return Number(entry.expiry) || 0;
+}
+
+function isSymbolInCooldown(sym, direction = null, nowMs = Date.now()) {
   const cleanSym = (sym || '').replace('USDT', '').toUpperCase();
   const entry = _cooldownMap[cleanSym];
   if (!entry) return false;
 
-  const expiry = typeof entry === 'object' ? entry.expiry : entry;
-  const now = Date.now();
-  if (now < expiry) {
-    return true;
+  const maxExpiry = typeof entry === 'object' ? (Number(entry.expiry) || 0) : (Number(entry) || 0);
+  if (nowMs >= maxExpiry) {
+    delete _cooldownMap[cleanSym];
+    saveCooldowns();
+    return false;
   }
 
-  delete _cooldownMap[cleanSym];
-  saveCooldowns();
-  return false;
+  const effExpiry = _resolveEntryExpiry(entry, direction);
+  return nowMs < effExpiry;
 }
 
-function getRemainingCooldownHours(sym) {
+function getRemainingCooldownHours(sym, direction = null, nowMs = Date.now()) {
   const cleanSym = (sym || '').replace('USDT', '').toUpperCase();
   const entry = _cooldownMap[cleanSym];
   if (!entry) return 0;
 
-  const expiry = typeof entry === 'object' ? entry.expiry : entry;
-  const now = Date.now();
-  if (now >= expiry) return 0;
+  const effExpiry = _resolveEntryExpiry(entry, direction);
+  if (nowMs >= effExpiry) return 0;
 
-  return parseFloat(((expiry - now) / (3600 * 1000)).toFixed(1));
+  return parseFloat(((effExpiry - nowMs) / (3600 * 1000)).toFixed(1));
 }
 
-function addSymbolToCooldown(sym, hours = null, reason = 'SL_NORMAL') {
+function addSymbolToCooldown(sym, hours = null, reason = 'SL_NORMAL', direction = null, nowMs = Date.now()) {
   const cleanSym = (sym || '').replace('USDT', '').toUpperCase();
+  const normDir = _normDir(direction);
 
   let effHours = hours;
   if (!effHours || typeof effHours !== 'number' || isNaN(effHours) || effHours <= 0) {
@@ -86,22 +109,29 @@ function addSymbolToCooldown(sym, hours = null, reason = 'SL_NORMAL') {
     } else if (r.includes('PANIC') || r.includes('EMERGENCY')) {
       effHours = 8.0;
     } else {
-      effHours = 6.0; // Chuẩn roadmap bot-new: 6 giờ
+      effHours = parseFloat(process.env.TRADE_COOLDOWN_HOURS || '6') || 6.0;
     }
   }
 
-  const now = Date.now();
-  const expiry = now + effHours * 3600 * 1000;
+  const oppCap = (Number.isFinite(OPPOSITE_DIR_MAX_HOURS) && OPPOSITE_DIR_MAX_HOURS >= 0) ? OPPOSITE_DIR_MAX_HOURS : 2.0;
+  const oppHours = normDir ? Math.min(effHours, oppCap) : effHours;
+
+  const expiry = nowMs + effHours * 3600 * 1000;
+  const oppositeExpiry = nowMs + oppHours * 3600 * 1000;
 
   _cooldownMap[cleanSym] = {
     expiry,
-    setAt: now,
+    oppositeExpiry,
+    direction: normDir,
+    setAt: nowMs,
     hours: effHours,
+    oppositeHours: oppHours,
     reason
   };
 
   saveCooldowns();
-  log.warn(`[CooldownManager] ⏳ Đã đưa ${cleanSym} vào Cooldown trong ${effHours}h (Lý do: ${reason})`);
+  const dirNote = normDir ? ` [Cùng chiều ${normDir}: ${effHours}h | Ngược chiều: ${oppHours}h]` : ` [${effHours}h]`;
+  log.warn(`[CooldownManager] ⏳ Đã đưa ${cleanSym} vào Cooldown${dirNote} (Lý do: ${reason})`);
 }
 
 function clearSymbolCooldown(sym) {
@@ -113,14 +143,16 @@ function clearSymbolCooldown(sym) {
   }
 }
 
-function getAllCooldowns() {
-  const now = Date.now();
+function getAllCooldowns(nowMs = Date.now()) {
   const active = {};
   for (const [sym, entry] of Object.entries(_cooldownMap)) {
     const expiry = typeof entry === 'object' ? entry.expiry : entry;
-    if (expiry > now) {
+    if (expiry > nowMs) {
+      const oppExp = typeof entry === 'object' && typeof entry.oppositeExpiry === 'number' ? entry.oppositeExpiry : expiry;
       active[sym] = {
-        remainingHours: parseFloat(((expiry - now) / (3600 * 1000)).toFixed(1)),
+        remainingHours: parseFloat(((expiry - nowMs) / (3600 * 1000)).toFixed(1)),
+        oppositeRemainingHours: oppExp > nowMs ? parseFloat(((oppExp - nowMs) / (3600 * 1000)).toFixed(1)) : 0,
+        direction: typeof entry === 'object' ? (entry.direction || null) : null,
         reason: typeof entry === 'object' ? entry.reason : 'SL'
       };
     }

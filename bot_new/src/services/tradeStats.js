@@ -218,7 +218,14 @@ function recordTradeResult({ trade, exitReason, result, closePrice, pnlPct }) {
       if (isRealLoss) {
         const cdMgr = require('./cooldownManager');
         if (cdMgr && typeof cdMgr.addSymbolToCooldown === 'function') {
-          cdMgr.addSymbolToCooldown(trade.symbol, 6.0, `SL_EXIT: ${exitReason}`);
+          let isBtcFlashContagion = false;
+          try {
+            const flashSt = require('./btcFlashGuard').checkBtcFlashStatus();
+            if (flashSt?.activeFlash) isBtcFlashContagion = true;
+          } catch (_) {}
+          const cdReason = isBtcFlashContagion ? `BTC_FLASH_SL: ${exitReason}` : `SL_EXIT: ${exitReason}`;
+          // Dynamic Cooldown: truyền hours=null để tự phân tầng (BTC Flash 2.5h, SL thường 6h cùng chiều / 2h ngược chiều)
+          cdMgr.addSymbolToCooldown(trade.symbol, null, cdReason, trade.direction);
         }
       }
     }

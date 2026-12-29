@@ -4339,6 +4339,58 @@ async function run() {
     assert.strictEqual(coreH4.isEligibleUniverseSymbol('1000PEPE'), true);
   });
 
+  await test('Smart Cooldown phân tách theo chiều (6H cùng chiều SL / 2H ngược chiều / 2.5H BTC Flash) & Bỏ khóa 6H sau TP/BE trên CẢ 2 bot', async () => {
+    const cdNew = require('../src/services/cooldownManager');
+    const cdH4  = require('../../src/trader/cooldownManager');
+    const t0 = Date.now();
+    const HR = 3600 * 1000;
+
+    // 1. Kiểm tra Direction-Aware Cooldown trên cả bot-new & bot-h4
+    for (const [label, cd, clearFn] of [
+      ['bot-new', cdNew, (s) => cdNew.clearSymbolCooldown(s)],
+      ['bot-h4',  cdH4,  (s) => cdH4.clearCooldown(s)],
+    ]) {
+      const sym = 'TESTCD_DIR';
+      clearFn(sym);
+      try {
+        // SL thường LONG -> khóa LONG 6.0h, SHORT (ngược chiều) 2.0h
+        cd.addSymbolToCooldown(sym, null, 'SL_NORMAL', 'LONG', t0);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, 'LONG',  t0 + 1.0 * HR), true,  `${label}: +1h cùng chiều phải khóa`);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, 'SHORT', t0 + 1.0 * HR), true,  `${label}: +1h ngược chiều vẫn trong 2h`);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, 'SHORT', t0 + 2.5 * HR), false, `${label}: +2.5h ngược chiều phải ĐƯỢC MỞ KHÓA (>2h)`);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, 'LONG',  t0 + 2.5 * HR), true,  `${label}: +2.5h cùng chiều vẫn phải khóa đến 6h`);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, null,    t0 + 2.5 * HR), true,  `${label}: gọi không truyền direction vẫn tương thích ngược`);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, 'LONG',  t0 + 6.1 * HR), false, `${label}: +6.1h phải hết khóa hoàn toàn`);
+
+        // BTC Flash SL -> Dynamic 2.5h cùng chiều / 2.0h ngược chiều
+        cd.addSymbolToCooldown(sym, null, 'BTC_FLASH_SL', 'SHORT', t0);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, 'SHORT', t0 + 2.2 * HR), true,  `${label}: BTC Flash +2.2h cùng chiều còn khóa (<2.5h)`);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, 'LONG',  t0 + 2.2 * HR), false, `${label}: BTC Flash +2.2h ngược chiều đã mở (>2h)`);
+        assert.strictEqual(cd.isSymbolInCooldown(sym, 'SHORT', t0 + 2.6 * HR), false, `${label}: BTC Flash +2.6h cùng chiều phải mở (>2.5h)`);
+      } finally {
+        clearFn(sym);
+      }
+    }
+
+    // 2. Kiểm tra evaluatePostCloseCooldown (bot-new): bỏ khóa 6H sau TP/BE/Manual (ngược chiều = 0p, cùng chiều = 20p)
+    const closedTpLong = { symbol: 'SOL', direction: 'LONG', status: 'tp_hit', closedAt: new Date(t0).toISOString() };
+    assert.strictEqual(tradeMonitorNew.evaluatePostCloseCooldown(closedTpLong, 'SHORT', t0 + 60_000).skip, false, 'Sau TP LONG, chiều ngược SHORT phải vào được NGAY (0p)');
+    assert.strictEqual(tradeMonitorNew.evaluatePostCloseCooldown(closedTpLong, 'LONG',  t0 + 5 * 60_000).skip, true, 'Sau TP LONG, cùng chiều trong 20p tạm chống spam');
+    assert.strictEqual(tradeMonitorNew.evaluatePostCloseCooldown(closedTpLong, 'LONG',  t0 + 25 * 60_000).skip, false, 'Sau TP LONG 25p, cùng chiều phải mở bình thường (không khóa 6H)');
+
+    const closedBeLong = { symbol: 'MMT', direction: 'LONG', status: 'sl_hit', slMovedToBreakeven: true, closedAt: new Date(t0).toISOString() };
+    assert.strictEqual(tradeMonitorNew.evaluatePostCloseCooldown(closedBeLong, 'SHORT', t0 + 60_000).skip, false, 'Sau BE LONG, chiều ngược SHORT phải vào được NGAY');
+    assert.strictEqual(tradeMonitorNew.evaluatePostCloseCooldown(closedBeLong, 'LONG',  t0 + 25 * 60_000).skip, false, 'Sau BE LONG 25p, cùng chiều phải mở bình thường');
+
+    const closedRealSl = { symbol: 'ETH', direction: 'LONG', status: 'sl_hit', slMovedToBreakeven: false, closedAt: new Date(t0).toISOString() };
+    const slEval = tradeMonitorNew.evaluatePostCloseCooldown(closedRealSl, 'LONG', t0 + 3 * HR);
+    assert.strictEqual(slEval.skip, false, 'SL thật ủy quyền hoàn toàn cho cooldownManager để tôn trọng Dynamic 2.5h / 2h ngược chiều / Clear Cooldown');
+    assert.strictEqual(slEval.delegatedToSlCooldown, true);
+
+    const closedRev = { symbol: 'ADA', direction: 'LONG', status: 'reversed', closedAt: new Date(t0).toISOString() };
+    assert.strictEqual(tradeMonitorNew.evaluatePostCloseCooldown(closedRev, 'SHORT', t0 + 10 * 60_000).skip, true, 'Trạng thái reversed vẫn phải giữ cơ chế pendingReversalEntry');
+  });
+
   console.log(`\n📊 Audit Regression Summary: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

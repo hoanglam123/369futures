@@ -58,8 +58,53 @@ function setPendingLimitReevalHandler(fn) {
 }
 // WS_FILL_FALLBACK_MINUTES: khoảng cách giữa các lần poll REST để phát hiện WS fill event bị miss (mặc định 5 phút để tiết kiệm API weight)
 const WS_FILL_FALLBACK_MS          = parseInt(process.env.WS_FILL_FALLBACK_MINUTES || '5', 10) * 60_000;
-// TRADE_COOLDOWN_HOURS: không vào lại cùng coin trong X giờ sau khi đóng lệnh (TP/SL/reversed)
+// TRADE_COOLDOWN_HOURS: hồi chiêu SL cùng chiều (mặc định 6h, quản lý qua cooldownManager)
 const TRADE_COOLDOWN_MS            = parseInt(process.env.TRADE_COOLDOWN_HOURS || '6', 10) * 3_600_000;
+// TP_SAME_DIR_COOLDOWN_MINUTES: chống mở trùng cùng chiều ngay trên cùng cây nến sau khi chốt TP/BE/Manual (mặc định 20p; chiều ngược lại = 0p)
+const TP_SAME_DIR_GUARD_MS         = parseInt(process.env.TP_SAME_DIR_COOLDOWN_MINUTES || '20', 10) * 60_000;
+
+/**
+ * Đánh giá cooldown sau khi đóng lệnh trong addTrades() (tách rõ TP/BE vs Reversed vs SL thật):
+ * - Lệnh 'canceled' (chưa khớp): không khóa.
+ * - Lệnh 'reversed': giữ nguyên cơ chế pendingReversalEntry trong TRADE_COOLDOWN_MS.
+ * - Lệnh SL thật (lỗ âm, chưa kéo BE/Fractal): ủy quyền hoàn toàn cho cooldownManager (6h cùng chiều / 2h ngược chiều / 2.5h BTC Flash, hỗ trợ Clear Cooldown từ Dashboard).
+ * - Lệnh chốt TP / Manual Close / SL hòa vốn BE & Trailing dương:
+ *   + Chiều NGƯỢC lại: 0 phút (cho phép ăn vòng đảo chiều 369 ngay tại mốc TP như bot-h4).
+ *   + Cùng CHIỀU cũ: chỉ chống spam 20 phút ngay cây nến vừa chốt.
+ */
+function evaluatePostCloseCooldown(closedTrade, newDirection, nowMs = Date.now()) {
+  if (!closedTrade || closedTrade.status === 'active' || closedTrade.status === 'canceled' || !closedTrade.closedAt) {
+    return { skip: false };
+  }
+  const closedAtMs = new Date(closedTrade.closedAt).getTime();
+  if (!Number.isFinite(closedAtMs)) return { skip: false };
+  const elapsedMs = nowMs - closedAtMs;
+  if (elapsedMs < 0) return { skip: false };
+
+  const sameDir = String(closedTrade.direction || '').toUpperCase() === String(newDirection || '').toUpperCase();
+
+  if (closedTrade.status === 'reversed') {
+    if (elapsedMs < TRADE_COOLDOWN_MS) {
+      return { skip: true, kind: 'REVERSED', elapsedMs, limitMs: TRADE_COOLDOWN_MS };
+    }
+    return { skip: false };
+  }
+
+  // Lệnh SL thật (chưa kéo BE / Fractal) được quản lý bởi cooldownManager (hỗ trợ 6h/2h/2.5h & Clear Cooldown)
+  const isProtectedBeOrTrailing = Boolean(closedTrade.slMovedToBreakeven || closedTrade.fractalTrailingActive);
+  if (closedTrade.status === 'sl_hit' && !isProtectedBeOrTrailing) {
+    return { skip: false, delegatedToSlCooldown: true };
+  }
+
+  // TP / Manual Close / BE / Trailing SL dương: chiều ngược lại KHÔNG khóa; cùng chiều chỉ chống trùng 20 phút
+  if (!sameDir) {
+    return { skip: false };
+  }
+  if (elapsedMs < TP_SAME_DIR_GUARD_MS) {
+    return { skip: true, kind: 'TP_BE_SAME_DIR_GUARD', elapsedMs, limitMs: TP_SAME_DIR_GUARD_MS };
+  }
+  return { skip: false };
+}
 // MIN_SL_ATR_MULT: SL tối thiểu phải cách entry X lần ATR (tránh stop-hunt trong vùng noise)
 const MIN_SL_ATR_MULT              = parseFloat(process.env.MIN_SL_ATR_MULT || '1.5');
 // MIN_RR_RATIO: R:R tối thiểu (TP%/SL%) — đồng bộ 1.48 với tierSLTP & bracketManager
@@ -607,19 +652,35 @@ function addTrades(trades, taMap = {}) {
       }
     }
 
-    // ── Cooldown: không vào lại cùng coin trong TRADE_COOLDOWN_MS sau khi đóng ──
-    // ── Cooldown: chỉ áp dụng 6h cho lệnh ĐÃ KHỚP và ĐÓNG (sl_hit/tp_hit/reversed/manual_close),
-    // KHÔNG khóa 6h với lệnh limit 'canceled' chưa từng khớp (bounce cancel đã có cooldown 60p riêng) ──
-    const recentlyClosed = activeTrades.find(a =>
-      a.symbol === t.symbol &&
-      a.status !== 'active' &&
-      a.status !== 'canceled' &&
-      a.closedAt &&
-      (Date.now() - new Date(a.closedAt).getTime()) < TRADE_COOLDOWN_MS
-    );
-    if (recentlyClosed) {
-      const h = ((Date.now() - new Date(recentlyClosed.closedAt).getTime()) / 3600000).toFixed(1);
-      log.trade(`SKIP COOLDOWN ${t.symbol} ${t.direction}: ${recentlyClosed.status} ${h}h trước (cooldown ${TRADE_COOLDOWN_MS / 3600000}h) — bỏ lệnh mới`);
+    // ── Cooldown sau khi đóng lệnh (phân tách rõ SL thật vs TP/BE/Manual) ──
+    // 1. SL Cooldown phân tách theo chiều (6h cùng chiều / 2h ngược chiều / 2.5h BTC Flash) qua cooldownManager
+    let cdMgrAdd = null;
+    try { cdMgrAdd = require('./cooldownManager'); } catch (_) {}
+    if (cdMgrAdd && typeof cdMgrAdd.isSymbolInCooldown === 'function' && cdMgrAdd.isSymbolInCooldown(t.symbol, t.direction)) {
+      const remH = typeof cdMgrAdd.getRemainingCooldownHours === 'function'
+        ? cdMgrAdd.getRemainingCooldownHours(t.symbol, t.direction)
+        : 0;
+      log.trade(`SKIP COOLDOWN ${t.symbol} ${t.direction}: đang trong SL Cooldown (còn ${remH}h) — bỏ lệnh mới`);
+      continue;
+    }
+
+    // 2. TP / BE / Manual Close: ngược chiều = 0p; cùng chiều chỉ chống trùng 20p. Reversed: giữ cơ chế pendingReversalEntry.
+    const nowAddMs = Date.now();
+    let skipPostClose = null;
+    let recentlyClosed = null;
+    for (const a of activeTrades) {
+      if (a.symbol !== t.symbol) continue;
+      const evalCd = evaluatePostCloseCooldown(a, t.direction, nowAddMs);
+      if (evalCd.skip) {
+        skipPostClose = evalCd;
+        recentlyClosed = a;
+        break;
+      }
+    }
+    if (skipPostClose && recentlyClosed) {
+      const minsAgo = (skipPostClose.elapsedMs / 60000).toFixed(0);
+      const limitMins = Math.round(skipPostClose.limitMs / 60000);
+      log.trade(`SKIP COOLDOWN ${t.symbol} ${t.direction}: ${recentlyClosed.status} ${minsAgo}p trước (${skipPostClose.kind}, chờ ${limitMins}p) — bỏ lệnh mới`);
       // Lưu khuyến nghị đảo chiều để tự vào sau khi lệnh reversed đóng thủ công.
       // Chỉ lưu khi: lệnh cũ đang ở trạng thái 'reversed' VÀ chiều mới ngược lại.
       if (recentlyClosed.status === 'reversed' && recentlyClosed.direction !== t.direction) {
@@ -998,7 +1059,7 @@ async function checkPendingAutoEntry(prices) {
     const cleanSym = String(t.symbol || '').toUpperCase().replace(/USDT$/i, '');
     const isCommodityExempt = cleanSym === 'PAXG' || cleanSym === 'XAU' || cleanSym === 'XAG';
     if (isDirectionLocked && isDirectionLocked(t.direction)?.isLocked) continue;
-    const cdRes = isSymbolInCooldown ? isSymbolInCooldown(t.symbol) : false;
+    const cdRes = isSymbolInCooldown ? isSymbolInCooldown(t.symbol, t.direction) : false;
     if (cdRes === true || cdRes?.inCooldown) continue;
     if (isLevelBounceCooldown && isLevelBounceCooldown(t.symbol, t.targetLevel || t.entryPrice)) continue;
     if (btcWaveHarvest.checkWhipsawEntryFreeze(t.symbol)?.blocked) continue;
@@ -5131,4 +5192,4 @@ async function checkAndApplyM15PanicEscape(trade, currentPrice, opts = {}) {
   }
 }
 
-module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, closeTradeMarket, closeTradesByDirection, executeWaveReversalHarvest, checkAndRunBigBtcWaveHarvest, refreshBtcM15FlashGuard, evaluatePreFillCancel, checkAndRunPreFillCancel, evaluateM15PanicEscape, checkAndApplyM15PanicEscape, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue, classifySyncCloseByFillPrice, pruneMonitorCaches };
+module.exports = { parseTrades, addTrades, registerPromotedTrade, checkActiveTrades, getActiveTrades, sendActiveTradesSummary, runBacktest, initBinanceStream, syncManualPositions, updateActiveTrade, removeActiveTrade, closeTradeMarket, closeTradesByDirection, executeWaveReversalHarvest, checkAndRunBigBtcWaveHarvest, refreshBtcM15FlashGuard, evaluatePreFillCancel, checkAndRunPreFillCancel, evaluateM15PanicEscape, checkAndApplyM15PanicEscape, evaluatePostCloseCooldown, consumeSignalScanFlag, onWsPush, forceSyncBrakeOverride, checkAndApplyFractalTrailingSL, cancelPendingLimitsForFlash, setPendingLimitReevalHandler, getPendingLimitReevalMs, runPendingLimitReevalIfDue, classifySyncCloseByFillPrice, pruneMonitorCaches };
