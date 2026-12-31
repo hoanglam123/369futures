@@ -3185,6 +3185,19 @@ async function run() {
     assert.strictEqual(econCal.checkEconomicBlackout(Date.UTC(2027, 0, 13, 13, 25, 0)).isBlackout, true, 'CPI 13/01/2027 phải kích hoạt blackout');
     assert.strictEqual(econCal.checkEconomicBlackout(Date.UTC(2027, 0, 27, 19, 0, 0)).isBlackout, true, 'FOMC 27/01/2027 phải kích hoạt blackout');
     assert.strictEqual(econCal.checkEconomicBlackout(Date.UTC(2027, 0, 15, 10, 0, 0)).isBlackout, false, 'Ngày thường 2027 không được blackout');
+
+    // 8. Chốt chặn toàn trình 01/01/2027: ShadowReEval, H1Retest, PendingReversal, giữ BTC WS & syncAnchorYear tức thì
+    const syncYRes = guardH4.syncAnchorYear(y2027, { skipSave: true });
+    assert.strictEqual(syncYRes.state.phase, 'NORMAL');
+    assert.strictEqual(syncYRes.state.anchorYearStart, y2027);
+    guardH4.resetMajorLevelState(true);
+
+    const h4AutoSrc2027 = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'trader', 'autoTrade.js'), 'utf8');
+    const newJobSrc2027 = fs.readFileSync(path.join(__dirname, '..', 'src', 'job.js'), 'utf8');
+    assert.ok(h4AutoSrc2027.includes("Array.from(new Set([...wsNearby, ...activeSymbols, ...shadowSyms, 'BTC']))"), 'bot-h4 phải giữ BTC WS trong khung chờ 07:00-11:00:15 VN');
+    assert.ok(h4AutoSrc2027.includes('STALE_PREV_YEAR_GRID'), 'bot-h4 ShadowReEval phải chặn đẩy lệnh thật theo shadow mốc năm cũ');
+    assert.ok(h4AutoSrc2027.includes('btcMajorLevelGuard.syncAnchorYear(curYearStart)'), 'bot-h4 checkYearTransition phải reset Mốc To BTC tức thì lúc 11:00:15 VN');
+    assert.ok(newJobSrc2027.includes('STALE_PREV_MONTH_GRID'), 'bot-new ShadowReEval phải chặn đẩy lệnh thật theo shadow mốc tháng cũ');
   });
 
   await test('Tối ưu RAM Dashboard (bot-h4 + bot-new): readJsonl dùng readTail thay vì readFileSync 20MB, gộp in-flight promise trong cached() & cache apiHealth 15s', async () => {

@@ -784,7 +784,7 @@ async function fetchH4Reference(symbol, opts = {}) {
     const entry = _buildH4RefEntryFromCandle(localCandle, targetYearStart);
     _h4RefCache[symbol] = entry;
     persistSingle(entry);
-    if (localCandle._source !== 'h4_history_cache') {
+    if (!skipDiskWrite && localCandle._source !== 'h4_history_cache') {
       _injectCandleIntoH4HistCache(symbol, localCandle, targetYearStart);
     }
     return entry;
@@ -826,7 +826,7 @@ async function fetchH4Reference(symbol, opts = {}) {
   const entry = _buildH4RefEntryFromCandle(first, targetYearStart);
   _h4RefCache[symbol] = entry;
   persistSingle(entry);
-  _injectCandleIntoH4HistCache(symbol, first, targetYearStart);
+  if (!skipDiskWrite) _injectCandleIntoH4HistCache(symbol, first, targetYearStart);
 
   return entry;
 }
@@ -3490,7 +3490,7 @@ async function initH4Cache(symbols, opts = {}) {
     if (localCandle) {
       const entry = _buildH4RefEntryFromCandle(localCandle, targetYearStart);
       _h4RefCache[sym] = entry;
-      if (localCandle._source !== 'h4_history_cache') {
+      if (!skipDisk && localCandle._source !== 'h4_history_cache') {
         _injectCandleIntoH4HistCache(sym, localCandle, targetYearStart);
       }
       reusedLocal++;

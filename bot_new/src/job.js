@@ -41,7 +41,7 @@ const {
   syncWebSocketSubscriptions, getPrices, updatePricesRest
 } = pp369;
 const { registerShadowTrade, updateShadowPrices, getShadowStats, getActiveShadowPositions, removeShadowPosition, removeShadowBySymbolDirection } = require('./services/shadowTracker');
-const { initH1RefCache, prePopulateLevelCache, checkMonthTransition, isH1CandleClosed } = require('./services/h1RefCache');
+const { initH1RefCache, prePopulateLevelCache, checkMonthTransition, isH1CandleClosed, monthStartMs } = require('./services/h1RefCache');
 const { isLevelBounceCooldown } = require('./services/bounceCancel');
 const { isIpBanned } = require('./services/rateLimitGuard');
 const binanceTrader = require('./services/binanceTrader');
@@ -1409,6 +1409,10 @@ async function runShadowReevaluation() {
   if (process.env.ENABLE_SHADOW_REEVAL === 'false') return { checked: 0, promoted: 0 };
   if (_isShadowReevalRunning || isIpBanned() || _scanPaused || _shadowOnlyMode) return { checked: 0, promoted: 0 };
   if (!binanceTrader || !binanceTrader.isEnabled()) return { checked: 0, promoted: 0 };
+  if (typeof isH1CandleClosed === 'function' && !isH1CandleClosed()) {
+    log.system('[ShadowReEval] ⏳ Tạm hoãn chu kỳ tái đánh giá: đang đợi nến H1 đầu tháng đóng cửa lúc 08:00:15 VN.');
+    return { checked: 0, promoted: 0 };
+  }
 
   _isShadowReevalRunning = true;
   let checked = 0;
@@ -1472,6 +1476,13 @@ async function runShadowReevaluation() {
       const sym = String(sh.symbol).toUpperCase().replace(/USDT$/i, '');
       const rawDir = String(sh.direction || sh.signal || '').toUpperCase();
       const direction = (rawDir === 'SHORT' || rawDir === 'SELL') ? 'SHORT' : 'LONG';
+
+      // Không đẩy lệnh thật đối với Shadow sinh ra từ mốc lưới tháng cũ
+      const shOpenedMs = Number(sh.openedAtMs || sh.entryTimestamp || 0);
+      if (shOpenedMs > 0 && typeof monthStartMs === 'function' && shOpenedMs < monthStartMs()) {
+        bumpSkip('STALE_PREV_MONTH_GRID');
+        continue;
+      }
 
       if (
         activeSymSet.has(sym) ||

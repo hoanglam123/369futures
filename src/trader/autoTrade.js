@@ -3217,6 +3217,14 @@ async function startAutoTrade(coins) {
       if (lastWaitingYearLogged !== curYearStart) {
         lastWaitingYearLogged = curYearStart;
         clearYearlyCaches();
+        // Dọn sạch watchlist & hàng chờ đảo chiều mang mốc lưới năm cũ
+        for (const k of Object.keys(lowScoreWatchlist)) {
+          if (!lowScoreWatchlist[k] || (lowScoreWatchlist[k].timestamp || 0) < curYearStart) delete lowScoreWatchlist[k];
+        }
+        for (const k of Object.keys(pendingReversals)) {
+          if (!pendingReversals[k] || (pendingReversals[k].savedAt || 0) < curYearStart) delete pendingReversals[k];
+        }
+        savePendingReversals();
         log.system(`[AutoTrade] ⏳ [YearTransition] Năm mới ${curYearStr} vừa mở — tạm dừng mở lệnh mới tới 11:00:15 VN chờ nến H4 đầu năm đóng cửa (vẫn quản lý TP/SL/BE/Fractal vị thế đang mở).`);
         sendTelegram(
           `⏳ <b>[BOT-H4] CHUYỂN GIAO NĂM MỚI ${curYearStr}</b>\n` +
@@ -3300,7 +3308,11 @@ async function startAutoTrade(coins) {
             log.system(`[AutoTrade] 🎆 [YearTransition] Đã cập nhật danh sách quét năm ${curYearStr}: ${oldCount} → ${activeCoinList.length} coin hợp lệ.`);
           }
           getLevelCache(true);
-          btcMajorLevelGuard.loadBtcYearlyAnchor(true);
+          if (typeof btcMajorLevelGuard.syncAnchorYear === 'function') {
+            btcMajorLevelGuard.syncAnchorYear(curYearStart);
+          } else {
+            btcMajorLevelGuard.loadBtcYearlyAnchor(true);
+          }
 
           if (needInitialRollover) {
             lastProcessedYearStart = curYearStart;
@@ -3989,11 +4001,11 @@ async function startAutoTrade(coins) {
       const yearTransitionState = await checkYearTransition();
 
       const levelCache = getLevelCache();
-      // 1. WebSocket lắng nghe biến động giá cho tất cả coin trong bán kính 1.0% + toàn bộ coin đang có vị thế/lệnh chờ/shadow
+      // 1. WebSocket lắng nghe biến động giá cho tất cả coin trong bán kính 1.0% + toàn bộ coin đang có vị thế/lệnh chờ/shadow + luôn giữ BTC cho Flash/Wave Guard
       const wsNearby = yearTransitionState.ready ? getNearbySymbols(activeCoinList, levelCache, 0.01) : [];
       const activeShadows = typeof getActiveShadowPositions === 'function' ? getActiveShadowPositions() : {};
       const shadowSyms = Object.values(activeShadows).map(p => p.symbol);
-      const wsAllSymbols = Array.from(new Set([...wsNearby, ...activeSymbols, ...shadowSyms]));
+      const wsAllSymbols = Array.from(new Set([...wsNearby, ...activeSymbols, ...shadowSyms, 'BTC']));
       syncWebSocketSubscriptions(wsAllSymbols);
 
       if (!yearTransitionState.ready) {
@@ -4274,6 +4286,7 @@ async function startAutoTrade(coins) {
   // ── RÀ SOÁT TỰ ĐỘNG VÀO LỆNH ĐẢO CHIỀU (Check Pending Auto-Entry giống bot-new) ──
   const inFlightReversals = new Set(); // Mutex chống WS tick và scan() bắn trùng lệnh MARKET
   async function checkPendingReversalAutoEntry() {
+    if (!isH4YearCandleClosed()) return;
     const activePending = Object.entries(pendingReversals).filter(([_, r]) => r && r.status === 'pending_entry');
     if (!activePending.length) return;
 
@@ -6126,14 +6139,23 @@ async function markSymbolFailed(sym, reason) {
  */
 async function checkH1RetestSignals(client, activeSymbols, leverageInfo = {}, activeOrdersMap = null) {
   if (isIpBanned()) return;
+  const curYearStart = getYearStartMs();
+  if (!isH4YearCandleClosed()) {
+    for (const sym of Object.keys(lowScoreWatchlist)) {
+      if (!lowScoreWatchlist[sym] || (lowScoreWatchlist[sym].timestamp || 0) < curYearStart) {
+        delete lowScoreWatchlist[sym];
+      }
+    }
+    return;
+  }
   const currentH1Time = Math.floor(Date.now() / 3600000) * 3600000;
   if (currentH1Time === lastCheckedH1Time) return;
   lastCheckedH1Time = currentH1Time;
   const nowMs = Date.now();
-  // Dọn dẹp các mã quá 12h
+  // Dọn dẹp các mã quá 12h hoặc mang mốc lưới năm cũ
   for (const sym of Object.keys(lowScoreWatchlist)) {
     const d = lowScoreWatchlist[sym];
-    if (!d || nowMs - d.timestamp > 12 * 3600 * 1000) {
+    if (!d || nowMs - d.timestamp > 12 * 3600 * 1000 || (d.timestamp || 0) < curYearStart) {
       delete lowScoreWatchlist[sym];
     }
   }
@@ -6853,6 +6875,10 @@ let isReevaluatingShadows = false;
 async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, activeOrdersMap) {
   if (process.env.ENABLE_SHADOW_REEVAL === 'false') return { checked: 0, promoted: 0 };
   if (isReevaluatingShadows || isIpBanned() || isShadowMode || !client) return { checked: 0, promoted: 0 };
+  if (!isH4YearCandleClosed()) {
+    log.system('[ShadowReEval] ⏳ Tạm hoãn chu kỳ tái đánh giá: đang đợi nến H4 đầu năm đóng cửa lúc 11:00:15 VN.');
+    return { checked: 0, promoted: 0 };
+  }
 
   const suspendCheck = isRealTradingSuspended();
   if (suspendCheck.isSuspended) {
@@ -6896,6 +6922,13 @@ async function reevaluateShadowPositions(client, activeSymbols, leverageInfo, ac
 
       const sym = String(sh.symbol).toUpperCase().replace(/USDT$/i, '');
       const direction = (String(sh.signal || sh.direction || '').toUpperCase() === 'SHORT') ? 'SHORT' : 'LONG';
+
+      // Không đẩy lệnh thật đối với Shadow sinh ra từ mốc lưới năm cũ
+      const shOpenedMs = Number(sh.entryTimestamp || sh.openedAtMs || 0);
+      if (shOpenedMs > 0 && shOpenedMs < getYearStartMs()) {
+        bumpSkip('STALE_PREV_YEAR_GRID');
+        continue;
+      }
 
       // Chống trùng với vị thế thật / lệnh đang chờ / cooldown / khóa chiều
       if (

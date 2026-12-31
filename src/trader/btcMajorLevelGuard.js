@@ -114,6 +114,9 @@ function _savePersistedState() {
 _loadPersistedState();
 
 function resetMajorLevelState(opts = {}) {
+  const skipSave = typeof opts === 'boolean' ? opts : Boolean(opts.skipSave);
+  const keepAnchor = typeof opts === 'object' && opts ? Boolean(opts.keepAnchor) : false;
+  const targetYearStart = typeof opts === 'object' && opts && opts.anchorYearStart ? Number(opts.anchorYearStart) : null;
   _state = {
     phase: 'NORMAL',
     biasDirection: null,
@@ -134,15 +137,34 @@ function resetMajorLevelState(opts = {}) {
     reason: 'BTC đang ở vùng bình thường (ngoài Mốc To)',
     lastEndedTier: null,
     lastEndedAt: 0,
-    anchorYearStart: null,
+    anchorYearStart: targetYearStart,
   };
   _manualBias = null;
-  if (!opts.keepAnchor) {
+  if (!keepAnchor) {
     _anchorOverride = null;
     _anchorCache = null;
     _anchorLoadedAt = 0;
   }
-  if (!opts.skipSave) _savePersistedState();
+  if (!skipSave) _savePersistedState();
+}
+
+/**
+ * Đồng bộ tức thì Mốc To BTC sang năm mới ngay khi checkYearTransition() nạp xong H4 đầu năm (11:00:15 VN).
+ * Đảm bảo xóa sạch pha năm cũ trên đĩa để cả bot-h4 lẫn bot-new đồng bộ về NORMAL ngay lập tức.
+ */
+function syncAnchorYear(targetYearStart, opts = {}) {
+  const anc = loadBtcYearlyAnchor(true);
+  const yr = Number(targetYearStart || anc?.yearStart || 0) || null;
+  if (!yr) return { reset: false, state: { ..._state } };
+  if (_state.anchorYearStart !== yr || _state.phase !== 'NORMAL') {
+    const prevPhase = _state.phase;
+    resetMajorLevelState({ keepAnchor: true, skipSave: Boolean(opts.skipSave), anchorYearStart: yr });
+    _state.reason = `Chuyển giao Mốc To BTC sang năm mới (${new Date(yr).getUTCFullYear()}) — đặt lại NORMAL`;
+    if (!opts.skipSave) _savePersistedState();
+    log.system(`[BtcMajorLevel] 🎆 Đồng bộ Mốc To BTC sang năm ${new Date(yr).getUTCFullYear()} (${prevPhase} → NORMAL)`);
+    return { reset: true, prevPhase, state: { ..._state } };
+  }
+  return { reset: false, state: { ..._state } };
 }
 
 function setBtcYearlyAnchorForTest(anchor) {
@@ -885,6 +907,7 @@ function getMajorLevelStatus(nowMs = Date.now()) {
 module.exports = {
   isEnabled,
   loadBtcYearlyAnchor,
+  syncAnchorYear,
   findNearestMajorLevel,
   updateFromBtcH4Candles,
   getMajorLevelTradePolicy,
