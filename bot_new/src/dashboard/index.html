@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<meta name="theme-color" content="#090B0E"/>
+<meta name="theme-color" content="#0B0D11"/>
 <meta name="mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
@@ -15,54 +15,109 @@
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
-  /* Obsidian & Champagne Gold Design System — 369 */
-  --bg-oled:#090B0E;
-  --bg:#0E1116;
-  --surface:#13171F;
-  --surface-2:#1C222D;
-  --surface-hover:#232A38;
-  --glass:rgba(19,23,31,.80);
-  --brand:#D9B675;
-  --brand-hover:#E7C88C;
+  /* Kim - Tho Obsidian & Champagne Gold System — 369 */
+  --bg-canvas:#0B0D11;
+  --bg-oled:#0B0D11;
+  --bg:#0B0D11;
+  --bg-surface:#13171E;
+  --surface:#13171E;
+  --bg-surface-elevated:#1A202A;
+  --surface-2:#1A202A;
+  --surface-hover:#212835;
+  --glass:rgba(19,23,30,.86);
+  --brand:#D4AF6A;
+  --brand-hover:#E2C285;
   --brand-fg:#12100C;
-  --brand-soft:rgba(217,182,117,.14);
-  --brand-bdr:rgba(217,182,117,.38);
+  --brand-soft:rgba(212,175,106,.12);
+  --brand-bdr:rgba(212,175,106,.30);
+  --brand-text:#E2C285;
   --bronze:#9A805E;
-  --bronze-soft:rgba(154,128,94,.16);
-  --bronze-bdr:rgba(154,128,94,.40);
+  --bronze-soft:rgba(212,175,106,.12);
+  --bronze-bdr:rgba(212,175,106,.30);
   --silver:#CBD5E1;
-  --border:#2A323D;
-  --border-hi:#485466;
-  --specular:rgba(255,255,255,.08);
+  --border-subtle:#272E3A;
+  --border:#272E3A;
+  --border-hi:#3B4657;
+  --specular:rgba(255,255,255,.07);
   --text:#F8FAFC;
   --text-dim:#94A3B8;
   --muted:#64748B;
-  --green:#4ADE80;
-  --green-soft:rgba(74,222,128,.12);
-  --green-bdr:rgba(74,222,128,.32);
+  --green:#34D399;
+  --green-soft:rgba(52,211,153,.11);
+  --green-bdr:rgba(52,211,153,.28);
   --red:#F87171;
-  --red-soft:rgba(248,113,113,.12);
-  --red-bdr:rgba(248,113,113,.34);
-  --amber:#EAB308;
-  --amber-soft:rgba(234,179,8,.13);
-  --amber-bdr:rgba(234,179,8,.34);
+  --red-soft:rgba(248,113,113,.10);
+  --red-bdr:rgba(248,113,113,.25);
+  --amber:#D4AF6A;
+  --amber-soft:rgba(212,175,106,.12);
+  --amber-bdr:rgba(212,175,106,.30);
+  --track:#1F2631;
   --cyan:var(--brand);
   --cyan-soft:var(--brand-soft);
   --cyan-bdr:var(--brand-bdr);
-  --purple:var(--bronze);
-  --purple-soft:var(--bronze-soft);
-  --purple-bdr:var(--bronze-bdr);
+  --purple:var(--brand-text);
+  --purple-soft:var(--brand-soft);
+  --purple-bdr:var(--brand-bdr);
   --sans:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
   --mono:'JetBrains Mono',ui-monospace,'SFMono-Regular',Menlo,Monaco,Consolas,monospace;
   --radius:8px;
   --radius-sm:6px;
   --radius-pill:9999px;
 }
+[data-theme="light"]{
+  /* Light Mode: Alabaster / Porcelain & Brushed Champagne Gold (Kim - Tho) */
+  --bg-canvas:#F3F5F8;
+  --bg-oled:#F3F5F8;
+  --bg:#F3F5F8;
+  --bg-surface:#FFFFFF;
+  --surface:#FFFFFF;
+  --bg-surface-elevated:#ECEFF4;
+  --surface-2:#ECEFF4;
+  --surface-hover:#E2E7F0;
+  --glass:rgba(255,255,255,.88);
+  --brand:#A87E32;
+  --brand-hover:#8E6824;
+  --brand-fg:#FFFFFF;
+  --brand-soft:rgba(168,126,50,.11);
+  --brand-bdr:rgba(168,126,50,.30);
+  --brand-text:#8F6A26;
+  --bronze:#8A6D46;
+  --bronze-soft:rgba(168,126,50,.11);
+  --bronze-bdr:rgba(168,126,50,.30);
+  --silver:#334155;
+  --border-subtle:#DCE1EA;
+  --border:#DCE1EA;
+  --border-hi:#B8C2D1;
+  --specular:rgba(255,255,255,.90);
+  --text:#0F172A;
+  --text-dim:#475569;
+  --muted:#64748B;
+  --green:#059669;
+  --green-soft:rgba(5,150,105,.10);
+  --green-bdr:rgba(5,150,105,.28);
+  --red:#DC2626;
+  --red-soft:rgba(220,38,38,.08);
+  --red-bdr:rgba(220,38,38,.24);
+  --amber:#A87E32;
+  --amber-soft:rgba(168,126,50,.11);
+  --amber-bdr:rgba(168,126,50,.30);
+  --track:#DFE4ED;
+}
+[data-theme="light"] .kpi-card,[data-theme="light"] .panel,[data-theme="light"] .guard-card,[data-theme="light"] .stat-mini,[data-theme="light"] details.fold{
+  box-shadow:0 1px 3px rgba(15,23,42,.05),inset 0 1px 0 var(--specular);
+}
+[data-theme="light"] .pos-card{background:#F8FAFC;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+[data-theme="light"] .topbar{box-shadow:0 1px 2px rgba(15,23,42,.05)}
+[data-theme="light"] .mobile-nav{box-shadow:0 -4px 18px rgba(15,23,42,.08)}
+[data-theme="light"] .log-box{background:#F8FAFC;border-top:1px solid var(--border)}
+[data-theme="light"] .ll-msg{color:#1E293B}
+[data-theme="light"] .toolbar{background:#F8FAFC}
+[data-theme="light"] .toolbar select,[data-theme="light"] .toolbar input,[data-theme="light"] .hist-search{background:#FFFFFF}
+[data-theme="light"] .btn-danger:hover{background:rgba(220,38,38,.15);border-color:rgba(220,38,38,.45);color:#B91C1C}
+[data-theme="light"] .btn-green:hover{background:rgba(5,150,105,.16);border-color:rgba(5,150,105,.45);color:#047857}
 html,body{
-  background:var(--bg);
-  background-image:
-    radial-gradient(ellipse 65% 42% at 15% -10%,rgba(217,182,117,.07),transparent),
-    radial-gradient(ellipse 55% 38% at 88% -12%,rgba(154,128,94,.05),transparent);
+  background:var(--bg-canvas);
+  background-image:radial-gradient(ellipse 60% 35% at 20% -10%,rgba(212,175,106,.04),transparent);
   background-attachment:fixed;
   color:var(--text);
   font-family:var(--sans);
@@ -75,15 +130,17 @@ html,body{
   -webkit-tap-highlight-color:transparent;
 }
 .kpi-card,.panel,.pos-card,.mini-row,.guard-card,.stat-mini{min-width:0;max-width:100%}
-.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.mono,td.r,.price-pair,.targets-stack,.kpi-val,.pc-mv,.pc-pnl{font-variant-numeric:tabular-nums}
+.mono{font-family:var(--mono)}
 .pos{color:var(--green)}
 .neg{color:var(--red)}
 .neu{color:var(--text)}
-.cyan{color:var(--brand)}
-.amber{color:var(--amber)}
-.purple{color:var(--bronze)}
+.gold{color:var(--brand)}
+.cyan{color:var(--brand-text)}
+.amber{color:var(--brand-text)}
+.purple{color:var(--brand-text)}
 .silver{color:var(--silver)}
-.muted{color:var(--muted)}
+.muted{color:var(--text-dim)}
 
 /* ── Top Command Header ── */
 .topbar{
@@ -99,16 +156,16 @@ html,body{
 .brand{display:flex;align-items:center;gap:10px;min-width:0;flex-shrink:0}
 .brand-logo{
   width:28px;height:28px;border-radius:var(--radius-sm);
-  background:linear-gradient(135deg,rgba(217,182,117,.22),rgba(154,128,94,.16));
-  border:1px solid var(--brand-bdr);
-  box-shadow:inset 0 1px 0 var(--specular);
-  display:grid;place-items:center;color:var(--brand);flex-shrink:0;
+  background:var(--brand);
+  border:1px solid var(--brand-hover);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.32);
+  display:grid;place-items:center;color:var(--brand-fg);flex-shrink:0;
 }
-.brand-title{font-size:14px;font-weight:700;letter-spacing:-.01em;color:var(--text);white-space:nowrap}
+.brand-title{font-size:14px;font-weight:700;letter-spacing:-.01em;color:var(--brand);white-space:nowrap}
 .bot-tag{
   font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.5px;
   padding:2px 8px;border-radius:var(--radius-pill);
-  background:var(--brand-soft);color:var(--brand);border:1px solid var(--brand-bdr);
+  background:var(--brand-soft);color:var(--brand-text);border:1px solid var(--brand-bdr);
   white-space:nowrap;
 }
 .live-pill{
@@ -137,14 +194,14 @@ html,body{
 .tab.active::after{
   content:'';position:absolute;left:10px;right:10px;bottom:0;height:2px;
   background:var(--brand);border-radius:2px 2px 0 0;
-  box-shadow:0 0 8px rgba(217,182,117,.45);
+  box-shadow:0 0 8px rgba(212,175,106,.40);
 }
 .tab-cnt{
   font-family:var(--mono);font-size:10px;font-weight:600;
   padding:1px 6px;border-radius:var(--radius-pill);
-  background:rgba(203,213,225,.10);color:var(--silver);
+  background:var(--brand-soft);color:var(--brand-text);border:1px solid var(--brand-bdr);
 }
-.tab.active .tab-cnt{background:var(--brand-soft);color:var(--brand)}
+.tab.active .tab-cnt{background:var(--brand-soft);color:var(--brand-text);border-color:rgba(212,175,106,.45)}
 
 /* ── Header Actions ── */
 .hdr-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
@@ -162,14 +219,14 @@ html,body{
 .btn-sm{height:26px;padding:0 9px;font-size:11px}
 .btn-cyan{background:var(--brand);border-color:var(--brand);color:var(--brand-fg);box-shadow:inset 0 1px 0 rgba(255,255,255,.28)}
 .btn-cyan:hover{background:var(--brand-hover);border-color:var(--brand-hover);color:var(--brand-fg)}
-#btnSyncBinance{background:var(--brand-soft);border-color:var(--brand-bdr);color:var(--brand);box-shadow:inset 0 1px 0 var(--specular)}
-#btnSyncBinance:hover{background:rgba(217,182,117,.22);border-color:var(--brand);color:var(--brand-hover)}
+#btnSyncBinance{background:var(--brand-soft);border-color:var(--brand-bdr);color:var(--brand-text);box-shadow:inset 0 1px 0 var(--specular)}
+#btnSyncBinance:hover{background:rgba(212,175,106,.20);border-color:var(--brand);color:var(--brand-hover)}
 .btn-green{background:var(--green-soft);border-color:var(--green-bdr);color:var(--green)}
-.btn-green:hover{background:rgba(74,222,128,.2);border-color:rgba(74,222,128,.5);color:#86EFAC}
-.btn-amber{background:var(--amber-soft);border-color:var(--amber-bdr);color:var(--amber)}
-.btn-amber:hover{background:rgba(234,179,8,.22);border-color:rgba(234,179,8,.55)}
-.btn-danger{background:var(--red-soft);border-color:var(--red-bdr);color:var(--red)}
-.btn-danger:hover{background:rgba(248,113,113,.22);border-color:rgba(248,113,113,.55);color:#FCA5A5}
+.btn-green:hover{background:rgba(52,211,153,.20);border-color:rgba(52,211,153,.48);color:#6EE7B7}
+.btn-amber{background:var(--brand-soft);border-color:var(--brand-bdr);color:var(--brand-text)}
+.btn-amber:hover{background:rgba(212,175,106,.22);border-color:var(--brand)}
+.btn-danger{background:var(--red-soft);border-color:var(--red-bdr);color:var(--red);box-shadow:none}
+.btn-danger:hover{background:rgba(248,113,113,.24);border-color:rgba(248,113,113,.58);color:#FCA5A5;box-shadow:0 0 0 1px rgba(248,113,113,.22)}
 .last-upd{font-family:var(--mono);font-size:11px;color:var(--muted);padding:0 4px}
 .err-badge{
   display:none;font-family:var(--mono);font-size:10.5px;font-weight:700;
@@ -205,12 +262,12 @@ main{max-width:1360px;margin:0 auto;padding:18px 24px 36px}
 .kpi-pill{
   font-family:var(--mono);font-size:10px;font-weight:700;
   padding:1px 7px;border-radius:var(--radius-pill);
-  background:rgba(203,213,225,.10);color:var(--silver);
+  background:var(--brand-soft);color:var(--brand-text);border:1px solid var(--brand-bdr);
 }
-.kpi-pill.pos{background:var(--green-soft);color:var(--green)}
-.kpi-pill.neg{background:var(--red-soft);color:var(--red)}
-.kpi-pill.amber{background:var(--amber-soft);color:var(--amber)}
-.kpi-pill.cyan{background:var(--brand-soft);color:var(--brand)}
+.kpi-pill.pos{background:var(--green-soft);color:var(--green);border-color:var(--green-bdr)}
+.kpi-pill.neg{background:var(--red-soft);color:var(--red);border-color:var(--red-bdr)}
+.kpi-pill.amber{background:var(--brand-soft);color:var(--brand-text);border-color:var(--brand-bdr)}
+.kpi-pill.cyan{background:var(--brand-soft);color:var(--brand-text);border-color:var(--brand-bdr)}
 .kpi-val-row{display:flex;align-items:flex-end;justify-content:space-between;gap:8px}
 .kpi-val{font-family:var(--mono);font-size:24px;font-weight:700;letter-spacing:-.02em;line-height:30px;font-variant-numeric:tabular-nums}
 .kpi-sub{
@@ -219,9 +276,9 @@ main{max-width:1360px;margin:0 auto;padding:18px 24px 36px}
 }
 .kpi-spark{width:64px;height:24px;flex-shrink:0;opacity:.92}
 .status-inline{display:inline-flex;align-items:center;gap:7px}
-.status-dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 8px rgba(74,222,128,.6)}
-.status-dot.warn{background:var(--amber);box-shadow:0 0 8px rgba(234,179,8,.6)}
-.status-dot.err{background:var(--red);box-shadow:0 0 8px rgba(248,113,113,.6)}
+.status-dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 8px rgba(52,211,153,.55)}
+.status-dot.warn{background:var(--brand);box-shadow:0 0 8px rgba(212,175,106,.55)}
+.status-dot.err{background:var(--red);box-shadow:0 0 8px rgba(248,113,113,.55)}
 
 /* ── Panels & Section Headers ── */
 .panel{
@@ -239,7 +296,8 @@ main{max-width:1360px;margin:0 auto;padding:18px 24px 36px}
 }
 .panel-cnt{
   font-family:var(--mono);font-size:11px;font-weight:600;
-  color:var(--brand);background:var(--brand-soft);padding:1px 7px;border-radius:var(--radius-pill);
+  color:var(--brand-text);background:var(--brand-soft);border:1px solid var(--brand-bdr);
+  padding:1px 7px;border-radius:var(--radius-pill);
 }
 .panel-link{
   font-size:11.5px;font-weight:600;color:var(--brand);background:none;border:none;
@@ -252,7 +310,7 @@ main{max-width:1360px;margin:0 auto;padding:18px 24px 36px}
 .tbl-scroll{max-height:520px;overflow-y:auto}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
 thead th{
-  background:rgba(28,34,45,.82);color:var(--text-dim);
+  background:var(--bg-surface-elevated);color:var(--text-dim);
   font-size:10.5px;font-weight:600;letter-spacing:.55px;text-transform:uppercase;
   text-align:left;padding:9px 14px;border-bottom:1px solid var(--border);
   white-space:nowrap;position:sticky;top:0;z-index:2;
@@ -260,11 +318,11 @@ thead th{
 thead th.r,tbody td.r{text-align:right}
 thead th.c,tbody td.c{text-align:center}
 tbody td{
-  padding:11px 14px;border-bottom:1px solid rgba(42,50,61,.75);
+  padding:11px 14px;border-bottom:1px solid var(--border);
   vertical-align:middle;white-space:nowrap;
 }
 tbody tr:last-child td{border-bottom:none}
-tbody tr:hover{background:rgba(28,34,45,.72)}
+tbody tr:hover{background:var(--bg-surface-elevated)}
 .empty{text-align:center;color:var(--muted);padding:28px 16px!important;font-size:12.5px}
 
 /* ── Asset & Badges ── */
@@ -297,11 +355,11 @@ tbody tr:hover{background:rgba(28,34,45,.72)}
 .pbar-box{min-width:128px;max-width:170px}
 .pbar-top{display:flex;align-items:center;justify-content:space-between;font-family:var(--mono);font-size:10px;margin-bottom:4px;color:var(--muted)}
 .be-tag{color:var(--amber);font-weight:700;font-size:9.5px}
-.pbar-track{position:relative;height:5px;border-radius:var(--radius-pill);background:#1C222D;overflow:visible}
+.pbar-track{position:relative;height:5px;border-radius:var(--radius-pill);background:var(--track);overflow:visible}
 .pbar-fill{height:100%;border-radius:var(--radius-pill);transition:width .35s ease,background .25s ease}
 .pbar-be-mark{
   position:absolute;top:-2px;width:2px;height:9px;background:var(--brand);
-  border-radius:2px;box-shadow:0 0 6px rgba(217,182,117,.75);
+  border-radius:2px;box-shadow:0 0 6px rgba(212,175,106,.75);
 }
 .mon-dots{display:inline-flex;gap:4px;margin-left:4px;font-family:var(--mono);font-size:9.5px}
 .mon-ok{color:var(--green)}
@@ -312,11 +370,11 @@ tbody tr:hover{background:rgba(28,34,45,.72)}
 .mini-list{display:flex;flex-direction:column}
 .mini-row{
   display:flex;align-items:center;justify-content:space-between;gap:10px;
-  padding:10px 16px;border-bottom:1px solid rgba(30,39,54,.7);
+  padding:10px 16px;border-bottom:1px solid var(--border);
   transition:background .15s;
 }
 .mini-row:last-child{border-bottom:none}
-.mini-row:hover{background:rgba(24,33,48,.5)}
+.mini-row:hover{background:var(--bg-surface-elevated)}
 .mini-left{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
 .mini-top{display:flex;align-items:center;gap:6px;min-width:0;flex-shrink:0}
 .mini-sub{font-family:var(--mono);font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -458,8 +516,8 @@ details.fold[open] summary{border-bottom:1px solid var(--border)}
 mark{background:rgba(217,182,117,.28);color:var(--text);border-radius:2px;padding:0 2px}
 
 /* ── Live Price Flash ── */
-@keyframes flashUp{0%{color:#4ADE80;text-shadow:0 0 8px rgba(74,222,128,.55)}100%{color:inherit;text-shadow:none}}
-@keyframes flashDn{0%{color:#F87171;text-shadow:0 0 8px rgba(248,113,113,.55)}100%{color:inherit;text-shadow:none}}
+@keyframes flashUp{0%{color:#34D399;text-shadow:0 0 8px rgba(52,211,153,.50)}100%{color:inherit;text-shadow:none}}
+@keyframes flashDn{0%{color:#F87171;text-shadow:0 0 8px rgba(248,113,113,.50)}100%{color:inherit;text-shadow:none}}
 .pfup{animation:flashUp .65s ease}
 .pfdn{animation:flashDn .65s ease}
 
@@ -599,6 +657,9 @@ mark{background:rgba(217,182,117,.28);color:var(--text);border-radius:2px;paddin
     </button>
     <button class="btn btn-danger hdr-desk-only" id="btnEmergencyClose" onclick="emergencyCloseAll()">Close All</button>
     <span class="last-upd" id="lastUpd">—</span>
+    <button class="btn btn-icon" id="btnThemeToggle" onclick="toggleTheme()" title="Switch Light / Dark mode">
+      <svg id="themeIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+    </button>
     <button class="btn btn-icon" onclick="loadAll()" title="Refresh">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
     </button>
@@ -622,14 +683,14 @@ mark{background:rgba(217,182,117,.28);color:var(--text);border-radius:2px;paddin
     <section class="kpi-grid" id="kpiGrid">
       <div class="kpi-card">
         <div class="kpi-top"><span class="kpi-label">Equity (NAV)</span><span class="kpi-pill" id="kpiKeyTag">Binance</span></div>
-        <div class="kpi-val-row"><div class="kpi-val" id="kpiEquity">—</div></div>
+        <div class="kpi-val-row"><div class="kpi-val gold" id="kpiEquity">—</div></div>
         <div class="kpi-sub" id="kpiEquitySub">Connecting to Binance Futures...</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-top"><span class="kpi-label">Unrealized PnL</span><span class="kpi-pill" id="kpiUpnlPct">—</span></div>
         <div class="kpi-val-row">
           <div class="kpi-val" id="kpiUpnl">—</div>
-          <svg class="kpi-spark" id="kpiSpark" viewBox="0 0 64 24" fill="none"><path d="M2 18 L18 16 L32 14 L46 11 L62 6" stroke="#4ADE80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg class="kpi-spark" id="kpiSpark" viewBox="0 0 64 24" fill="none"><path d="M2 18 L18 16 L32 14 L46 11 L62 6" stroke="#34D399" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
         <div class="kpi-sub" id="kpiUpnlSub">0 open positions</div>
       </div>
@@ -857,6 +918,44 @@ let _botControlsState = { scanPaused: false, shadowOnlyMode: false };
 let _guardState = { cbLocked: false, fgActive: null, cdCount: 0, trackedCoins: 0, fractalOn: true, gatekeeper: 'LOCAL' };
 
 const $ = id => document.getElementById(id);
+// ── Theme Switcher (Dark Obsidian ↔ Light Alabaster) ─────────────────────────
+const _THEME_KEY = '369_dash_theme';
+function isLightTheme() { return document.documentElement.dataset.theme === 'light'; }
+function themeColors() {
+  return isLightTheme()
+    ? { pos: '#059669', neg: '#DC2626', brand: '#A87E32', muted: '#94A3B8', meta: '#F3F5F8' }
+    : { pos: '#34D399', neg: '#F87171', brand: '#D4AF6A', muted: '#64748B', meta: '#0B0D11' };
+}
+function applyTheme(mode) {
+  const isLight = mode === 'light';
+  if (isLight) document.documentElement.dataset.theme = 'light';
+  else delete document.documentElement.dataset.theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', isLight ? '#F3F5F8' : '#0B0D11');
+  const icon = $('themeIcon');
+  if (icon) {
+    icon.innerHTML = isLight
+      ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>'
+      : '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>';
+  }
+  const btn = $('btnThemeToggle');
+  if (btn) btn.title = isLight ? 'Switch to Dark Mode (Obsidian)' : 'Switch to Light Mode (Alabaster)';
+}
+function toggleTheme() {
+  const next = isLightTheme() ? 'dark' : 'light';
+  try { localStorage.setItem(_THEME_KEY, next); } catch {}
+  applyTheme(next);
+  renderActiveTrades(_cachedTrades, _cachedPnlMap);
+  renderShadowTrades(_cachedShadows, _cachedPnlMap);
+  const spark = $('kpiSpark');
+  if (spark) {
+    const tc = themeColors();
+    const isNeg = $('kpiUpnl')?.classList.contains('neg');
+    spark.querySelector('path')?.setAttribute('stroke', isNeg ? tc.neg : tc.pos);
+  }
+}
+try { applyTheme(localStorage.getItem(_THEME_KEY) || 'dark'); } catch { applyTheme('dark'); }
+
 const _TOKEN_STORE_KEY = '369_dash_token_new';
 const _urlToken = new URLSearchParams(location.search).get('token') || '';
 if (_urlToken) { try { localStorage.setItem(_TOKEN_STORE_KEY, _urlToken); } catch {} }
@@ -1017,7 +1116,7 @@ async function loadAccount() {
   const upnlPct = usedMargin > 0 ? (upnl / usedMargin) * 100 : (eq > 0 ? (upnl / eq) * 100 : 0);
 
   $('kpiEquity').textContent = `$${eq.toFixed(2)}`;
-  $('kpiEquity').className = 'kpi-val';
+  $('kpiEquity').className = 'kpi-val gold';
   $('kpiKeyTag').textContent = a.apiKeySuffix ? `***${a.apiKeySuffix}` : 'Binance';
   $('kpiKeyTag').className = 'kpi-pill cyan';
   $('kpiEquitySub').textContent = `Avail $${avail.toFixed(2)} · ${usedPct}% used · Wallet $${Number(a.walletBalance||0).toFixed(2)}`;
@@ -1030,7 +1129,8 @@ async function loadAccount() {
 
   const spark = $('kpiSpark');
   if (spark) {
-    const stroke = upnl >= 0 ? '#4ADE80' : '#F87171';
+    const tc = themeColors();
+    const stroke = upnl >= 0 ? tc.pos : tc.neg;
     const d = upnl >= 0
       ? 'M2 18 L16 16 L30 15 L44 10 L62 5'
       : 'M2 7 L16 9 L30 12 L44 15 L62 19';
@@ -1153,7 +1253,8 @@ function renderActiveTrades(active, pnlMap) {
       const progress = isPending ? 0 : Math.max(0, Math.min(100, lv.progress ?? 50));
       const lev = Number(t.leverage || 0);
       const roiEst = (!isPending && unrealized != null && lev > 0) ? unrealized * lev : null;
-      const pbarColor = isPending ? '#64748B' : (unrealized == null ? '#D9B675' : unrealized >= 0 ? '#4ADE80' : '#F87171');
+      const tc = themeColors();
+      const pbarColor = isPending ? tc.muted : (unrealized == null ? tc.brand : unrealized >= 0 ? tc.pos : tc.neg);
       const beTag = t.slMovedToBreakeven ? '<span class="be-tag">BE ✓</span>' : `<span>${Math.round(progress)}%</span>`;
       const beMark = t.slMovedToBreakeven ? '<span class="pbar-be-mark" style="left:50%"></span>' : '';
       const monHtml = !isPending
@@ -1207,7 +1308,8 @@ function renderActiveTrades(active, pnlMap) {
       const progress = isPending ? 0 : Math.max(0, Math.min(100, lv.progress ?? 50));
       const lev = Number(t.leverage || 0);
       const roiEst = (!isPending && unrealized != null && lev > 0) ? unrealized * lev : null;
-      const pbarColor = isPending ? '#64748B' : (unrealized == null ? '#D9B675' : unrealized >= 0 ? '#4ADE80' : '#F87171');
+      const tc = themeColors();
+      const pbarColor = isPending ? tc.muted : (unrealized == null ? tc.brand : unrealized >= 0 ? tc.pos : tc.neg);
       const orderId = t.binanceEntryOrderId || t.orderId || '';
       const actionBtn = isPending
         ? `<button class="btn btn-sm btn-danger" onclick="cancelLimitOrder('${esc(t.symbol)}','${esc(orderId)}',${Number(t.entryPrice)||0},'${esc(t.direction || '')}')">Cancel Limit</button>`
@@ -1343,7 +1445,8 @@ function renderShadowTrades(shadows, pnlMap) {
       const curr = lv.currentPrice || p.currentPrice;
       const unrealized = isPending ? 0 : (lv.unrealizedPct != null ? lv.unrealizedPct : null);
       const progress = isPending ? 0 : Math.max(0, Math.min(100, lv.progress ?? 50));
-      const pbarColor = isPending ? '#64748B' : (unrealized == null ? '#D9B675' : unrealized >= 0 ? '#4ADE80' : '#F87171');
+      const tc = themeColors();
+      const pbarColor = isPending ? tc.muted : (unrealized == null ? tc.brand : unrealized >= 0 ? tc.pos : tc.neg);
       const scoreVal = p.confluenceScore ?? p.score;
       const dirStr = p.direction || p.side || 'LONG';
       const tpVal = p.tpPrice ?? p.tierTpPrice ?? p.targetPrice;
@@ -1849,7 +1952,8 @@ function wsConnect() {
         }
         if (!item.isPendingLimit && item.progress != null) {
           const pct = Math.max(0, Math.min(100, item.progress));
-          const bg = item.unrealizedPct == null ? '#D9B675' : item.unrealizedPct >= 0 ? '#4ADE80' : '#F87171';
+          const tc = themeColors();
+          const bg = item.unrealizedPct == null ? tc.brand : item.unrealizedPct >= 0 ? tc.pos : tc.neg;
           document.querySelectorAll(`[data-pbar="${sid}"],[data-pbar-m="${sid}"]`).forEach(el => {
             el.style.width = pct + '%';
             el.style.background = bg;
