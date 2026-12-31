@@ -1373,10 +1373,21 @@ function createDashboardServer() {
         }
       }
 
-      if (urlPath === '/favicon.jpg' || urlPath === '/favicon.ico') {
-        if (fs.existsSync(FAVICON_FILE)) {
-          res.writeHead(200, { 'Content-Type': 'image/jpeg' });
-          fs.createReadStream(FAVICON_FILE).pipe(res);
+      const pwaStatic = {
+        '/manifest.webmanifest': { file: 'manifest.webmanifest', mime: 'application/manifest+json; charset=utf-8', cache: 'no-cache' },
+        '/sw.js':                { file: 'sw.js',                mime: 'application/javascript; charset=utf-8',    cache: 'no-cache' },
+        '/icon-192.png':         { file: 'icon-192.png',         mime: 'image/png',                                cache: 'public, max-age=86400' },
+        '/icon-512.png':         { file: 'icon-512.png',         mime: 'image/png',                                cache: 'public, max-age=86400' },
+        '/favicon.jpg':          { file: 'favicon.jpg',          mime: 'image/jpeg',                               cache: 'public, max-age=86400' },
+        '/favicon.ico':          { file: 'favicon.jpg',          mime: 'image/jpeg',                               cache: 'public, max-age=86400' },
+      }[urlPath];
+      if (pwaStatic) {
+        const assetPath = path.join(__dirname, pwaStatic.file);
+        if (fs.existsSync(assetPath)) {
+          const hdrs = { 'Content-Type': pwaStatic.mime, 'Cache-Control': pwaStatic.cache };
+          if (urlPath === '/sw.js') hdrs['Service-Worker-Allowed'] = '/';
+          res.writeHead(200, hdrs);
+          fs.createReadStream(assetPath).pipe(res);
           return;
         }
       }
