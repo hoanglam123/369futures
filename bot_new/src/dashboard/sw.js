@@ -1,4 +1,4 @@
-const CACHE_NAME = '369-bot-new-v1';
+const CACHE_NAME = '369-bot-new-v2';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
