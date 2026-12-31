@@ -1685,8 +1685,8 @@ async function run() {
 
     assert.ok(h4ServerSrc.includes("urlPath === '/api/trades/close-market'"), 'bot-h4 server phải có endpoint POST /api/trades/close-market');
     assert.ok(newServerSrc.includes("urlPath === '/api/trades/close-market'"), 'bot-new server phải có endpoint POST /api/trades/close-market');
-    assert.ok(h4HtmlSrc.includes('⚡ Đóng Market') && h4HtmlSrc.includes("post('/api/trades/close-market'"), 'bot-h4 Dashboard HTML phải có nút Đóng Market gọi /api/trades/close-market');
-    assert.ok(newHtmlSrc.includes('⚡ Đóng Market') && newHtmlSrc.includes("post('/api/trades/close-market'"), 'bot-new Dashboard HTML phải có nút Đóng Market gọi /api/trades/close-market');
+    assert.ok((h4HtmlSrc.includes('Close Market') || h4HtmlSrc.includes('⚡ Đóng Market')) && h4HtmlSrc.includes("post('/api/trades/close-market'"), 'bot-h4 Dashboard HTML phải có nút Close Market gọi /api/trades/close-market');
+    assert.ok((newHtmlSrc.includes('Close Market') || newHtmlSrc.includes('⚡ Đóng Market')) && newHtmlSrc.includes("post('/api/trades/close-market'"), 'bot-new Dashboard HTML phải có nút Close Market gọi /api/trades/close-market');
     assert.ok(h4AutoSrc.includes('setClosePositionHandler(closePositionMarketHandler)') && h4AutoSrc.includes('closePosition: closePositionMarketHandler'), 'bot-h4 autoTrade.js phải đăng ký handler đóng Market cho cả Dashboard lẫn Telegram');
     assert.ok(
       h4AutoSrc.includes('clearAllTrackingForSymbol(sym)') &&
